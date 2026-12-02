@@ -10,6 +10,7 @@ export interface BindingChoice {
   from: BindingChoiceEndpoint;
   to: BindingChoiceEndpoint;
   accessibleName: string;
+  historical?: boolean;
 }
 export interface BindingChoiceEndpoint {
   nodeName: string;
@@ -73,7 +74,8 @@ export function bindingChoices(
       ...(edge.bindingKind ? { kind: edge.bindingKind } : {}),
       from: source,
       to: destination,
-      accessibleName: `${kindName}: ${endpointName(source)} to ${endpointName(destination)}`
+      ...(edge.historical ? { historical: true } : {}),
+      accessibleName: `${kindName}: ${endpointName(source)} to ${endpointName(destination)}${edge.historical ? ' · Last-known, unconfirmed' : ''}`
     });
   }
   return choices.sort((a, b) => a.accessibleName < b.accessibleName ? -1 : a.accessibleName > b.accessibleName ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
@@ -88,6 +90,7 @@ interface ChooserModel {
   overflowRoles?: Readonly<Record<TakeoffRole, number>>;
   canExpand: boolean;
   canCompact: boolean;
+  savedMap?: { canRemove: boolean; detail: string };
 }
 
 interface ChooserActions {
@@ -95,6 +98,7 @@ interface ChooserActions {
   select(context: ChooserContext, edgeId: string): void;
   resize(context: ChooserContext, mode: 'expand' | 'compact'): string;
   restoreFocus(context: ChooserContext): void;
+  forget?(context: ChooserContext): void;
 }
 
 /** One transient nonmodal dialog; paginating never creates an unbounded list of native controls. */
@@ -120,6 +124,8 @@ export class BindingChooser {
   private readonly expand = this.button('Expand ports', () => this.resize('expand'));
   private readonly compact = this.button('Compact ports', () => this.resize('compact'));
   private readonly dismiss = this.button('Close', () => this.close());
+  private readonly savedDetail = document.createElement('p');
+  private readonly remove = this.button('Remove from saved map', () => { if (this.context) this.actions.forget?.(this.context); });
   private page = 0;
   private pageCount = 0;
   private context: ChooserContext | undefined;
@@ -147,8 +153,9 @@ export class BindingChooser {
     this.pagination.append(this.previous, this.pageText, this.next);
     const actionsRow = document.createElement('div');
     actionsRow.className = 'canvas-binding-actions';
-    actionsRow.append(this.expand, this.compact, this.dismiss);
-    this.panel.append(this.heading, this.nodeName, this.status, this.scopes, this.list, this.pagination, this.feedback, actionsRow);
+    this.savedDetail.hidden = this.remove.hidden = true;
+    actionsRow.append(this.expand, this.compact, this.remove, this.dismiss);
+    this.panel.append(this.heading, this.nodeName, this.status, this.savedDetail, this.scopes, this.list, this.pagination, this.feedback, actionsRow);
     this.panel.addEventListener('keydown', this.keyDown);
     this.panel.addEventListener('focusout', this.focusOut);
     host.append(this.panel);
@@ -207,6 +214,10 @@ export class BindingChooser {
     this.scopes.hidden = !this.context.side && !model.overflowBySide.left && !model.overflowBySide.right;
     this.all.setAttribute('aria-pressed', String(this.context.side === undefined));
     const active = document.activeElement as HTMLElement | null;
+    this.savedDetail.hidden = !model.savedMap;
+    this.savedDetail.textContent = model.savedMap?.detail ?? '';
+    this.remove.hidden = !model.savedMap?.canRemove;
+    if (active === this.remove && this.remove.hidden) this.heading.focus({ preventScroll: true });
     const focusWire = active?.dataset.bindingId;
     this.pageCount = Math.ceil(choices.length / BINDINGS_PER_PAGE);
     this.page = Math.min(this.page, Math.max(0, this.pageCount - 1));
@@ -239,6 +250,7 @@ export class BindingChooser {
           const type = document.createElement('span');
           type.className = `canvas-binding-kind canvas-binding-kind-${choice.kind}`;
           type.textContent = choice.kind === 'action' ? 'Action call' : 'Event delivery';
+          if (choice.historical) type.textContent += ' · Last-known';
           button.append(type);
         }
         const flow = document.createElement('span');
@@ -315,7 +327,8 @@ export class BindingChooser {
   };
 
   private readonly focusOut = (event: FocusEvent) => {
-    if (event.relatedTarget instanceof Node && !this.panel.contains(event.relatedTarget)) this.close(false);
+    if (event.relatedTarget instanceof Node && !this.panel.contains(event.relatedTarget) &&
+        !(event.relatedTarget instanceof HTMLElement && event.relatedTarget.closest('[data-remembered-confirmation]'))) this.close(false);
   };
 
   private readonly keyDown = (event: KeyboardEvent) => {

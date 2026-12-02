@@ -250,13 +250,13 @@ async function assertPortGeometryAndInk(
   return { surfaceColor: result.surface, wireColor: result.wireColor, backgroundColor: result.background, endpoints: result.samples.length };
 }
 
-async function assertResolvedAccentPixel(page: Page, screen: Point): Promise<number[]> {
-  const colors = await page.evaluate((point) => {
+async function assertResolvedThemePixel(page: Page, screen: Point, token: '--nodel-accent' | '--nodel-topology-selection'): Promise<number[]> {
+  const colors = await page.evaluate(({ point, token }) => {
     const canvas = document.querySelectorAll<HTMLCanvasElement>('.canvas-stage canvas')[1];
     const context = canvas?.getContext('2d');
     const colorContext = document.createElement('canvas').getContext('2d');
     if (!canvas || !context || !colorContext) return { expected: [0, 0, 0], actual: null };
-    const color = getComputedStyle(document.documentElement).getPropertyValue('--nodel-accent').trim();
+    const color = getComputedStyle(document.documentElement).getPropertyValue(token).trim();
     colorContext.fillStyle = /^(?:rgb|hsl|hwb|lab|lch|oklab|oklch|color|#)/i.test(color) ? color : `rgb(${color})`;
     colorContext.fillRect(0, 0, 1, 1);
     const expected = Array.from(colorContext.getImageData(0, 0, 1, 1).data.slice(0, 3));
@@ -271,8 +271,8 @@ async function assertResolvedAccentPixel(page: Page, screen: Point): Promise<num
       }
     }
     return { expected, actual };
-  }, screen);
-  expect(colors.actual, `selection pixel should use resolved theme accent RGB ${colors.expected.join(',')}`).not.toBeNull();
+  }, { point: screen, token });
+  expect(colors.actual, `selection pixel should use resolved ${token} RGB ${colors.expected.join(',')}`).not.toBeNull();
   return colors.expected;
 }
 
@@ -558,15 +558,20 @@ test('saved nine-card plan remains interactive and visually stable', async ({ pa
   await page.waitForTimeout(50);
   const drawsAfterWireClick = await canvasStats(page);
   expect(drawsAfterWireClick.map((layer) => layer.draws)).not.toEqual(drawsBeforeWireClick.map((layer) => layer.draws));
-  const sourceAccent = await assertResolvedAccentPixel(page, screenPoint(cleanBounds, cleanCamera, portPoint(nodesById.get(firstEdge.from.nodeId)!, firstEdge.from.portId)));
-  const targetAccent = await assertResolvedAccentPixel(page, screenPoint(cleanBounds, cleanCamera, portPoint(nodesById.get(firstEdge.to.nodeId)!, firstEdge.to.portId)));
-  expect(targetAccent).toEqual(sourceAccent);
+  const source = nodesById.get(firstEdge.from.nodeId)!;
+  const sourceSocket = portPoint(source, firstEdge.from.portId);
+  const sourceRing = screenPoint(cleanBounds, cleanCamera, { x: sourceSocket.x + 5.5, y: sourceSocket.y });
+  const sourceSelection = await assertResolvedThemePixel(page, sourceRing, '--nodel-topology-selection');
+  const targetNode = nodesById.get(firstEdge.to.nodeId)!;
+  const targetSocket = portPoint(targetNode, firstEdge.to.portId);
+  const targetRing = screenPoint(cleanBounds, cleanCamera, { x: targetSocket.x - 5.5, y: targetSocket.y });
+  const targetSelection = await assertResolvedThemePixel(page, targetRing, '--nodel-topology-selection');
+  expect(targetSelection).toEqual(sourceSelection);
   expect(await nativeSceneIdentity(page)).toEqual(reloadedIdentities);
   const schedulePoint = screenPoint(cleanBounds, cleanCamera, { x: schedule.x + schedule.width / 2, y: schedule.y + cardHeight(schedule) / 2 });
   await page.mouse.click(schedulePoint.x, schedulePoint.y);
   await page.waitForTimeout(60);
-  const cardAccent = await assertResolvedAccentPixel(page, screenPoint(cleanBounds, cleanCamera, { x: schedule.x + schedule.width / 2, y: schedule.y }));
-  expect(cardAccent).toEqual(sourceAccent);
+  const cardAccent = await assertResolvedThemePixel(page, screenPoint(cleanBounds, cleanCamera, { x: schedule.x + schedule.width / 2, y: schedule.y }), '--nodel-accent');
   await assertPortGeometryAndInk(page, new Map([[schedule.id, { x: schedule.x, y: schedule.y }]]), cleanCamera);
   expect(await nativeSceneIdentity(page)).toEqual(reloadedIdentities);
   await capture(page, testInfo, 'selected-node');
@@ -574,7 +579,7 @@ test('saved nine-card plan remains interactive and visually stable', async ({ pa
   expect(restRequests).toEqual([]);
   expect(unexpectedRequests).toEqual([]);
   await assertNoPageScroll(page);
-  console.log(`Konva resolved selection accent RGB ${sourceAccent.join(',')}`);
+  console.log(`Konva resolved connection selection RGB ${sourceSelection.join(',')}, card accent RGB ${cardAccent.join(',')}`);
 });
 
 test('size selector navigates between complete deterministic fixtures', async ({ page }) => {

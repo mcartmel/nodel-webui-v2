@@ -15,6 +15,7 @@
   --nodel-topology-event: 13 148 136;
   --nodel-topology-event-strong: 15 118 110;
   --nodel-topology-selection: #b45309;
+  --nodel-topology-membership: 109 40 217;
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
@@ -36,6 +37,7 @@
   --nodel-topology-event: 45 212 191;
   --nodel-topology-event-strong: 94 234 212;
   --nodel-topology-selection: #fbbf24;
+  --nodel-topology-membership: 196 181 253;
 }
 
 @media (forced-colors: active) {
@@ -58,6 +60,12 @@ body { background: rgb(var(--nodel-bg)); color: rgb(var(--nodel-fg)); }
 [data-fixture-summary] { margin-left: 8px; letter-spacing: normal; text-transform: none; white-space: nowrap; }
 :root[data-topology-real-mode="true"] [data-fixture-summary] { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 [data-topology-short-summary] { display: none; margin-left: 8px; letter-spacing: normal; text-transform: none; white-space: nowrap; }
+.canvas-saved-map-controls:not([hidden]) { display: flex; flex: 0 0 100%; flex-wrap: wrap; gap: 4px 12px; align-items: center; color: rgb(var(--nodel-muted)); font-size: 12px; }
+.canvas-saved-map-controls p { margin: 0; }
+.canvas-saved-map-controls [role="status"] { flex-basis: 100%; }
+[data-remembered-confirmation] { max-width: min(480px, 88vw); border: 1px solid rgb(var(--nodel-border)); border-radius: 8px; background: rgb(var(--nodel-surface)); color: rgb(var(--nodel-fg)); }
+[data-remembered-confirmation]::backdrop { background: rgb(0 0 0 / .36); }
+[data-remembered-confirmation] button { margin-right: 8px; }
 :root[data-topology-real-mode="true"] [data-topology-short-summary] { display: inline; }
 .topology-accessible-summary { position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
@@ -66,6 +74,18 @@ body { background: rgb(var(--nodel-bg)); color: rgb(var(--nodel-fg)); }
 h1 { margin: 0; font-size: 17px; line-height: 1.2; font-weight: 650; letter-spacing: -.02em; }
 
 .view-controls { display: flex; flex: 1 1 620px; min-width: 0; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 7px; }
+
+.selection-controls { display: inline-flex; align-items: center; gap: 3px; padding: 2px; border: 1px solid rgb(var(--nodel-border)); border-radius: 9px; background: rgb(var(--nodel-surface)); }
+.view-controls .selection-controls button { min-width: 48px; height: 30px; padding: 0 9px; border: 0; border-radius: 6px; background: transparent; font-size: 12px; }
+.view-controls .selection-controls button[aria-pressed="true"] { background: rgb(var(--nodel-accent) / .16); color: rgb(var(--nodel-fg)); box-shadow: inset 0 0 0 1px rgb(var(--nodel-accent) / .45); }
+.view-controls .selection-controls button:disabled { opacity: .5; cursor: not-allowed; }
+.view-controls .selection-controls button:focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 1px; }
+.selection-feedback { display: flex; flex-wrap: wrap; gap: 2px 8px; margin-top: 3px; font-size: 11px; }
+.selection-feedback p { margin: 0; }
+.selection-hint { color: rgb(var(--nodel-muted)); }
+[data-selection-status] { color: rgb(var(--nodel-topology-membership)); font-weight: 650; }
+[data-move-status] { position: absolute; z-index: 2; top: 8px; left: 50%; transform: translateX(-50%); margin: 0; padding: 4px 10px; border: 1px solid rgb(var(--nodel-border)); border-radius: 7px; background: rgb(var(--nodel-surface)); color: rgb(var(--nodel-fg)); font-size: 12px; pointer-events: none; white-space: nowrap; }
+[data-move-status]:empty { padding: 0; border: 0; }
 
 .view-controls button { height: 34px; min-width: 36px; padding: 0 11px; border: 1px solid rgb(var(--nodel-border)); border-radius: 7px; background: rgb(var(--nodel-surface-raised)); color: rgb(var(--nodel-fg)); font: inherit; font-size: 13px; cursor: pointer; }
 
@@ -77,7 +97,7 @@ h1 { margin: 0; font-size: 17px; line-height: 1.2; font-weight: 650; letter-spac
 
 .theme-control select:focus-visible, .size-control select:focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 2px; }
 
-.view-controls button:first-child, .view-controls button:nth-child(2) { padding: 0; font-size: 20px; line-height: 1; }
+.view-controls [data-view="zoom-out"], .view-controls [data-view="zoom-in"] { padding: 0; font-size: 20px; line-height: 1; }
 
 .view-controls button:hover { border-color: rgb(var(--nodel-accent)); }
 

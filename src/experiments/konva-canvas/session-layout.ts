@@ -105,19 +105,12 @@ export function* mergeSessionCardPositions(
   if (pending) for (const entry of pending) if (!mounted.has(entry[0]) && !entry[1].pinned) yield entry;
 }
 
-/** Retire records only when a complete fresh snapshot proves the IDs no longer exist. */
-export function retirePendingSessionCards(pending: Map<string, SessionCardPosition>, liveIds: ReadonlySet<string>): number {
-  let retired = 0;
-  for (const id of pending.keys()) {
-    if (liveIds.has(id)) continue;
-    pending.delete(id);
-    retired += 1;
-  }
-  return retired;
-}
-
 /** Encode only scalar fields in priority order, never serializing the graph or an over-limit snapshot. */
 export function encodeSessionLayout(cards: Iterable<readonly [string, SessionCardPosition]>, camera?: SessionCamera): string {
+  return encodeSnapshot(cards, camera).text;
+}
+
+function encodeSnapshot(cards: Iterable<readonly [string, SessionCardPosition]>, camera?: SessionCamera) {
   const prefix = '{"version":1,"cards":[';
   const suffix = camera && validCamera(camera)
     ? `],"camera":${JSON.stringify({ cx: camera.cx, cy: camera.cy, scale: camera.scale })}}` : ']}';
@@ -135,7 +128,7 @@ export function encodeSessionLayout(cards: Iterable<readonly [string, SessionCar
     remaining -= cost;
     if (rows.length >= SESSION_LAYOUT_MAX_CARDS || remaining < 15) break;
   }
-  return `${prefix}${rows.join(',')}${suffix}`;
+  return { text: `${prefix}${rows.join(',')}${suffix}`, seen };
 }
 
 export function readSessionLayout(getStorage: () => Pick<Storage, 'getItem'>): SessionLayout | undefined {
@@ -145,11 +138,18 @@ export function readSessionLayout(getStorage: () => Pick<Storage, 'getItem'>): S
 export function writeSessionLayout(
   getStorage: () => Pick<Storage, 'setItem'>,
   cards: Iterable<readonly [string, SessionCardPosition]>,
-  camera?: SessionCamera
-): void {
+  camera?: SessionCamera,
+  requiredCards?: ReadonlySet<string>
+): boolean {
   let key: string;
   try { key = sessionLayoutStorageKey(window.location.pathname) ?? SESSION_LAYOUT_STORAGE_KEY; } catch { key = SESSION_LAYOUT_STORAGE_KEY; }
-  try { getStorage().setItem(key, encodeSessionLayout(cards, camera)); } catch { /* Preserve the previous atomic snapshot. */ }
+  try {
+    const { text, seen } = encodeSnapshot(cards, camera);
+    if (requiredCards) for (const id of requiredCards) if (!seen.has(id)) return false;
+    getStorage().setItem(key, text);
+    return true;
+  }
+  catch { return false; } // Preserve the previous atomic snapshot.
 }
 
 export function captureSessionCamera(position: Point, scale: number, viewport: Viewport): SessionCamera | undefined {

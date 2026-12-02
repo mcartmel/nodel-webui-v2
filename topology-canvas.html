@@ -51,8 +51,19 @@
         <div>
           <p class="eyebrow"><span data-experiment-label>Synthetic rendering experiment</span> <span data-fixture-summary aria-live="off" aria-hidden="true"></span><span data-topology-short-summary aria-live="off"></span><span data-topology-accessible-summary class="topology-accessible-summary"></span><span data-inventory-scope hidden title="HTTP inventory coverage was tested against the pinned Java 19756071 REST serialization fixture. This view combines local inventory, configured references, and HTTP-advertised logical nodes. Isolated nonlocal nodes advertised only through non-HTTP routes are omitted.">HTTP advertisements only</span></p>
           <h1>Room network</h1>
+          <span data-topology-map-status class="topology-accessible-summary" role="status" aria-live="polite" aria-atomic="true"></span>
+          <p data-session-save-warning class="nodel-alert nodel-alert-danger" role="status" hidden></p>
+          <div class="selection-feedback">
+            <p class="selection-hint" data-selection-hint>Pan: drag the canvas or a card to move it.</p>
+            <p data-selection-status role="status" aria-live="polite" aria-atomic="true"></p>
+          </div>
         </div>
         <div class="view-controls" aria-label="Canvas view controls">
+          <div class="selection-controls" role="group" aria-label="Canvas tool">
+            <button type="button" data-canvas-tool="pan" aria-label="Pan tool" aria-pressed="true">Pan</button>
+            <button type="button" data-canvas-tool="select" aria-label="Select tool" aria-pressed="false">Select</button>
+            <button type="button" data-canvas-undo disabled aria-label="Undo last move" aria-keyshortcuts="Control+Z Meta+Z">Undo</button>
+          </div>
           <button type="button" data-view="zoom-out" aria-label="Zoom out">−</button>
           <button type="button" data-view="zoom-in" aria-label="Zoom in">+</button>
           <button type="button" data-view="reset">Reset view</button>
@@ -76,7 +87,18 @@
           <button type="button" data-topology-arrange hidden>Arrange by connections</button>
         </div>
       </header>
+      <dialog data-topology-arrange-dialog aria-labelledby="topology-arrange-title" aria-describedby="topology-arrange-description">
+        <form method="dialog" data-topology-arrange-form>
+          <h2 id="topology-arrange-title">Arrange cards?</h2>
+          <p id="topology-arrange-description">Reposition the automatically placed cards? Manually pinned cards will stay where they are.</p>
+          <div class="dialog-actions">
+            <button type="submit" value="cancel" data-topology-arrange-cancel autofocus>Cancel</button>
+            <button type="submit" value="confirm" data-topology-arrange-confirm>Confirm</button>
+          </div>
+        </form>
+      </dialog>
       <section id="diagram" class="diagram" aria-label="Room network diagram">
+        <p data-move-status role="status" aria-live="polite" aria-atomic="true"></p>
         <div class="topology-startup-scrim" data-topology-scrim>
           <div class="topology-startup-panel">
             <span class="topology-startup-bar" aria-hidden="true"></span>

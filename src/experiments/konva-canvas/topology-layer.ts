@@ -3,6 +3,7 @@ import Konva from 'konva';
 /** Selection ink changes neither hit geometry nor hit ordering. */
 export class TopologyLayer extends Konva.Layer {
   private sceneFrame: number | undefined;
+  private editingSceneOnly = false;
 
   constructor(name: string) {
     super({ name });
@@ -17,7 +18,16 @@ export class TopologyLayer extends Konva.Layer {
     });
   }
 
+  /** Konva requests a full draw even for mutations of non-listening shapes. */
+  editSceneOnly(edit: () => void): void {
+    const previous = this.editingSceneOnly;
+    this.editingSceneOnly = true;
+    try { edit(); } finally { this.editingSceneOnly = previous; }
+    this.batchDrawScene();
+  }
+
   override batchDraw(): this {
+    if (this.editingSceneOnly) return this;
     this.cancelSceneFrame();
     return super.batchDraw();
   }

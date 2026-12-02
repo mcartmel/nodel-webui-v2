@@ -13,6 +13,8 @@ export interface FixturePort {
 }
 
 export interface FixtureNode {
+  logicalKey?: string;
+  lastSeenAt?: number;
   id: string;
   name: string;
   x: number;
@@ -39,6 +41,7 @@ export interface FixtureNode {
 }
 
 export interface FixtureEdge {
+  historical?: boolean;
   id: string;
   from: { nodeId: string; portId: string };
   to: { nodeId: string; portId: string };
@@ -65,7 +68,14 @@ const port = (id: string, label: string, direction: PortDirection, side: PortSid
 export const NODE_WIDTH = 218;
 export const CARD_HEADER_HEIGHT = 62;
 export const PORT_ROW_HEIGHT = 26;
-export const PORTS_TOP = 76;
+export const PORTS_TOP = 86;
+export const OVERFLOW_RAIL_HEIGHT = 24;
+export const OVERFLOW_SOCKET_RADIUS = 4;
+export const OVERFLOW_ROLE_HIT_HEIGHT = 10;
+export const OVERFLOW_SOCKET_OFFSETS = {
+  above: { alias: 18, local: 6 },
+  below: { alias: 6, local: 18 }
+} as const;
 export const ARROW_TIP_INSET = 15;
 
 export const fixtureNodes: readonly FixtureNode[] = [
@@ -141,7 +151,7 @@ export function cardHeight(node: FixtureNode): number {
 /** Card height when only the number of rows per side is known. */
 export function cardHeightForPortCounts(left: number, right: number): number {
   const rowCount = Math.max(left, right);
-  return PORTS_TOP + rowCount * PORT_ROW_HEIGHT + 14;
+  return PORTS_TOP + rowCount * PORT_ROW_HEIGHT + OVERFLOW_RAIL_HEIGHT;
 }
 
 export interface Point { x: number; y: number }
@@ -199,8 +209,7 @@ const entrySide = (entry: PortLayoutEntry | PortAttachment) => 'port' in entry ?
 
 export const portRowCenter = (row: number): number => PORTS_TOP + (row + 0.5) * PORT_ROW_HEIGHT;
 
-export const overflowSocketOffset = (direction: OverflowDirection, role: TakeoffRole): number =>
-  direction === 'above' ? (role === 'alias' ? 5 : 15) : (role === 'alias' ? 8 : 23);
+export const overflowSocketOffset = (direction: OverflowDirection, role: TakeoffRole): number => OVERFLOW_SOCKET_OFFSETS[direction][role];
 
 function portPointAt(node: FixtureNode, entry: PortLayoutEntry | PortAttachment, position: Point): Point {
   return {

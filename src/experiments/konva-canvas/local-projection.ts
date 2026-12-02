@@ -36,7 +36,7 @@ export interface LocalGraphProjection {
 
 const compareText = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
 
-function safeRendererId(prefix: string, value: string): string {
+export function safeRendererId(prefix: string, value: string): string {
   // Encode UTF-16 code units, including unmatched surrogates, with an ASCII-only alphabet.
   let encoded = '';
   for (let i = 0; i < value.length; i += 1) encoded += value.charCodeAt(i).toString(16).padStart(4, '0');
@@ -175,6 +175,19 @@ export class LocalWirePairs {
     this.pairs.set(key, pair);
     this.pairByWire.set(edge.id, pair);
     pair[forward ? 0 : 1].wires.push(edge);
+  }
+
+  remove(edge: FixtureEdge): string[] {
+    const pair = this.pairByWire.get(edge.id);
+    if (!pair) return [];
+    this.pairByWire.delete(edge.id);
+    const from = edge.from.nodeId, to = edge.to.nodeId;
+    const forward = from < to;
+    const direction = pair[forward ? 0 : 1];
+    const index = direction.wires.findIndex(({ id }) => id === edge.id);
+    if (index >= 0) direction.wires.splice(index, 1);
+    if (!pair[0].wires.length && !pair[1].wires.length) this.pairs.delete(forward ? `${from}:${to}` : `${to}:${from}`);
+    return pair.flatMap(({ wires }) => wires.map(({ id }) => id));
   }
 
   /** Update both directions of affected pairs; report only wires with changed lane geometry. */

@@ -239,9 +239,9 @@ describe('Konva synthetic fixture geometry', () => {
   it.each([false, true])('routes actual reciprocal footprints without forcing both wires into a 2px slit (swap=%s)', (swap) => {
     const graph = projectLocalGraph(buildLocalGraph({ locals: [frontendOwner, exampleOwner] }), undefined, undefined, 900);
     const [upper, lower] = swap ? [...graph.nodes].reverse() : graph.nodes;
-    expect(cardHeight(upper!)).toBe(138);
-    expect(cardHeight(lower!)).toBe(138);
-    const dy = 140;
+    expect(cardHeight(upper!)).toBe(136);
+    expect(cardHeight(lower!)).toBe(136);
+    const dy = cardHeight(upper!) + 2;
     expect(dy - cardHeight(upper!)).toBe(2);
     for (const [x, y, direct] of [[258, dy, true], [257, dy, true], [242, dy, true], [241, dy, false], [218, dy, false], [120, dy, false], [0, dy, false], [258, 125, true]] as const) {
       const cards = [{ ...upper!, x: 0, y: 0 }, { ...lower!, x, y }];
@@ -450,7 +450,7 @@ describe('Konva synthetic fixture geometry', () => {
       { id: 'out-a', label: 'A', direction: 'out', side: 'right' },
       { id: 'out-b', label: 'B', direction: 'out', side: 'right' }
     ] };
-    const target: FixtureNode = { id: 'tall', name: 'Tall', x: 150, y: 190, width: 218, ports: [
+    const target: FixtureNode = { id: 'tall', name: 'Tall', x: 150, y: cardHeight(source) + 48, width: 218, ports: [
       { id: 'in-a', label: 'A', direction: 'in', side: 'left' },
       { id: 'in-b', label: 'B', direction: 'in', side: 'left' },
       { id: 'extra', label: 'Extra', direction: 'in', side: 'left' },

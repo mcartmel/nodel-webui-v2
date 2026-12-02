@@ -11,6 +11,11 @@ export function hitsSocket(point: Point, center: Point, radius: number): boolean
 interface SocketHit<Slot> extends SocketId { slot: Slot }
 type Press = Pick<PointerEvent, 'pointerId' | 'clientX' | 'clientY' | 'pointerType'>;
 
+export function exceededPointerSlop(start: Press, current: Pick<Press, 'clientX' | 'clientY'>): boolean {
+  const slop = start.pointerType === 'touch' ? 8 : 5;
+  return (current.clientX - start.clientX) ** 2 + (current.clientY - start.clientY) ** 2 > slop ** 2;
+}
+
 export class SocketGesture<Slot> {
   private armed: { pointer: Press; hit: SocketHit<Slot> } | undefined;
   // Konva also emits a mouse click or touch tap for this press. Keep ownership
@@ -29,8 +34,7 @@ export class SocketGesture<Slot> {
     const armed = this.armed;
     const start = armed?.pointer;
     if (!armed || !start || start.pointerId !== pointer.pointerId) return undefined;
-    const slop = start.pointerType === 'touch' ? 8 : 5;
-    if ((pointer.clientX - start.clientX) ** 2 + (pointer.clientY - start.clientY) ** 2 <= slop ** 2) return undefined;
+    if (!exceededPointerSlop(start, pointer)) return undefined;
     this.cancel();
     return armed.hit;
   }

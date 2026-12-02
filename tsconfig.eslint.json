@@ -10,6 +10,7 @@
     "test",
     "e2e",
     "experiments/konva-browser/local-mode.pw.ts",
+    "experiments/konva-browser/overflow-rails.pw.ts",
     "experiments/konva-browser/edge-navigation.pw.ts",
     "experiments/konva-browser/session-layout.pw.ts",
     "scripts/**/*.mjs",

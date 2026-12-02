@@ -95,7 +95,7 @@ describe('local topology graph, layout, and renderer projection', () => {
     expect(initial.initialGroup?.bounds.width).toBeGreaterThan(0);
   });
 
-  it('arranges automatic cards around dragged anchors using expanded footprints', () => {
+  it('keeps 180 clearance between independently connected components around a pin', () => {
     const graph = buildLocalGraph({ locals: [
       { name: 'Owner A', readState: 'read', actions: [{ alias: 'next', node: 'Peer A', endpoint: 'Run' }] },
       { name: 'Owner B', readState: 'read', actions: [{ alias: 'next', node: 'Peer B', endpoint: 'Run' }] }
@@ -108,6 +108,211 @@ describe('local topology graph, layout, and renderer projection', () => {
     expect(proposed).not.toHaveProperty(fixed);
     const point = proposed.get(ids[1]!)!;
     expect(point.x >= 100 + 460 + 180 || point.x + 120 + 180 <= 100 || point.y >= 100 + 520 + 180 || point.y + 90 + 180 <= 100).toBe(true);
+  });
+
+  it('preserves component column alignment and uses 150-unit same-component clearance with actual footprints', () => {
+    const graph = buildLocalGraph({ locals: [
+      { name: 'Owner', readState: 'read', actions: [{ alias: 'next', node: 'Peer', endpoint: 'Run' }] },
+      { name: 'Peer', readState: 'read' }
+    ] });
+    const ids = new Map([...graph.nodes.keys()].map((id) => [localCardId(id), id]));
+    const owner = localCardId([...graph.nodes.values()].find(({ name }) => name === 'Owner')!.id);
+    const peer = localCardId([...graph.nodes.values()].find(({ name }) => name === 'Peer')!.id);
+    const footprint = { width: 218, height: 520 };
+    const current = new Map([[owner, { x: 10_000, y: 700 }], [peer, { x: 0, y: 0 }]]);
+    const footprints = new Map([...ids.keys()].map((id) => [id, footprint]));
+    const arrange = (positions: ReadonlyMap<string, { x: number; y: number }>) => arrangeDisplayedLocalGraph(
+      graph, positions, new Set([owner]), footprints, { viewportWidth: 1366, viewportHeight: 768 });
+    const first = arrange(current);
+    expect(first.get(owner)).toBeUndefined();
+    expect(first.get(peer)).toEqual({ x: 10_368, y: 700 });
+    expect(first.get(peer)!.x - current.get(owner)!.x - footprint.width).toBe(150);
+    const repeated = arrange(new Map([...current, ...first]));
+    expect(repeated).toEqual(first);
+  });
+
+  it('keeps 180 clearance from saved reservations belonging to other components', () => {
+    const graph = buildLocalGraph({ locals: [
+      { name: 'Owner', readState: 'read', actions: [{ alias: 'next', node: 'Peer', endpoint: 'Run' }] },
+      { name: 'Peer', readState: 'read' }
+    ] });
+    const ids = new Map([...graph.nodes.keys()].map((id) => [localCardId(id), id]));
+    const owner = localCardId([...graph.nodes.values()].find(({ name }) => name === 'Owner')!.id);
+    const peer = localCardId([...graph.nodes.values()].find(({ name }) => name === 'Peer')!.id);
+    const footprint = { width: 218, height: 520 };
+    const current = new Map([[owner, { x: 10_000, y: 700 }], [peer, { x: 0, y: 0 }]]);
+    const arranged = arrangeDisplayedLocalGraph(graph, current, new Set([owner]),
+      new Map([...ids.keys()].map((id) => [id, footprint])), { viewportWidth: 1366, viewportHeight: 768 },
+      [{ id: 'reserved-component-card', x: 10_368, y: 700, ...footprint }]);
+    const point = arranged.get(peer)!;
+    expect(point.x >= 10_368 + footprint.width + 180 || point.x + footprint.width + 180 <= 10_368 ||
+      point.y >= 700 + footprint.height + 180 || point.y + footprint.height + 180 <= 700).toBe(true);
+  });
+
+  it('clears a reservation in the preferred column without escaping past distant reservations', () => {
+    const graph = buildLocalGraph({ locals: [
+      { name: 'Owner', readState: 'read', actions: [{ alias: 'next', node: 'Peer', endpoint: 'Run' }] },
+      { name: 'Peer', readState: 'read' }
+    ] });
+    const [owner, peer] = [...graph.nodes.keys()].sort();
+    const footprint = { width: 218, height: 112 };
+    const footprints = new Map([...graph.nodes.keys()].map(id => [id, footprint]));
+    const current = new Map([[owner!, { x: 0, y: 0 }], [peer!, { x: 368, y: 0 }]]);
+    const reservations = [[368, 0], [-10_000, 0], [10_000, 0], [0, -10_000], [0, 10_000]]
+      .map(([x, y], index) => ({ id: `saved-${index}`, x: x!, y: y!, ...footprint }));
+    const arrange = (obstacles: typeof reservations, positions = current) =>
+      arrangeLocalGraph(graph, positions, new Set([owner!]), {}, indexLocalGraphGeometry(graph), footprints, obstacles);
+    const arranged = arrange(reservations);
+    expect(arranged.has(owner!)).toBe(false);
+    expect(arranged.get(peer!)?.x).toBe(368);
+    expect(Math.abs(arranged.get(peer!)!.y)).toBe(112 + 180);
+    expect(arrange([...reservations].reverse(), new Map([...current, ...arranged]))).toEqual(arranged);
+  });
+
+  it('uses the actual widths of automatic cards to lay out a three-column chain', () => {
+    const graph = buildLocalGraph({ locals: [
+      { name: 'A', readState: 'read', actions: [{ alias: 'next', node: 'B', endpoint: 'Run' }] },
+      { name: 'B', readState: 'read', actions: [{ alias: 'next', node: 'C', endpoint: 'Run' }] },
+      { name: 'C', readState: 'read' }
+    ] });
+    const ids = [...graph.nodes.keys()].sort();
+    const footprints = new Map(ids.map(id => [id, { width: 500, height: 112 }]));
+    const arranged = arrangeLocalGraph(graph, placeLocalGraph(graph), new Set(), {}, indexLocalGraphGeometry(graph), footprints);
+    expect(ids.map(id => arranged.get(id))).toEqual([{ x: 0, y: 0 }, { x: 650, y: 0 }, { x: 1_300, y: 0 }]);
+  });
+
+  it('clears an off-layout pin without moving either of two overlapping pins', () => {
+    const graph = buildLocalGraph({ locals: [
+      { name: 'A', readState: 'read', actions: [{ alias: 'next', node: 'B', endpoint: 'Run' }] },
+      { name: 'B', readState: 'read', actions: [{ alias: 'next', node: 'C', endpoint: 'Run' }] },
+      { name: 'C', readState: 'read' }
+    ] });
+    const [a, b, c] = [...graph.nodes.keys()].sort();
+    const pin = { x: 0, y: 0 };
+    const current = new Map([[a!, pin], [b!, { x: 368, y: 0 }], [c!, pin]]);
+    const footprints = new Map([[a!, { width: 218, height: 112 }], [b!, { width: 218, height: 112 }], [c!, { width: 400, height: 112 }]]);
+    const arranged = arrangeLocalGraph(graph, current, new Set([a!, c!]), {}, indexLocalGraphGeometry(graph), footprints);
+    expect(arranged).toEqual(new Map([[b!, { x: 368, y: -140 }]]));
+    expect([current.get(a!), current.get(c!)]).toEqual([{ x: 0, y: 0 }, { x: 0, y: 0 }]);
+  });
+
+  it('moves a large isolated inventory grid as one block around a reservation', () => {
+    const graph = buildLocalGraph({ locals: Array.from({ length: 4 }, (_, index) => ({ name: `Idle ${index}`, readState: 'read' as const })) });
+    const geometry = indexLocalGraphGeometry(graph);
+    const actualGeometry = { ...geometry, heightsByNode: new Map([...geometry.heightsByNode.keys()].map(id => [id, 112])) };
+    const logical = placeLocalGraph(graph, {}, actualGeometry);
+    const current = new Map([...logical].map(([id, point]) => [localCardId(id), point]));
+    const first = [...current.entries()][0]!;
+    const reservation = { id: 'reserved-isolated', x: first[1].x, y: first[1].y, width: 218, height: 112 };
+    const footprints = new Map([...current.keys()].map(id => [id, { width: 218, height: 112 }]));
+    const arranged = arrangeDisplayedLocalGraph(graph, current, new Set(), footprints, {}, [reservation]);
+    const deltas = [...arranged].map(([id, point]) => {
+      const before = current.get(id)!;
+      return [point.x - before.x, point.y - before.y];
+    });
+    expect(new Set(deltas.map(([x, y]) => `${x},${y}`)).size).toBe(1);
+    for (const [id, point] of arranged) {
+      const width = footprints.get(id)!.width;
+      const height = footprints.get(id)!.height;
+      expect(point.x + width <= reservation.x - 180 || reservation.x + reservation.width + 180 <= point.x ||
+        point.y + height <= reservation.y - 180 || reservation.y + reservation.height + 180 <= point.y).toBe(true);
+    }
+  });
+
+  it.each([[9, 150_000], [42, 150_000], [42, 0]] as const)('moves a %i-peer hub fan pinned at y=%i clear of 1,200 saved reservations as a block', (count, hubY) => {
+    const graph = buildLocalGraph({ locals: [
+      { name: 'ZHub', readState: 'read', actions: Array.from({ length: count }, (_, index) => ({ alias: `A${index}`, node: `A${String(index).padStart(2, '0')}`, endpoint: 'Run' })) },
+      ...Array.from({ length: count }, (_, index) => ({ name: `A${String(index).padStart(2, '0')}`, readState: 'read' as const }))
+    ] });
+    const cards = new Map([...graph.nodes.keys()].map(id => [localCardId(id), id]));
+    const hub = localCardId([...graph.nodes.values()].find(({ name }) => name === 'ZHub')!.id);
+    const canonical = placeLocalGraph(graph);
+    const current = new Map([...cards].map(([card, logical]) => [card, canonical.get(logical)!]));
+    current.set(hub, { x: 0, y: hubY });
+    const reservations = Array.from({ length: 1_200 }, (_, index) => {
+      const position = hubY === 0 && index > 0 ? { x: index % 2 ? 10_000 : -10_000, y: 250 * (index - 600) }
+        : { x: 368, y: hubY - 250 * index };
+      return { id: `saved-${index}`, ...position, width: 218, height: 112 };
+    });
+    const footprints = new Map([...cards.keys()].map(id => [id, { width: 218, height: 112 }]));
+    const arranged = arrangeDisplayedLocalGraph(graph, current, new Set([hub]), footprints, {}, reservations);
+    expect(arranged.size).toBe(count);
+    expect(arranged.has(hub)).toBe(false);
+    expect([...arranged.values()].every(point => Math.abs(point.x) <= 1_000_000 && Math.abs(point.y) <= 1_000_000)).toBe(true);
+    expect(new Set([...arranged.values()].map(point => point.x)).size).toBe(1);
+    if (hubY === 0) expect([...arranged.values()][0]!.x).toBe(766);
+    const rows = [...arranged.values()].map(point => point.y).sort((a, b) => a - b);
+    expect(rows.slice(1).every((y, index) => y - rows[index]! === 112 + 28)).toBe(true);
+    for (const [id, point] of arranged) {
+      const footprint = footprints.get(id)!;
+      expect(reservations.every(other => point.x + footprint.width + 180 <= other.x || other.x + other.width + 180 <= point.x ||
+        point.y + footprint.height + 180 <= other.y || other.y + other.height + 180 <= point.y)).toBe(true);
+    }
+  });
+
+  function bypassGraph() {
+    const target = (...names: string[]) => names.map((node, index) => ({ alias: `to ${node} ${index}`, node, endpoint: 'Run' }));
+    return buildLocalGraph({ locals: [
+      { name: 'N1', readState: 'read', actions: target('N2', 'N8') },
+      { name: 'N2', readState: 'read', actions: target('N6') },
+      { name: 'N3', readState: 'read', actions: target('N4', 'N1', 'N6') },
+      { name: 'N5', readState: 'read', actions: target('N6') },
+      { name: 'N7', readState: 'read', actions: target('N0', 'N1', 'N5') },
+      ...['N0', 'N4', 'N6', 'N8'].map(name => ({ name, readState: 'read' as const }))
+    ] });
+  }
+
+  it('keeps the bypass layout settled when a second card is pinned in place after a fractional Arrange', () => {
+    const graph = bypassGraph();
+    const options = { viewportWidth: 1366, viewportHeight: 768 };
+    const current = placeLocalGraph(graph, options);
+    const nodeId = (name: string) => [...graph.nodes.values()].find(node => node.name === name)!.id;
+    const n7 = nodeId('N7');
+    const n6 = nodeId('N6');
+    current.set(n7, { x: 0.1, y: 0.2 });
+    const first = arrangeLocalGraph(graph, current, new Set([n7]), options);
+    const settled = new Map([...current, ...first]);
+    // N6 sorts before N7, so it now defines the translation back to the base layout.
+    const again = arrangeLocalGraph(graph, settled, new Set([n7, n6]), options);
+    expect(again.size).toBe(7);
+    expect(again.has(n6) || again.has(n7)).toBe(false);
+    for (const [id, point] of again) {
+      expect(Math.abs(point.x - settled.get(id)!.x)).toBeLessThanOrEqual(1e-9);
+      expect(Math.abs(point.y - settled.get(id)!.y)).toBeLessThanOrEqual(1e-9);
+    }
+  });
+
+  it.each([{ x: 0, y: 0 }, { x: 10_000, y: 700 }])('keeps the preferred N1-N8 bypass layout unchanged with N2 pinned and offset $x,$y', (offset) => {
+    const graph = bypassGraph();
+    const ids = new Map([...graph.nodes.values()].map(node => [localCardId(node.id), node.id]));
+    const geometry = indexLocalGraphGeometry(graph);
+    const preferred = placeLocalGraph(graph, {}, { ...geometry, heightsByNode: new Map([...geometry.heightsByNode.keys()].map(id => [id, 112])) });
+    const current = new Map([...ids].map(([card, logical]) => {
+      const point = preferred.get(logical)!;
+      return [card, { x: point.x + offset.x, y: point.y + offset.y }];
+    }));
+    const n2 = localCardId([...graph.nodes.values()].find(({ name }) => name === 'N2')!.id);
+    const arranged = arrangeDisplayedLocalGraph(graph, current, new Set([n2]),
+      new Map([...current.keys()].map(id => [id, { width: 218, height: 112 }])), {});
+    expect(arranged).toEqual(new Map([...current].filter(([id]) => id !== n2)));
+  });
+
+  it('keeps translated automatic cards inside world limits around a pin near the positive edge', () => {
+    const graph = buildLocalGraph({ locals: [
+      { name: 'Owner', readState: 'read', actions: [{ alias: 'next', node: 'Peer', endpoint: 'Run' }] },
+      { name: 'Peer', readState: 'read' }
+    ] });
+    const cardByName = (name: string) => localCardId([...graph.nodes.values()].find(node => node.name === name)!.id);
+    const owner = cardByName('Owner');
+    const peer = cardByName('Peer');
+    const current = new Map([[owner, { x: 999_900, y: 300 }], [peer, { x: 0, y: 0 }]]);
+    const arranged = arrangeDisplayedLocalGraph(graph, current, new Set([owner]),
+      new Map([[owner, { width: 218, height: 112 }], [peer, { width: 218, height: 112 }]]), {});
+    const point = arranged.get(peer)!;
+    expect(Math.abs(point.x)).toBeLessThanOrEqual(1_000_000);
+    expect(Math.abs(point.y)).toBeLessThanOrEqual(1_000_000);
+    expect(point.x + 218 <= 999_900 - 150 || point.x >= 999_900 + 218 + 150 ||
+      point.y + 112 <= 300 - 28 || point.y >= 300 + 112 + 28).toBe(true);
   });
 
   it('keeps a pinned peer at 10000 fixed and arranges its related cards nearby without overlap', () => {
@@ -154,7 +359,7 @@ describe('local topology graph, layout, and renderer projection', () => {
     const byName = (name: string) => [...graph.nodes.values()].find((node) => node.name === name)!;
     const point = (name: string) => positions.get(byName(name).id)!;
     expect(point('Example 1').x).toBe(368);
-    expect(point('Example 1').y).toBeCloseTo(-46);
+    expect(point('Example 1').y).toBeCloseTo(12 - cardHeight(projection.nodes.find((node) => node.name === 'Example 1')!) / 2);
     expect(point('Example 2')).toEqual({ x: 0, y: 0 });
     expect(point('Example Frontend')).toEqual({ x: 736, y: 0 });
 

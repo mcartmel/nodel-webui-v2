@@ -1,5 +1,7 @@
+import type { PreviewDiscoveryOutcome, PreviewPaintSource, PreviewRelease } from './preview-coordinator';
+
 export type StartupShellAction = 'show-now' | 'preview-release' | 'show-all-discovered' | 'arrange-by-connections';
-export type PreviewReleaseReason = 'show-now' | 'deadline' | 'priority-settled' | 'local-connected';
+export type PreviewReleaseReason = PreviewRelease;
 
 export interface StartupShellCounts {
   discovered: number;
@@ -16,6 +18,8 @@ export interface StartupShellSettlement {
   emptyConfirmed?: boolean;
   failed?: boolean;
   incomplete?: boolean;
+  /** Live discovery can be empty or unavailable while a remembered map is visible. */
+  liveOutcome?: PreviewDiscoveryOutcome;
 }
 
 export interface TopologyStartupShell {
@@ -26,10 +30,11 @@ export interface TopologyStartupShell {
   readonly releaseReason: PreviewReleaseReason | undefined;
   readonly generation: number;
   release(reason?: PreviewReleaseReason): void;
-  painted(generation?: number): boolean;
+  painted(generation?: number, source?: PreviewPaintSource): boolean;
   update(counts: StartupShellCounts): void;
   settled(result?: StartupShellSettlement): void;
   setControls(options: { showAll?: boolean; arrange?: boolean }): void;
+  setArrangePreflight(callback: () => boolean): void;
   setRendererError(): void;
   retain(): void;
   setGeneration(): number;
@@ -58,9 +63,12 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
   const showNow = doc.querySelector<HTMLButtonElement>('[data-topology-show-now]');
   const showAll = doc.querySelector<HTMLButtonElement>('[data-topology-show-all]');
   const arrange = doc.querySelector<HTMLButtonElement>('[data-topology-arrange]');
+  const arrangeDialog = doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]');
+  const arrangeForm = doc.querySelector<HTMLFormElement>('[data-topology-arrange-form]');
   const fixtureSummary = doc.querySelector<HTMLElement>('[data-fixture-summary]');
   const shortSummary = doc.querySelector<HTMLElement>('[data-topology-short-summary]');
   const accessibleSummary = doc.querySelector<HTMLElement>('[data-topology-accessible-summary]');
+  const mapStatus = doc.querySelector<HTMLElement>('[data-topology-map-status]');
   const countsText = doc.querySelector<HTMLElement>('[data-topology-counts]');
   const activityTooltip = doc.querySelector<HTMLElement>('[data-topology-activity-tooltip]');
   const progressBar = doc.querySelector<HTMLElement>('.topology-startup-bar');
@@ -70,23 +78,43 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
   let generation = 1;
   let released = false;
   let releaseReason: PreviewReleaseReason | undefined;
-  let painted = false;
+  let painted: PreviewPaintSource | undefined;
   let terminal = false;
+  let terminalOutcome: PreviewDiscoveryOutcome | 'renderer-unavailable' | undefined;
   let deadlineTimer: number | undefined;
   let lastCounts: StartupShellCounts = { discovered: 0, shown: 0, inspected: 0, state: 'discovering' };
   let terminalQualifier = '';
   let showRequested = Boolean(win.__topologyShowNowRequested);
+  let arrangePreflight: (() => boolean) | undefined;
+  let arrangeDialogGeneration: number | undefined;
 
   const emit = (action: StartupShellAction) => {
     for (const callback of listeners.get(action) ?? []) callback();
   };
   const dispatch = (action: StartupShellAction) => win.dispatchEvent(new CustomEvent(`topology-${action}`));
+  const historicalStatus = () => {
+    if (painted !== 'cache' || terminalOutcome === 'renderer-unavailable') return '';
+    switch (terminalOutcome) {
+      case 'confirmed-empty': return 'Last-known map — No current nodes found in this scan';
+      case 'unavailable': return 'Last-known map — Live discovery unavailable';
+      case 'incomplete': return 'Last-known map — Live coverage incomplete';
+      case 'settled': return 'Last-known map — Live check finished';
+      default: return 'Last-known map — Checking';
+    }
+  };
   const updateShortSummary = () => {
+    const historical = historicalStatus();
+    if (mapStatus && mapStatus.textContent !== historical) mapStatus.textContent = historical;
     if (!shortSummary) return;
     const source = fixtureSummary?.textContent?.trim() ?? '';
+    shortSummary.title = source;
     const countMatch = source.match(/^([\d,]+) discovered · ([\d,]+) shown/);
     const discovered = countMatch?.[1] ? Number(countMatch[1].replaceAll(',', '')) : lastCounts.discovered;
     const shown = countMatch?.[2] ? Number(countMatch[2].replaceAll(',', '')) : lastCounts.shown;
+    if (historical) {
+      shortSummary.textContent = discovered ? `${historical} · ${discovered} discovered live` : historical;
+      return;
+    }
     const sourceQualifier = source.includes('HTTP inventory failed') ? 'Inventory unavailable'
       : source.includes('scheduler settled') ? (source.includes('coverage limited') ? 'Coverage limited' : 'Settled')
         : '';
@@ -95,9 +123,10 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
   };
   const updateActivity = () => {
     if (!realMode || !activity) return;
+    const historical = historicalStatus();
     const counts = [
-      `${lastCounts.discovered} discovered`,
-      `${lastCounts.shown} shown`,
+      `${lastCounts.discovered} discovered${historical ? ' live' : ''}`,
+      historical ? '' : `${lastCounts.shown} shown`,
       `${lastCounts.inspected} inspected`,
       lastCounts.pending === undefined ? '' : `${lastCounts.pending} pending`,
       lastCounts.unsuccessful === undefined ? '' : `${lastCounts.unsuccessful} unsuccessful`,
@@ -105,7 +134,7 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
       lastCounts.coverage || ''
     ].filter(Boolean).join(' · ');
     const detailedSummary = fixtureSummary?.textContent?.trim() ?? '';
-    const detail = detailedSummary ? `${counts} · ${detailedSummary}` : counts;
+    const detail = [historical, counts, detailedSummary].filter(Boolean).join(' · ');
     activity.setAttribute('aria-label', `Discovery details. ${detail}`);
     if (activityTooltip) activityTooltip.textContent = detail;
     if (countsText) countsText.textContent = detail;
@@ -140,7 +169,25 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
   win.addEventListener('topology-show-now', onShowNow);
   showNow?.addEventListener('click', onShowNow);
   showAll?.addEventListener('click', () => { emit('show-all-discovered'); dispatch('show-all-discovered'); });
-  arrange?.addEventListener('click', () => { emit('arrange-by-connections'); dispatch('arrange-by-connections'); });
+  arrange?.addEventListener('click', () => {
+    if (!realMode || !arrangeDialog || arrangeDialog.open || !arrangePreflight?.()) return;
+    arrangeDialogGeneration = generation;
+    arrangeDialog.showModal();
+  });
+  arrangeDialog?.addEventListener('cancel', () => arrange?.focus());
+  arrangeForm?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (!arrangeDialog?.open) return;
+    const confirmed = (event.submitter as HTMLButtonElement | null)?.value === 'confirm';
+    const currentGeneration = arrangeDialogGeneration === generation;
+    arrangeDialog.close();
+    arrangeDialogGeneration = undefined;
+    arrange?.focus();
+    if (confirmed && realMode && currentGeneration && arrangePreflight?.()) {
+      emit('arrange-by-connections');
+      dispatch('arrange-by-connections');
+    }
+  });
 
   const hideStartup = () => {
     if (scrim) scrim.hidden = true;
@@ -163,8 +210,8 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
       if (deadlineTimer !== undefined) win.clearTimeout(deadlineTimer);
       if (showNow) showNow.hidden = true;
       if (reason === 'show-now') showRequested = true;
-      if (!painted && lastCounts.discovered === 0 && !terminal) {
-        if (status) status.textContent = 'Waiting for node data…';
+      if (!painted && lastCounts.discovered === 0 && !terminal && status) {
+        status.textContent = reason === 'cache-ready' ? 'Preparing topology preview…' : 'Waiting for node data…';
       }
       if (painted || terminal) hideStartup();
       else if (activity) activity.hidden = false;
@@ -173,12 +220,14 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
       for (const callback of releaseListeners) callback();
       win.dispatchEvent(new CustomEvent('topology-preview-release', { detail: { reason, generation, at } }));
     },
-    painted(expectedGeneration = generation) {
+    painted(expectedGeneration = generation, source = 'live') {
       if (!realMode || expectedGeneration !== generation || painted) return false;
-      if (!released) shell.release('local-connected');
-      painted = true;
+      painted = source;
+      if (!released) shell.release(source === 'cache' ? 'cache-ready' : 'local-connected');
       hideStartup();
       if (!terminal && activity) activity.hidden = false;
+      updateActivity();
+      updateShortSummary();
       return true;
     },
     update(next) {
@@ -186,7 +235,7 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
       lastCounts = { ...next };
       updateActivity();
       updateShortSummary();
-      if (released && !painted && next.discovered === 0 && next.state === 'waiting' && status) {
+      if (released && !painted && !terminal && releaseReason !== 'cache-ready' && next.discovered === 0 && next.state === 'waiting' && status) {
         status.textContent = 'Waiting for node data…';
       }
       if (next.discovered > 0) shell.setControls({ showAll: next.shown < next.discovered, arrange: next.shown > 0 });
@@ -195,8 +244,11 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
       if (!realMode) return;
       terminal = true;
       released = true;
+      terminalOutcome = result.liveOutcome ?? (result.failed ? 'unavailable' : result.incomplete ? 'incomplete'
+        : result.emptyConfirmed ? 'confirmed-empty' : 'settled');
       if (showNow) showNow.hidden = true;
-      if (lastCounts.discovered === 0) {
+      // A first draw, not the number of live discoveries, proves the canvas is usable.
+      if (!painted && lastCounts.discovered === 0) {
         if (result.failed) {
           terminalQualifier = 'Unavailable';
           if (status) status.textContent = 'Discovery unavailable';
@@ -207,7 +259,7 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
           terminalQualifier = 'No nodes found';
           if (status) status.textContent = 'No nodes found';
         } else {
-          terminalQualifier = result.failed ? 'Unavailable' : 'Settled';
+          terminalQualifier = 'Settled';
           if (status) status.textContent = 'No usable node data';
         }
         if (scrim) scrim.hidden = false;
@@ -218,6 +270,7 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
       if (activity) activity.hidden = true;
       showActivityTooltip(false);
       if (progressBar) progressBar.hidden = true;
+      updateActivity();
       updateShortSummary();
     },
     setControls(options) {
@@ -225,10 +278,12 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
       if (showAll) showAll.hidden = !options.showAll;
       if (arrange) arrange.hidden = !options.arrange;
     },
+    setArrangePreflight(callback) { arrangePreflight = callback; },
     setRendererError() {
       if (!realMode) return;
       terminal = true;
       released = true;
+      terminalOutcome = 'renderer-unavailable';
       hideStartup();
       if (status) status.textContent = 'Canvas rendering is unavailable.';
       terminalQualifier = 'Renderer unavailable';
@@ -238,7 +293,7 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
       if (!realMode) return;
       generation += 1;
       released = true;
-      painted = true;
+      painted ??= 'live';
       terminal = false;
       hideStartup();
       if (showNow) showNow.hidden = true;

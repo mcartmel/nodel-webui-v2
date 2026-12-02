@@ -71,7 +71,10 @@ export interface EdgeNavigationOptions {
 export class EdgeNavigation {
   private readonly buttons = new Map<EdgeDirection, HTMLButtonElement>();
   private readonly cardCache = new Map<string, CardBounds>();
+  private readonly classified = new Map<string, EdgeDirection>();
+  private readonly counts = new Map<EdgeDirection, number>();
   private geometryDirty = true;
+  private cameraDirty = true;
   private camera: EdgeNavigationCamera = { width: 0, height: 0, x: 0, y: 0, scale: 1 };
   private scanFrame: number | undefined;
   private movingTimer: ReturnType<typeof setInterval> | undefined;
@@ -114,6 +117,7 @@ export class EdgeNavigation {
 
   updateViewport(camera: EdgeNavigationCamera): void {
     if (this.disposed) return;
+    if (Object.keys(camera).some(key => camera[key as keyof EdgeNavigationCamera] !== this.camera[key as keyof EdgeNavigationCamera])) this.cameraDirty = true;
     this.camera = camera;
     this.scheduleScan();
   }
@@ -121,6 +125,7 @@ export class EdgeNavigation {
   updateDuringCameraGesture(camera: EdgeNavigationCamera): void {
     if (this.disposed) return;
     this.camera = camera;
+    this.cameraDirty = true;
     this.setCameraMoving(true);
     if (this.gestureEndTimer !== undefined) clearTimeout(this.gestureEndTimer);
     this.gestureEndTimer = setTimeout(() => {
@@ -134,6 +139,31 @@ export class EdgeNavigation {
     if (this.disposed || !this.buttons.size) return;
     this.geometryDirty = true;
     this.scheduleScan();
+  }
+
+  /** Bounded membership/geometry delta from the remembered renderer. */
+  updateCard(card: CardBounds): void {
+    if (this.disposed || !this.buttons.size) return;
+    this.cardCache.set(card.id, card);
+    this.classify(card.id, classifyCard(card, this.camera)?.direction);
+    this.scheduleScan();
+  }
+
+  removeCard(id: string): void {
+    if (!this.cardCache.delete(id)) return;
+    this.classify(id);
+    this.scheduleScan();
+  }
+
+  private classify(id: string, direction?: EdgeDirection): void {
+    const before = this.classified.get(id);
+    if (before === direction) return;
+    if (before) this.counts.set(before, (this.counts.get(before) ?? 1) - 1);
+    if (!direction) this.classified.delete(id);
+    else {
+      this.classified.set(id, direction);
+      this.counts.set(direction, (this.counts.get(direction) ?? 0) + 1);
+    }
   }
 
   setCameraMoving(moving: boolean): void {
@@ -161,6 +191,8 @@ export class EdgeNavigation {
     this.gestureEndTimer = undefined;
     this.buttons.clear();
     this.cardCache.clear();
+    this.classified.clear();
+    this.counts.clear();
     this.geometryDirty = false;
     this.options.container.querySelector('.edge-navigation')?.remove();
   }
@@ -179,12 +211,17 @@ export class EdgeNavigation {
       this.cardCache.clear();
       for (const card of this.options.cards()) this.cardCache.set(card.id, { ...card });
       this.geometryDirty = false;
+      this.cameraDirty = true;
     }
-    const grouped = classifyCards(this.cardCache.values(), this.camera);
+    if (this.cameraDirty) {
+      this.classified.clear();
+      this.counts.clear();
+      for (const card of this.cardCache.values()) this.classify(card.id, classifyCard(card, this.camera)?.direction);
+      this.cameraDirty = false;
+    }
     for (const direction of DIRECTIONS) {
       const button = this.buttons.get(direction)!;
-      const matches = grouped.get(direction)!;
-      const count = matches.length;
+      const count = this.counts.get(direction) ?? 0;
       const hidden = count === 0;
       if (button.hidden !== hidden) {
         if (hidden && document.activeElement === button) this.options.focusFallback().focus({ preventScroll: true });

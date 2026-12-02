@@ -136,10 +136,10 @@ describe('live canvas session integration', () => {
   async function mount(graph: LocalGraph) {
     const { createLocalRenderer } = await import('../src/experiments/konva-canvas/main');
     const Konva = (await import('konva')).default;
-    const shell = { generation: 1, releaseReason: 'deadline', on: () => () => {}, update: () => {}, setControls: () => {} } as unknown as TopologyStartupShell;
+    const shell = { generation: 1, releaseReason: 'deadline', on: () => () => {}, update: () => {}, setControls: () => {}, setArrangePreflight: () => {} } as unknown as TopologyStartupShell;
     const view = await createLocalRenderer(shell);
     expect(view.renderer.mount(graph, () => {})).toBe(true);
-    return { view, stage: Konva.stages.at(-1)! };
+    return { view, stage: Konva.stages.at(-1)!, advanceGeneration: () => { Object.assign(shell, { generation: shell.generation + 1 }); } };
   }
 
   it('keeps the prior snapshot during a zero-size flush, then applies an early zoom and saves the first placements', async () => {
@@ -168,7 +168,7 @@ describe('live canvas session integration', () => {
     expect(layout()).toEqual({ version: 1, ...initial });
   });
 
-  it('saves new cards through a hidden flush, retains pending partial IDs, and prunes absent IDs only when settled and authoritative', async () => {
+  it('retains pending live-only positions through incomplete and authoritative complete scans', async () => {
     const missing = idFor('Departed');
     const later = idFor('Later');
     writeLayout({ camera: { cx: 60, cy: 50, scale: 1 }, cards: [[missing, -500, -300, true], [later, 0, 0, true]] });
@@ -195,8 +195,9 @@ describe('live canvas session integration', () => {
       expect(layout().cards).toContainEqual([missing, -500, -300, true]);
     }
     view.progress(graphFor('First', 'Later'), batch('complete', 'complete'));
+    click('zoom-in');
     hide();
-    expect(layout().cards.map(([id]) => id)).not.toContain(missing);
+    expect(layout().cards).toContainEqual([missing, -500, -300, true]);
     expect(layout().cards).toContainEqual([later, 0, 0, true]);
   });
 
@@ -261,22 +262,75 @@ describe('live canvas session integration', () => {
     card.fire('dragstart', { target: card });
     card.position({ x: cardStart.x + 150, y: cardStart.y + 90 });
     card.fire('dragmove', { target: card });
-    stage.fire('dragstart', { target: stage });
-    stage.position({ x: stageStart.x + 100, y: stageStart.y + 60 });
-    stage.fire('dragmove', { target: stage });
-    hide();
     expect(save).not.toHaveBeenCalled();
     view.renderer.patch(addOwner('Late card'));
     vi.advanceTimersByTime(1500);
-    hide();
     expect(save).not.toHaveBeenCalled();
     expect(layout().camera).toEqual(before.camera);
     expect(layout().cards).toContainEqual([idFor('First'), cardStart.x, cardStart.y, false]);
     card.fire('dragend', { target: card });
+    stage.fire('dragstart', { target: stage });
+    stage.position({ x: stageStart.x + 100, y: stageStart.y + 60 });
+    stage.fire('dragmove', { target: stage });
+    vi.advanceTimersByTime(1500);
+    expect(save).not.toHaveBeenCalled();
     stage.fire('dragend', { target: stage });
     hide();
     expect(layout().camera).not.toEqual(before.camera);
     expect(layout().cards).toContainEqual([idFor('First'), cardStart.x + 150, cardStart.y + 90, true]);
+  });
+
+  it('emits one before/after record and replays it only in the matching settled scene', async () => {
+    const { stage, view } = await mount(graphFor('First', 'Second'));
+    const { observeCardMovement, canReplayCardMovement, replayCardMovement } = await import('../src/experiments/konva-canvas/main');
+    resizeTo(900, 700);
+    const card = stage.findOne(`#${idFor('First')}`)!;
+    const start = card.position();
+    const final = { x: start.x + 90, y: start.y + 40 };
+    const complete = vi.fn<Parameters<typeof observeCardMovement>[0]>();
+    const stop = observeCardMovement(complete);
+    card.fire('dragstart', { target: card });
+    card.position(final);
+    card.fire('dragmove', { target: card });
+    expect(complete).not.toHaveBeenCalled();
+    card.fire('dragend', { target: card });
+    expect(complete).toHaveBeenCalledTimes(1);
+    const record = complete.mock.calls[0]![0];
+    expect(record.before).toEqual([{ id: card.id(), ...start, pinned: false }]);
+    expect(record.after).toEqual([{ id: card.id(), ...final, pinned: true }]);
+    view.setFrozen(true);
+    expect(replayCardMovement(record)).toBe(false);
+    view.setFrozen(false);
+    const zoom = stage.scaleX();
+    expect(canReplayCardMovement(record)).toBe(true);
+    expect(replayCardMovement(record)).toBe(true);
+    expect(card.position()).toEqual(start);
+    expect(stage.scaleX()).toBe(zoom);
+    expect(replayCardMovement(record)).toBe(false);
+    expect(complete).toHaveBeenCalledTimes(1);
+    hide();
+    expect(layout().cards).toContainEqual([card.id(), start.x, start.y, false]);
+    stop();
+  });
+
+  it('rejects a completed move as soon as its actual shell generation changes', async () => {
+    const { stage, advanceGeneration } = await mount(graphFor('First', 'Second'));
+    const { observeCardMovement, canReplayCardMovement, replayCardMovement } = await import('../src/experiments/konva-canvas/main');
+    resizeTo(900, 700);
+    const card = stage.findOne(`#${idFor('First')}`)!;
+    const final = { x: card.x() + 42, y: card.y() + 57 };
+    const complete = vi.fn<Parameters<typeof observeCardMovement>[0]>();
+    const stop = observeCardMovement(complete);
+    card.fire('dragstart', { target: card });
+    card.position(final);
+    card.fire('dragend', { target: card });
+    const record = complete.mock.calls[0]![0];
+    expect(canReplayCardMovement(record)).toBe(true);
+    advanceGeneration();
+    expect(canReplayCardMovement(record)).toBe(false);
+    expect(replayCardMovement(record)).toBe(false);
+    expect(card.position()).toEqual(final);
+    stop();
   });
 
   it('keeps the traced logical port across slot recycling and enrichment, then narrows to one wire', async () => {
@@ -320,6 +374,7 @@ describe('live canvas session integration', () => {
     expect(stage.find('.topology-wire')).toEqual(beforeWires);
 
     pointer('pointerdown', 0, 0); // new press on the separate page control
+    pointer('pointerup', 0, 0);
     gate.findOne<Konva.Group>('.overflow-rail-right')!.findOne('.overflow-page-hit')!.fire('click', { evt: mouse }, true);
     expect(ring()).toBeUndefined();
     expect(slot.getAttr('connectionSelected')).toBe(false);
@@ -343,15 +398,17 @@ describe('live canvas session integration', () => {
     expect(stage.find('Circle').filter(shape => shape.getAttr('connectionSelected'))).toHaveLength(2);
     expect(slot.getAttr('connectionSelected')).toBe(true);
 
-    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    stage.container().focus();
+    const key = (key: string) => stage.container().dispatchEvent(new KeyboardEvent('keydown', { key, cancelable: true }));
+    key('Escape');
     expect(status()).toBe('Connection selection cleared.');
     pointer('pointerdown');
     pointer('pointercancel');
     pointer('pointerup');
     expect(stage.find('Circle').filter(shape => shape.getAttr('connectionSelected'))).toHaveLength(0);
 
-    const key = (key: string) => document.dispatchEvent(new KeyboardEvent('keydown', { key, cancelable: true }));
     pointer('pointerdown', 0, 0);
+    pointer('pointercancel');
     stage.container().focus();
     for (let i = 0; i < 3 && !stage.container().getAttribute('aria-label')?.startsWith('Gate.'); i++) key('ArrowRight');
     key(']');

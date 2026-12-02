@@ -1,7 +1,9 @@
 import './startup-shell';
-import type { startLocalPreview } from './preview-coordinator';
-import type { createLocalRenderer } from './main';
+import type { startLocalPreview, startRememberedLocalPreview, PreviewCallbacks, RememberedPreviewCallbacks } from './preview-coordinator';
+import type { createLocalRenderer, createRememberedLocalRenderer } from './main';
 import { getPageEnrichmentLimiter } from './enrichment-limiter';
+import type { RememberedViewState } from './remembered-view-state';
+import type { RememberedOwnerEvidence } from './remembered-map-evidence';
 
 const shell = window.topologyStartupShell;
 const url = new URL(window.location.href);
@@ -9,8 +11,16 @@ const localMode = shell?.isRealMode === true;
 const generation = shell?.generation;
 const sizeSelect = document.querySelector<HTMLSelectElement>('[data-node-count]');
 const summary = document.querySelector<HTMLElement>('[data-fixture-summary]');
-let preview: ReturnType<typeof startLocalPreview> | undefined;
-let view: Awaited<ReturnType<typeof createLocalRenderer>> | undefined;
+// Off never opens the durable store on startup or mutates it. Explicit export may read its layout.
+// Explicit off preserves the live-only rollback path; synthetic mode stays isolated.
+const remembered = localMode && url.searchParams.get('rememberedMap') !== 'off';
+type LegacyRun = ReturnType<typeof startLocalPreview>;
+type RememberedRun = ReturnType<typeof startRememberedLocalPreview>;
+type View = Awaited<ReturnType<typeof createLocalRenderer>> | ReturnType<typeof createRememberedLocalRenderer>;
+let preview: LegacyRun | RememberedRun | undefined;
+let view: View | undefined;
+let state: RememberedViewState | undefined;
+let unbindBackup: (() => void) | undefined;
 let frozen = false;
 let disposed = false;
 let failed = false;
@@ -45,6 +55,8 @@ function onPageHide(event: PageTransitionEvent) {
   disposed = true;
   preview?.cancel();
   view?.dispose();
+  state?.dispose();
+  unbindBackup?.();
   shell?.setGeneration();
   sizeSelect?.removeEventListener('change', selectSource);
   window.removeEventListener('pagehide', onPageHide);
@@ -55,8 +67,8 @@ function onPageShow(event: PageTransitionEvent) {
   if (!event.persisted || !active()) return;
   syncSizeSelect();
   frozen = false;
-  view?.setFrozen(false);
   preview?.resume();
+  view?.setFrozen(false);
 }
 
 function renderFailed() {
@@ -64,6 +76,8 @@ function renderFailed() {
   failed = true;
   preview?.cancel();
   view?.dispose();
+  state?.dispose();
+  unbindBackup?.();
   shell?.setRendererError();
   const failure = document.querySelector<HTMLElement>('.canvas-failure');
   if (failure) {
@@ -90,30 +104,79 @@ if (localMode && shell) {
 
   // These independent async imports let the read-only pass run before the
   // renderer loads, and put renderer chunk/dependency failures inside a catch.
-  const discovery = import('./preview-coordinator').then(({ startLocalPreview }) => {
+  const limiter = getPageEnrichmentLimiter(window);
+  const progress: PreviewCallbacks['progress'] = (graph, batch) => {
     if (!active()) return;
-    preview = startLocalPreview(shell, {
-      progress(graph, batch) {
-        if (!active()) return;
-        if (view) view.progress(graph, batch);
-        else shell.update({ discovered: graph.nodes.size, shown: 0, inspected: batch.counts.read + batch.counts.partial,
-          state: shell.releaseReason ? 'waiting' : 'discovering' });
-      },
-      painted() { if (active() && shell.painted(generation)) view?.painted(); },
-      settled(empty) {
-        if (active()) shell.settled({ emptyConfirmed: empty === 'confirmed', failed: empty === 'unavailable', incomplete: empty === 'incomplete' });
-      },
-      failed: renderFailed
-    }, { limiter: getPageEnrichmentLimiter(window) });
-    if (frozen) preview.freeze();
+    if (view) view.progress(graph, batch);
+    else shell.update({ discovered: graph.nodes.size, shown: 0, inspected: batch.counts.read + batch.counts.partial,
+      state: shell.releaseReason ? 'waiting' : 'discovering' });
+  };
+  const callbacks: RememberedPreviewCallbacks = {
+    progress,
+    painted(source) { if (active() && shell.painted(generation, source)) view?.painted(); },
+    settled(empty, liveOutcome) {
+      if (active()) shell.settled({ emptyConfirmed: empty === 'confirmed', failed: empty === 'unavailable', incomplete: empty === 'incomplete', liveOutcome });
+    },
+    failed: renderFailed
+  };
+  const module = import('./main');
+  const coordinator = import('./preview-coordinator');
+  const ownerEvidence = new Map<string, RememberedOwnerEvidence>();
+  let transferred = false;
+  const discovery = remembered ? Promise.all([coordinator, import('./remembered-view-state'), import('./remembered-map-evidence')])
+    .then(([{ startRememberedLocalPreview }, { RememberedViewState }, evidence]) => {
+      if (!active()) return;
+      state = new RememberedViewState();
+      const storage = state;
+      const run = startRememberedLocalPreview(shell, callbacks, {
+        limiter, readCache: signal => storage.read(signal),
+        accepted(_graph, batch) {
+          if (transferred) return;
+          for (const result of batch.results) ownerEvidence.set(result.owner.key, evidence.rememberedOwnerEvidence(result));
+          for (const warning of evidence.rememberedScanWarnings(batch)) storage.warn(warning);
+        }
+      });
+      preview = run;
+      if (frozen) run.freeze();
+      return run;
+    }) : coordinator.then(({ startLocalPreview }) => {
+      if (!active()) return;
+      const run = startLocalPreview(shell, { ...callbacks, painted: () => callbacks.painted('live'), settled: empty => {
+        callbacks.settled(empty, empty === 'confirmed' ? 'confirmed-empty' : empty === 'unavailable' ? 'unavailable' : empty === 'incomplete' ? 'incomplete' : 'settled');
+      } }, { limiter });
+      preview = run;
+      if (frozen) run.freeze();
+      return run;
+    });
+  const renderer = module.then(async (renderers) => {
+    if (!active()) return;
+    const run = await discovery;
+    if (!active() || !run) return;
+    if ('scan' in run && state) {
+      const next = renderers.createRememberedLocalRenderer(shell, state, run.scan, () => {
+        transferred = true;
+        const evidence = [...ownerEvidence.values()];
+        ownerEvidence.clear();
+        return evidence;
+      });
+      view = next;
+      next.setFrozen(frozen);
+      run.attach(next.renderer);
+    } else if (!('scan' in run)) {
+      const next = await renderers.createLocalRenderer(shell);
+      if (!active()) { next.dispose(); return; }
+      view = next;
+      next.setFrozen(frozen);
+      run.attach(next.renderer);
+    }
+    if (active() && view) {
+      const controller = view.backup;
+      void import('./layout-backup-binding').then(({ bindLayoutBackup }) => {
+        if (active()) unbindBackup = bindLayoutBackup({ ...controller, sourcePage: url.pathname });
+      }).catch(() => { /* Backup controls must not interrupt topology rendering. */ });
+    }
   });
-  const renderer = import('./main').then((module) => active() ? module.createLocalRenderer(shell) : undefined);
-  void Promise.all([discovery, renderer]).then(([, next]) => {
-    if (!active() || !next) { next?.dispose(); return; }
-    view = next;
-    view.setFrozen(frozen);
-    preview?.attach(view.renderer);
-  }).catch(renderFailed);
+  void Promise.all([discovery, renderer]).catch(renderFailed);
 } else {
-  void import('./main').then((module) => { if (active() && !module.mountSynthetic()) renderFailed(); }).catch(renderFailed);
+  void import('./main').then((module) => { if (active() && !module.mountSynthetic(active)) renderFailed(); }).catch(renderFailed);
 }

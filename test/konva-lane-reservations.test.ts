@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { describeLaneRoute, LANE_LIMITS, laneSegmentsConflict, LocalLaneReservations, probeLaneBucket } from '../src/experiments/konva-canvas/lane-reservations';
 import { CardFootprint } from '../src/experiments/konva-canvas/card-footprint';
-import { edgeCurves, inspectRail, portPoint, portWindowEdgeRoute, type FixtureEdge, type FixtureNode } from '../src/experiments/konva-canvas/fixture';
+import { cardHeight, edgeCurves, inspectRail, portPoint, portWindowEdgeRoute, type FixtureEdge, type FixtureNode } from '../src/experiments/konva-canvas/fixture';
 
 const card = (id: string, x: number, y: number, rows: number, side: 'left' | 'right'): FixtureNode => ({
   id, name: id, x, y, width: 218, ports: Array.from({ length: rows }, (_, i) => ({ id: String(i), label: String(i), side, direction: side === 'left' ? 'in' : 'out' }))
@@ -42,10 +42,14 @@ describe('side-local drop settlement', () => {
     const nodes = map(card('source', 500, sourceAbove ? 0 : 202, 2, 'right'), card('target', 400, sourceAbove ? 202 : 0, 2, 'left'));
     const fan = [0, 1].map(i => ({ ...wire(`rank${i}`, 'source', 'target', i, i), laneIndex: i, laneCount: 2,
       routeOffsetFamily: 'corridor' as const, routeOffset: { x: 0, y: 12 } }));
+    const upper = nodes.get(sourceAbove ? 'source' : 'target')!;
     const lower = nodes.get(sourceAbove ? 'target' : 'source')!;
+    const upperBottom = upper.y + cardHeight(upper);
     for (const [height, expected] of [[60, [36, 24]], [36, [24, 12]], [60, [36, 24]]] as const) {
-      const positions = new Map([[lower.id, { x: lower.x, y: 142 + height }]]);
-      expect(fan.map(e => edgeCurves(e, nodes, positions)[4]!.start.y - 142)).toEqual(expected);
+      // `cardHeight` includes the current overflow-rail footprint; measure the
+      // corridor from the actual upper card edge, not the pre-rail 142px size.
+      const positions = new Map([[lower.id, { x: lower.x, y: upperBottom + height }]]);
+      expect(fan.map(e => edgeCurves(e, nodes, positions)[4]!.start.y - upperBottom)).toEqual(expected);
       expect(fan.map(e => inspectRail(e, nodes, positions).safe)).toEqual([height === 60, height === 60]);
     }
   });
@@ -80,9 +84,14 @@ describe('side-local drop settlement', () => {
     // Both legs end at the exterior rail. Here its natural Y is based on
     // Telemetry's top, so separation from the fixed rail is already legal.
     expect(d.family).toBe('exterior'); expect(entering(moved, nodes)).toBe(24);
-    nodes.get('Telemetry')!.x = 300; nodes.get('Telemetry')!.y = 548;
+    // Keep endpoint cards physically disjoint while their exterior rail spans
+    // overlap the fixed fan, so settlement must move the rail rather than
+    // relying on an impossible route through the moving card.
+    nodes.get('Telemetry')!.x = 650; nodes.get('Telemetry')!.y = 548;
     // At the second physical drop the legs are disjoint but both top rails coincide.
-    const next = r.settle([moved], nodes).descriptors.get(moved.id)!;
+    const secondDrop = r.settle([moved], nodes);
+    const next = secondDrop.descriptors.get(moved.id)!;
+    expect(secondDrop.fallbackCount).toBe(0);
     expect(next.eligibleSegments.find(s => s.cardId === 'Example 2' && s.side === 'top')?.offset).toBe(20);
     expect(inspectRail(moved, nodes).safe).toBe(true);
   });

@@ -6,8 +6,20 @@ import { createServer as createHttpsServer, type Server as HttpsServer } from 'n
 import { tmpdir } from 'node:os';
 import { extname, relative, resolve, sep } from 'node:path';
 
-const artifactDir = resolve('artifacts/konva-local');
+const artifactDir = resolve(process.env.KONVA_LOCAL_EVIDENCE_DIR ?? 'artifacts/konva-local');
 const headerIndicatorArtifactDir = resolve(artifactDir, 'header-indicators');
+
+async function visibleBindings(page: Page) {
+  return page.evaluate(() => {
+    type Shape = { id(): string; text(): string; find(selector: string): Shape[]; getAttr(name: string): unknown; visible(): boolean };
+    const stage = (window as Window & { Konva?: { stages?: Shape[] } }).Konva?.stages?.[0];
+    if (!stage) throw new Error('Discovery Konva stage disappeared');
+    const names = new Map(stage.find('.topology-card').map(card => [card.id(), card.find('Text').find(text => text.text())?.text()]));
+    return stage.find('.topology-wire').filter(wire => wire.visible()).map(wire => ({
+      id: wire.id(), binding: [names.get(String(wire.getAttr('ownerId'))), wire.getAttr('bindingKind'), wire.getAttr('bindingAlias')].join(' / ')
+    }));
+  });
+}
 const localInventory = {
   nodes: {
     Controller: {},
@@ -233,6 +245,10 @@ async function closeServer(server: Server): Promise<void> {
 }
 
 async function startBuiltHttpsPreview() {
+  const root = resolve(process.env.KONVA_EXPERIMENT_DIST ?? 'build/experiments/konva-canvas');
+  await readFile(resolve(root, 'topology-canvas.html')).catch((error: unknown) => {
+    throw new Error(`HTTPS fixture needs the same built preview as the HTTP suite. Set KONVA_EXPERIMENT_DIST to its output directory (${root}).`, { cause: error });
+  });
   const certificateDir = await mkdtemp(resolve(tmpdir(), 'konva-loopback-tls-'));
   const keyPath = resolve(certificateDir, 'key.pem');
   const certificatePath = resolve(certificateDir, 'certificate.pem');
@@ -240,7 +256,6 @@ async function startBuiltHttpsPreview() {
     'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', keyPath, '-out', certificatePath,
     '-days', '1', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1'
   ], { stdio: 'ignore' });
-  const root = resolve('build/experiments/konva-canvas');
   const key = await readFile(keyPath);
   const cert = await readFile(certificatePath);
   const contentTypes: Record<string, string> = {
@@ -1517,12 +1532,48 @@ test('Arrange by connections treats a physically dragged card as a fixed anchor'
   await page.mouse.up();
   const pinned = await readCardPosition(page, 'Controller');
   const afterDrag = await inspectKonvaScene(page, true);
+  const savedBeforeCancel = await page.evaluate(() => [...Array(sessionStorage.length).keys()].map(index => sessionStorage.key(index)!).filter(key => key.startsWith('nodel.topology-canvas.layout.v1:')).map(key => [key, sessionStorage.getItem(key)]));
   await arrange.click();
+  const dialog = page.getByRole('dialog', { name: 'Arrange cards?' });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('Reposition the automatically placed cards? Manually pinned cards will stay where they are.');
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  await expect(dialog).toBeHidden();
+  expect(await readCardPosition(page, 'Controller')).toEqual(pinned);
+  const afterCancel = await inspectKonvaScene(page);
+  expect(afterCancel).toMatchObject({ camera: afterDrag.camera, cardPositions: afterDrag.cardPositions, selected: afterDrag.selected, shapeCount: afterDrag.shapeCount });
+  expect(await page.evaluate(() => [...Array(sessionStorage.length).keys()].map(index => sessionStorage.key(index)!).filter(key => key.startsWith('nodel.topology-canvas.layout.v1:')).map(key => [key, sessionStorage.getItem(key)]))).toEqual(savedBeforeCancel);
+  await arrange.click();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  expect(await readCardPosition(page, 'Controller')).toEqual(pinned);
+  expect(await page.evaluate(() => [...Array(sessionStorage.length).keys()].map(index => sessionStorage.key(index)!).filter(key => key.startsWith('nodel.topology-canvas.layout.v1:')).map(key => [key, sessionStorage.getItem(key)]))).toEqual(savedBeforeCancel);
+  await arrange.click();
+  await dialog.getByRole('button', { name: 'Confirm' }).click();
   const afterArrange = await inspectKonvaScene(page);
   expect(await readCardPosition(page, 'Controller')).toEqual(pinned);
   expect(afterArrange.camera).toEqual(afterDrag.camera);
   expect(afterArrange.selected).toEqual(afterDrag.selected);
   expect(requests.filter(({ method, pathname }) => method === 'POST' && pathname === '/REST/nodeURLs')).toHaveLength(1);
+  await arrange.click();
+  await expect(dialog).toBeHidden(); // The current arrangement is already settled; no-op preflight skips the dialog.
+  const dragPoint = await page.evaluate(() => {
+    type Shape = { text(): string; find(selector: string): Shape[]; getAbsolutePosition(top?: Shape): { x: number; y: number } };
+    type Stage = Shape & { find(selector: string): Shape[]; x(): number; y(): number; scaleX(): number; scaleY(): number; getContent(): HTMLElement };
+    const stage = (window as Window & { Konva?: { stages?: Stage[] } }).Konva?.stages?.[0];
+    const card = stage?.find('.topology-card').find(item => item.find('Text').some(text => text.text() === 'Controller'));
+    if (!stage || !card) throw new Error('Controller card is missing for active-drag preflight');
+    const point = card.getAbsolutePosition(stage);
+    const bounds = stage.getContent().getBoundingClientRect();
+    return { x: bounds.left + stage.x() + (point.x + 70) * stage.scaleX(), y: bounds.top + stage.y() + (point.y + 48) * stage.scaleY() };
+  });
+  await page.mouse.move(dragPoint.x, dragPoint.y);
+  await page.mouse.down();
+  await page.mouse.move(dragPoint.x + 30, dragPoint.y + 20, { steps: 3 });
+  await arrange.focus();
+  await arrange.press('Enter');
+  await expect(dialog).toBeHidden(); // Do not open a modal while the canvas is in an active drag.
+  await page.mouse.up();
 });
 
 test('Show all discovered overrides only name deferral and does not rerun the preview release', async ({ page }) => {
@@ -1695,21 +1746,28 @@ test('real titles navigate safely by click and keyboard while drags remain card 
     await page.goto('/topology-canvas.html?source=local');
     await waitForLocalCanvas(page);
     await expect.poll(() => requests.filter(({ pathname }) => pathname === '/REST/nodeURLsForNode').length).toBe(1);
+    // Remembered startup can preserve a camera fitted before the referenced
+    // card mounted. Frame the settled scene for subsequent physical hits.
+    await page.waitForFunction(() => window.Konva?.stages[0]?.find('.topology-node-title-link').length === 5);
+    await page.getByRole('button', { name: 'Reset view', exact: true }).click();
+    await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
   };
   await page.evaluate(() => history.pushState(null, '', '/nested/experiment/topology-canvas.html?source=local'));
 
-  const titlePoint = (name: string) => page.evaluate((title) => {
+  const titlePoint = (name: string, body = false) => page.evaluate(({ title, body }) => {
     type Shape = { text(): string; find(selector: string): Shape[]; getAbsolutePosition(top?: Shape): { x: number; y: number }; width(): number; height(): number };
     type Stage = Shape & { find(selector: string): Shape[]; x(): number; y(): number; scaleX(): number; scaleY(): number; getContent(): HTMLElement };
     const stage = (window as Window & { Konva?: { stages?: Stage[] } }).Konva?.stages?.[0];
     const card = stage?.find('.topology-card').find((candidate) => candidate.find('Text').some((text) => text.text() === title));
     const label = card?.find('Text').find((text) => text.text() === title);
     if (!stage || !label) throw new Error(`Missing ${title} title`);
-    const point = label.getAbsolutePosition(stage);
-    const local = { x: stage.x() + (point.x + Math.min(label.width() / 2, 20)) * stage.scaleX(), y: stage.y() + (point.y + label.height() / 2) * stage.scaleY() };
+    const shape = body ? card!.find('Rect')[0]! : label;
+    const point = shape.getAbsolutePosition(stage);
+    const x = body ? shape.width() / 2 : Math.min(shape.width() / 2, 20);
+    const local = { x: stage.x() + (point.x + x) * stage.scaleX(), y: stage.y() + (point.y + shape.height() / 2) * stage.scaleY() };
     const bounds = stage.getContent().getBoundingClientRect();
     return { x: bounds.left + local.x, y: bounds.top + local.y };
-  }, name);
+  }, { title: name, body });
 
   const controllerTitle = await titlePoint('Controller');
   const beforeDrag = await readCardPosition(page, 'Controller');
@@ -1762,8 +1820,8 @@ test('real titles navigate safely by click and keyboard while drags remain card 
   await resetLocal();
   await stageHost.focus();
   await page.keyboard.press('ArrowRight');
-  const touchPanelTitle = await titlePoint('Touch Panel');
-  await page.mouse.click(touchPanelTitle.x + 100, touchPanelTitle.y + 50);
+  const touchPanelBody = await titlePoint('Touch Panel', true);
+  await page.mouse.click(touchPanelBody.x, touchPanelBody.y);
   await stageHost.focus();
   await page.keyboard.press('Enter');
   await expect.poll(() => new URL(page.url()).pathname).toBe('/nodes/TouchPanel/');
@@ -2791,24 +2849,26 @@ test('reciprocal actions with shared display name keep typed endpoints through p
   expect(initial.wires.logLevel.target.side).toBe('left');
   expect(initial.wires.preset.source.label).toBe(initial.wires.logLevel.target.label);
   expect(initial.wires.preset.source.socket.id).not.toBe(initial.wires.logLevel.target.socket.id);
+  expect(new Set(Object.values(initial.wires).map(({ id }) => id)).size).toBe(2);
   for (const wire of Object.values(initial.wires)) {
-    expect(wire.id).toMatch(/^e-(?:[0-9a-f]{4})+$/);
-    expect(wire.id.length % 2).toBe(0);
+    expect(wire.id).toMatch(/^[A-Za-z][A-Za-z0-9_-]+$/);
   }
   const width = initial.cards.rectangles.frontend.worldMax.x - initial.cards.rectangles.frontend.worldMin.x;
   const centerX = width / 2;
   const headerY = 24;
+  const exampleHeight = initial.cards.rectangles.example2.worldMax.y - initial.cards.rectangles.example2.worldMin.y;
+  const closeStackOffset = exampleHeight + 2;
   // Move one card down first. For both horizontal drags, the cards stay
   // physically disjoint even when their X intervals completely overlap.
   await page.mouse.move(initial.cards.frontend.x + centerX, initial.cards.frontend.y + headerY);
   await page.mouse.down();
-  await page.mouse.move(initial.cards.frontend.x + centerX, initial.cards.example2.y + headerY + 140, { steps: 8 });
+  await page.mouse.move(initial.cards.frontend.x + centerX, initial.cards.example2.y + headerY + closeStackOffset, { steps: 8 });
   await page.mouse.up();
   await frame();
   const before = await inspect();
   await screenshot('before');
-  expect(before.cards.frontend.y - before.cards.example2.y).toBe(140);
-  expect(before.cards.rectangles.example2.worldMax.y - before.cards.rectangles.example2.worldMin.y).toBe(138);
+  expect(before.cards.frontend.y - before.cards.example2.y).toBe(closeStackOffset);
+  expect(before.cards.rectangles.example2.worldMax.y - before.cards.rectangles.example2.worldMin.y).toBe(exampleHeight);
   expect(before.cards.rectangles.frontend.worldMin.y - before.cards.rectangles.example2.worldMax.y, 'actual clearance after reserving the overflow rail').toBe(2);
   const assertDirect = (key: 'preset' | 'logLevel', scene: typeof before) => {
     const wire = scene.wires[key];
@@ -2863,6 +2923,7 @@ test('reciprocal actions with shared display name keep typed endpoints through p
   };
   const visibilitySamples: Array<typeof before> = [before];
   let capturedOverlap = false;
+  const reciprocalStackOffset = before.cards.rectangles.example2.worldMax.y - before.cards.rectangles.example2.worldMin.y + 2;
 
   const drag = async (start: typeof before, offsets: number[]) => {
     const y = start.cards.frontend.y + headerY;
@@ -2898,7 +2959,7 @@ test('reciprocal actions with shared display name keep typed endpoints through p
   const spatiallyForwardKey = startsRight ? 'logLevel' : 'preset';
   const forwardWire = gap40.wires[spatiallyForwardKey];
   expect(Math.abs(forwardWire.target.point.x - forwardWire.source.point.x), 'projected output/input sockets have a 40px clear gap').toBe(40);
-  expect(Math.abs(gap40.cards.frontend.y - gap40.cards.example2.y)).toBe(140);
+  expect(Math.abs(gap40.cards.frontend.y - gap40.cards.example2.y)).toBe(reciprocalStackOffset);
   await screenshot('gap-40');
   assertDirect(spatiallyForwardKey, gap40);
   assertExterior(spatiallyForwardKey === 'logLevel' ? 'preset' : 'logLevel', gap40);
@@ -2958,7 +3019,103 @@ test('reciprocal actions with shared display name keep typed endpoints through p
   for (const scene of visibilitySamples) assertPainted(scene);
 });
 
-test('event subscribers select only their exact typed binding through real exposed wire hit points', async ({ page }) => {
+test('zero-budget startup paints a progressive event map and selects native and overflow bindings', async ({ page }) => {
+  const late = waitGate();
+  const renderer = waitGate();
+  const aliases = Object.fromEntries(Array.from({ length: 19 }, (_, index) => [
+    `Preset ${String(index + 1).padStart(2, '0')}`, { node: 'Example 2', event: 'LogLevel' }
+  ]));
+  await installGuard(page, async (route, request) => {
+    switch (request.pathname) {
+      case '/REST': return route.fulfill(jsonResponse({ nodes: { 'Example 1': {}, 'Example 2': {}, 'Example Frontend': {} } }));
+      case '/nodes/Example1/REST/remote': return route.fulfill(jsonResponse({ events: { Gate2Input1: { node: 'Example 2', event: 'LogLevel' } } }));
+      case '/nodes/Example2/REST/remote': return route.fulfill(jsonResponse({}));
+      case '/nodes/ExampleFrontend/REST/remote':
+        await late.promise;
+        return route.fulfill(jsonResponse({ events: aliases }));
+      default: throw new Error(`Unexpected progressive event fixture request ${request.pathname}`);
+    }
+  });
+  await page.route(/\/assets\/main-[^/]+\.js$/, async route => { await renderer.promise; await route.continue(); });
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  try {
+    await page.goto('/topology-canvas.html?source=local', { waitUntil: 'domcontentloaded' });
+    const budget = await page.evaluate(() => window.topologyStartupShell!.previewDeadline - performance.timeOrigin);
+    test.skip(budget !== 0, 'This progressive fixture exercises the production zero-delay budget.');
+    // Hold one owner beyond first paint. Let that first mount include the
+    // already-inspected local pair and its single thin, horizontal event wire.
+    await expect(page.locator('[data-topology-accessible-summary]')).toContainText('2 inspected');
+    renderer.release();
+    await expect(page.locator('.canvas-stage canvas')).toHaveCount(2);
+    const firstWirePaint = () => page.locator('.canvas-stage canvas').first().evaluate((canvas: HTMLCanvasElement) => {
+      const alpha = (context: CanvasRenderingContext2D) => {
+        const pixels = context.getImageData(0, 0, context.canvas.width, context.canvas.height).data;
+        for (let i = 3; i < pixels.length; i += 4) if (pixels[i]) return true;
+        return false;
+      };
+      const sample = document.createElement('canvas');
+      sample.width = sample.height = 128;
+      const context = sample.getContext('2d')!;
+      context.drawImage(canvas, 0, 0, sample.width, sample.height);
+      return { ink: alpha(canvas.getContext('2d')!), sampledInk: alpha(context) };
+    });
+    await expect.poll(async () => (await firstWirePaint()).ink).toBe(true);
+    const observed = await firstWirePaint();
+    await expect(page.locator('[data-topology-scrim]'), `First wire canvas: ${JSON.stringify(observed)}`).toBeHidden();
+    const summary = page.locator('[data-fixture-summary]');
+    await expect(summary).toContainText('1 live wires');
+    await expect(summary).toContainText('scheduler running');
+    await expect.poll(async () => (await visibleBindings(page)).map(({ binding }) => binding)).toEqual(['Example 1 / event / Gate2Input1']);
+
+    late.release();
+    await expect(summary).toContainText('scheduler settled');
+    await expect(summary).toContainText('20 live wires');
+    await expect(page.locator('[data-topology-activity]')).toBeHidden();
+    await expect(page.locator('[data-topology-scrim]')).toBeHidden();
+    await page.getByRole('button', { name: 'Reset view' }).click();
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+
+    // Use the mounted shapes' coordinates, not the delayed fixture's layout.
+    const pointFor = (cardName: string, shapeName: string) => page.evaluate(({ cardName, shapeName }) => {
+      type Shape = {
+        name(): string; text(): string; width(): number; height(): number; isVisible(): boolean; find(selector: string): Shape[];
+        getAbsoluteTransform(): { point(point: { x: number; y: number }): { x: number; y: number } };
+      };
+      const stage = (window as Window & { Konva?: { stages?: (Shape & { getContent(): HTMLElement })[] } }).Konva?.stages?.[0];
+      const card = stage?.find('.topology-card').find(row => row.find('Text').some(text => text.text() === cardName));
+      const shape = card?.find(shapeName === 'socket' ? 'Circle' : '.overflow-rail-hit').find(item =>
+        item.isVisible() && (shapeName === 'socket' ? item.name().startsWith('socket-') : item.name() === 'overflow-rail-hit'));
+      if (!stage || !shape) throw new Error(`Missing ${shapeName} on ${cardName}`);
+      const rect = stage.getContent().getBoundingClientRect();
+      const position = shape.getAbsoluteTransform().point(shapeName === 'socket' ? { x: 0, y: 0 } : { x: shape.width() / 2, y: shape.height() / 2 });
+      return { x: rect.left + position.x, y: rect.top + position.y };
+    }, { cardName, shapeName });
+    const native = await pointFor('Example 1', 'socket');
+    await page.mouse.click(native.x, native.y);
+    const selection = page.locator('.canvas-failure');
+    await expect(selection).toHaveText('Gate2Input1, 1 event connection selected.');
+
+    const overflow = await pointFor('Example Frontend', 'overflow');
+    await page.mouse.click(overflow.x, overflow.y);
+    const chooser = page.getByRole('dialog', { name: /^Connection details/ });
+    await expect(chooser).toBeVisible();
+    await expect(chooser.locator('.canvas-binding-node-name')).toHaveText('Example Frontend');
+    const hidden = chooser.getByRole('button', { name: 'Event delivery: Example 2, LogLevel to Example Frontend, Preset 19, Owner', exact: true });
+    for (let pageNumber = 0; pageNumber < 2 && !await hidden.isVisible(); pageNumber++) {
+      await chooser.getByRole('button', { name: 'Next page' }).click();
+    }
+    await expect(hidden).toBeVisible();
+    await hidden.click();
+    await expect(selection).toContainText('Event delivery selected: Example 2, LogLevel to Example Frontend, Preset 19 via Preset 19.');
+    await expect(selection).toContainText('Port: Preset 19.');
+    await expect(chooser).toBeHidden();
+  } finally {
+    renderer.release();
+    late.release();
+  }
+});
+
+test('event subscribers keep canonical bypass and pixels in the 3000ms comparison layout', async ({ page }) => {
   const requests = await installGuard(page, async (route, request) => {
     if (request.pathname === '/REST') {
       await route.fulfill(jsonResponse({ nodes: { 'Example 1': {}, 'Example 2': {}, 'Example Frontend': {} } }));
@@ -2977,6 +3134,8 @@ test('event subscribers select only their exact typed binding through real expos
   });
   await page.setViewportSize({ width: 1920, height: 1080 });
   await page.goto('/topology-canvas.html?source=local');
+  const budget = await page.evaluate(() => window.topologyStartupShell!.previewDeadline - performance.timeOrigin);
+  test.skip(budget !== 3000, 'Canonical comparison requires the built 3000ms preview budget; production tests cover progressive selection.');
   await expect(page.locator('[data-fixture-summary]')).toContainText('3 nodes');
   await expect(page.locator('.canvas-stage canvas')).toHaveCount(2);
 
@@ -3115,6 +3274,12 @@ test('event subscribers select only their exact typed binding through real expos
   }, probeHits);
 
   const frame = () => page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await expect(page.locator('[data-fixture-summary]')).toContainText('scheduler settled');
+  await expect(page.locator('[data-fixture-summary]')).toContainText('3 live wires');
+  // A mounted Konva stage exposes geometry before its first visible draw.
+  // Sample both layer canvases only after the real preview paint and resize.
+  await expect(page.locator('[data-topology-scrim]')).toBeHidden();
+  await frame();
   const initial = await inspect(true);
   await mkdir(artifactDir, { recursive: true });
   const initialScreenshot = resolve(artifactDir, 'local-mode-auto-initial.png');
@@ -3657,7 +3822,7 @@ test('event binding keeps Example 2.LogLevel directed to Example Frontend.Preset
       midpointHits: sample(middle, context.strokeStyle), arrowHits: arrow ? sample(arrow, context.strokeStyle) : 0
     };
   });
-  expect(edge.id).toMatch(/^e-/);
+  expect(edge.id).toMatch(/^[A-Za-z][A-Za-z0-9_-]+$/);
   expect(edge.source.socket).toContain('socket-');
   expect(edge.target.socket).toContain('socket-');
   expect(edge.sourceStartDistance).toBeLessThan(0.1);
@@ -4450,22 +4615,19 @@ test('advertised binding discovery crosses shared cycles once without a depth cu
       const stage = (window as Window & { Konva?: { stages?: Stage[] } }).Konva?.stages?.[0];
       if (!stage) throw new Error('Discovery Konva stage disappeared');
       const cards = stage.find('.topology-card').map((card) => card.find('Text').map((text) => text.text()).find(Boolean)).filter((name): name is string => Boolean(name)).sort();
-      const wireIds = stage.find('.topology-wire').map((wire) => wire.id()).sort();
       const original = (window as Window & { __depthTwoStage?: unknown }).__depthTwoStage;
-      return { sameStage: stage === original, cards, wireIds };
+      return { sameStage: stage === original, cards };
     });
     expect(scene.sameStage).toBe(true);
     expect(scene.cards).toEqual(['Alpha', 'Beta', 'Gamma', 'Owner']);
-    // Binding IDs prove the two shared Gamma references and reciprocal cycle edges.
-    const expectedWireIds = [
-      ['binding', 'simple:owner', 'action', 'simple:callalpha'],
-      ['binding', 'simple:owner', 'action', 'simple:callbeta'],
-      ['binding', 'simple:alpha', 'action', 'simple:callgamma'],
-      ['binding', 'simple:alpha', 'action', 'simple:cycletobeta'],
-      ['binding', 'simple:beta', 'action', 'simple:sharegamma'],
-      ['binding', 'simple:beta', 'action', 'simple:cycletoalpha'],
-    ].map((parts) => `e-${Array.from(JSON.stringify(parts), (character) => character.charCodeAt(0).toString(16).padStart(4, '0')).join('')}`).sort();
-    expect(scene.wireIds).toEqual(expectedWireIds);
+    const bindings = await visibleBindings(page);
+    expect(new Set(bindings.map(({ id }) => id)).size).toBe(6);
+    // Check the configured bindings, not the renderer's private ID encoding.
+    expect(bindings.map(({ binding }) => binding).sort()).toEqual([
+      'Alpha / action / Call Gamma', 'Alpha / action / Cycle to Beta',
+      'Beta / action / Cycle to Alpha', 'Beta / action / Share Gamma',
+      'Owner / action / Call Alpha', 'Owner / action / Call Beta'
+    ]);
     expect(lookups.sort()).toEqual(['Alpha', 'Beta']);
     expect(remoteRequests.sort()).toEqual([
       'GET /nodes/Alpha/REST/remote', 'GET /nodes/Beta/REST/remote', 'GET /nodes/Gamma/REST/remote'
@@ -4473,10 +4635,47 @@ test('advertised binding discovery crosses shared cycles once without a depth cu
     expect(localRequests.filter(({ pathname }) => pathname === '/REST/nodeURLsForNode').length).toBe(2);
     expect(localRequests.filter(({ pathname }) => pathname === '/REST/nodeURLs').length).toBe(1);
     await page.screenshot({ path: resolve(artifactDir, screenshots.settled), animations: 'disabled' });
+    const typedEndpoints = new Map<string, string>();
+    const stageHost = page.locator('.canvas-stage');
+    for (const owner of ['Owner', 'Alpha', 'Beta']) {
+      await stageHost.focus();
+      const ports = page.getByRole('button', { name: `${owner}: Ports and bindings`, exact: false });
+      for (let step = 0; step < scene.cards.length && !await ports.isVisible(); step++) await page.keyboard.press('ArrowRight');
+      await expect(ports).toBeVisible();
+      await page.keyboard.press('p');
+      const chooser = page.getByRole('dialog', { name: `Connection details ${owner}`, exact: true });
+      await expect(chooser).toBeVisible();
+      const rows = await chooser.locator('[data-binding-id]').evaluateAll(buttons => buttons.map(button => {
+        const kind = button.querySelector('.canvas-binding-kind-action') ? 'action'
+          : button.querySelector('.canvas-binding-kind-event') ? 'event' : 'untyped';
+        const endpoints = [...button.querySelectorAll('.canvas-binding-endpoint')].map(row => {
+          const locality = row.querySelector('.canvas-binding-symbol-remote') ? 'remote'
+            : row.querySelector('.canvas-binding-symbol-local') ? 'local' : 'unknown';
+          return [row.querySelector('.canvas-binding-endpoint-node')?.textContent, `${locality}-${kind}`,
+            row.querySelector('.canvas-binding-endpoint-name')?.textContent].join(' / ');
+        });
+        return { id: button.getAttribute('data-binding-id')!, endpoints: endpoints.join(' → ') };
+      }));
+      for (const { id, endpoints } of rows) {
+        if (typedEndpoints.has(id)) expect(endpoints).toBe(typedEndpoints.get(id));
+        typedEndpoints.set(id, endpoints);
+      }
+      await chooser.getByRole('button', { name: 'Close' }).click();
+    }
+    expect([...typedEndpoints.keys()].sort()).toEqual(bindings.map(({ id }) => id).sort());
+    expect([...typedEndpoints.values()].sort()).toEqual([
+      'Alpha / remote-action / Call Gamma → Gamma / local-action / Activate',
+      'Alpha / remote-action / Cycle to Beta → Beta / local-action / Back',
+      'Beta / remote-action / Cycle to Alpha → Alpha / local-action / Back',
+      'Beta / remote-action / Share Gamma → Gamma / local-action / Start',
+      'Owner / remote-action / Call Alpha → Alpha / local-action / Prepare',
+      'Owner / remote-action / Call Beta → Beta / local-action / Prepare'
+    ]);
     const evidence = {
       fixture: 'advertised binding discovery: shared target and reciprocal cycles across discovery depth',
       screenshots,
       actualSummary: { initial: initialSummary, mid: midSummary, settled: await summary() },
+      typedEndpoints: [...typedEndpoints.values()].sort(),
       lookups: [...lookups].sort(),
       uniqueRemoteGets: [...remoteRequests].sort(),
       localRequestCounts: {
@@ -4691,14 +4890,13 @@ test('representative built discovery preserves local identity and renders discon
     const settledScene = await inspectScene();
     expect(settledScene.names).toEqual(['Anchor', 'BindingPeer', 'IsolatedEmpty', 'NoRoute', 'PairA', 'PairB', 'Unreadable']);
     expect(settledScene.wireIds).toHaveLength(4);
-    const edgeId = (parts: string[]) => `e-${Array.from(JSON.stringify(parts), (character) => character.charCodeAt(0).toString(16).padStart(4, '0')).join('')}`;
-    const expectedWireIds = [
-      ['binding', 'simple:anchor', 'action', 'simple:findbindingpeer'],
-      ['binding', 'simple:anchor', 'action', 'simple:trynoroute'],
-      ['binding', 'simple:paira', 'action', 'simple:connectpair'],
-      ['binding', 'simple:pairb', 'action', 'simple:retainunreadablewire']
-    ].map(edgeId).sort();
-    expect(settledScene.wireIds).toEqual(expectedWireIds);
+    const bindings = await visibleBindings(page);
+    expect(new Set(bindings.map(({ id }) => id)).size).toBe(4);
+    const expectedBindings = [
+      'Anchor / action / Find binding peer', 'Anchor / action / Try no route',
+      'PairA / action / Connect pair', 'PairB / action / Retain unreadable wire'
+    ];
+    expect(bindings.map(({ binding }) => binding).sort()).toEqual(expectedBindings);
     expect(remoteGets.sort()).toEqual(['Anchor', 'BindingPeer', 'IsolatedEmpty', 'PairA', 'PairB', 'Unreadable'].sort());
     expect(remoteGets).toHaveLength(new Set(remoteGets).size);
     expect(exactLookups.sort()).toEqual(['BindingPeer', 'NoRoute']);
@@ -4762,7 +4960,7 @@ test('representative built discovery preserves local identity and renders discon
         exactLookups: [...exactLookups].sort(),
         visibleWireCount: settledScene.wireIds.length,
         wireIds: settledScene.wireIds,
-        expectedBindingWireIds: expectedWireIds,
+        expectedBindings,
         cameraBeforeScreenshotFit: settledScene.camera,
         anchorPositionBeforeScreenshotFit: settledScene.anchor,
         screenshotFrame
@@ -5276,6 +5474,7 @@ test('late loopback events grow Dense from 2 to 22 ports on one side and preserv
     type Rect = { x: number; y: number; width: number; height: number };
     type Shape = {
       id(): string; text(): string; name(): string; x(): number; y(): number; width(): number; height(): number;
+      getAttr(name: string): unknown;
       find(selector: string): Shape[]; getAbsolutePosition(top?: Shape): Point;
       getClientRect(config?: { relativeTo?: Shape }): Rect;
     };
@@ -5288,14 +5487,8 @@ test('late loopback events grow Dense from 2 to 22 ports on one side and preserv
     const dense = cardByName('Dense');
     const neighbour = cardByName('Neighbour');
     if (!dense || !neighbour) throw new Error('Dense or Neighbour card is missing');
-    const growthOwner = (wireId: string) => {
-      if (!wireId.startsWith('e-')) return false;
-      const encoded = wireId.slice(2);
-      let json = '';
-      for (let i = 0; i < encoded.length; i += 4) json += String.fromCharCode(Number.parseInt(encoded.slice(i, i + 4), 16));
-      try { return (JSON.parse(json) as unknown[])[1] === 'simple:growthowner'; } catch { return false; }
-    };
-    const growthWires = new Map(stage.find('.topology-wire').filter((wire) => growthOwner(wire.id())).map((wire): [string, Shape] => [wire.id(), wire]));
+    const growthOwner = cardByName('GrowthOwner')?.id();
+    const growthWires = stage.find('.topology-wire').filter(wire => growthOwner && wire.getAttr('ownerId') === growthOwner && wire.getAttr('bindingKind') === 'event');
     const initialWires = new Map(stage.find('.topology-wire').map((wire): [string, Shape] => [wire.id(), wire]));
     const bounds = (card: Shape) => card.getClientRect({ relativeTo: stage });
     const denseBounds = bounds(dense);
@@ -5311,8 +5504,8 @@ test('late loopback events grow Dense from 2 to 22 ports on one side and preserv
       denseBounds.y < neighbourBounds.y + neighbourBounds.height && denseBounds.y + denseBounds.height > neighbourBounds.y;
     const retainedWires = [...state.__lateGrowthRefs.wires].every(([id, wire]) => initialWires.get(id) === wire);
     return {
-      growthWireCount: growthWires.size,
-      growthWireIds: [...growthWires.keys()].sort(),
+      growthWireCount: growthWires.length,
+      growthWireAliases: growthWires.map(wire => String(wire.getAttr('bindingAlias'))).sort(),
       dense: { id: dense.id(), bounds: denseBounds, height: denseBounds.height, leftSockets, rightSockets },
       neighbour: { id: neighbour.id(), bounds: neighbourBounds },
       overlaps,
@@ -5373,6 +5566,7 @@ test('late loopback events grow Dense from 2 to 22 ports on one side and preserv
     expect(after.sameNeighbour).toBe(true);
     expect(after.retainedWires).toBe(true);
     expect(after.growthWireCount).toBe(20);
+    expect(after.growthWireAliases).toEqual(Object.keys(additions).sort());
     expect(after.dense.rightSockets).toBe(before.dense.rightSockets);
     expect(after.dense.leftSockets).toBe(before.dense.leftSockets);
     expect(after.overlaps).toBe(false);
@@ -5506,7 +5700,7 @@ for (const theme of ['light', 'dark'] as const) {
       type Native = {
         id(): string; x(): number; y(): number; width(): number; height(): number; visible(): boolean; scaleX(): number;
         name(): string; text(): string; find(selector: string): Native[]; getContent(): HTMLElement;
-        getAbsolutePosition(): { x: number; y: number };
+        getAbsoluteTransform(): { point(point: { x: number; y: number }): { x: number; y: number } };
         getSceneFunc(): (ctx: Record<string, unknown>, self: Native) => void;
       };
       const stage = (window as Window & { Konva?: { stages?: Native[] } }).Konva?.stages?.[0];
@@ -5514,11 +5708,17 @@ for (const theme of ['light', 'dark'] as const) {
       const card = stage.find('.topology-card').find(node => node.find('Text').some(text => text.text() === 'Dense'));
       const rail = card?.find('.overflow-rail-right')[0];
       if (!card || !rail) return;
-      const position = rail.getAbsolutePosition();
       const bounds = stage.getContent().getBoundingClientRect();
+      const physicalPoint = (shape: Native, x: number, y: number) => {
+        const position = shape.getAbsoluteTransform().point({ x, y });
+        return { x: bounds.left + position.x, y: bounds.top + position.y };
+      };
+      const countHit = rail.find('.overflow-rail-hit')[0];
+      if (!countHit) return;
       const wires = stage.find('.topology-wire');
       return {
-        pointer: { x: bounds.left + position.x - 23 * stage.scaleX(), y: bounds.top + position.y + 15 * stage.scaleX() },
+        pointer: physicalPoint(countHit, countHit.width() / 2, countHit.height() / 2),
+        pointerShape: countHit.name(),
         camera: [stage.x(), stage.y(), stage.scaleX()],
         card: [card.x(), card.y(), card.find('Rect')[0]?.height()],
         sockets: card.find('Circle').filter(socket => socket.name().startsWith('socket-')).length,
@@ -5533,6 +5733,7 @@ for (const theme of ['light', 'dark'] as const) {
     const initial = (await snapshot())!;
     expect(initial.bottomRail).toBe(true);
     expect(initial.sockets).toBeLessThan(16);
+    expect(initial.pointerShape).toBe('overflow-rail-hit');
     await page.mouse.click(initial.pointer.x, initial.pointer.y);
     const chooser = page.getByRole('dialog', { name: /^Connection details/ });
     await expect(chooser).toBeVisible();
@@ -5541,6 +5742,8 @@ for (const theme of ['light', 'dark'] as const) {
     const first = chooser.locator('[data-binding-id]').first();
     const firstId = await first.getAttribute('data-binding-id');
     const firstAlias = await first.locator('.canvas-binding-endpoint-name').first().textContent();
+    const firstHiddenOrdinal = initial.sockets + 1;
+    expect(firstAlias?.trim()).toBe(`Alias ${String(firstHiddenOrdinal).padStart(2, '0')}`);
     await first.click();
     await expect.poll(async () => (await snapshot())?.selected).toContain(firstAlias);
 
@@ -5560,11 +5763,13 @@ for (const theme of ['light', 'dark'] as const) {
     await keyboardChooser.getByRole('button', { name: /Right overflow/ }).focus();
     await page.keyboard.press('Enter');
     await expect(chooser).toBeVisible();
+    const firstPageSize = await chooser.locator('[data-binding-id]').count();
     await page.keyboard.press('PageDown');
     await expect(chooser.getByText(/Page 2 of [23]/)).toBeVisible();
     const secondId = await chooser.locator('[data-binding-id]').first().getAttribute('data-binding-id');
     const secondAlias = await chooser.locator('[data-binding-id]').first().locator('.canvas-binding-endpoint-name').first().textContent();
     expect(secondId).not.toBe(firstId);
+    expect(secondAlias?.trim()).toBe(`Alias ${String(firstHiddenOrdinal + firstPageSize).padStart(2, '0')}`);
     await page.keyboard.press('Enter');
     await expect.poll(async () => (await snapshot())?.selected).toContain(secondAlias);
     const after = (await snapshot())!;
@@ -5606,7 +5811,7 @@ test('arbitrates wheel zoom and preserves camera and layout during dense port pa
     const snapshot = () => page.evaluate(() => {
       type Native = {
         _id: number;
-        x(): number; y(): number; scaleX(): number; name(): string; text(): string; radius(): number;
+        x(): number; y(): number; width(): number; height(): number; scaleX(): number; name(): string; text(): string; radius(): number; points(): number[];
         find(selector: string): Native[]; getContent(): HTMLElement; isVisible(): boolean;
         getAbsoluteTransform(): { point(point: { x: number; y: number }): { x: number; y: number } };
         getAttr(key: string): unknown;
@@ -5623,6 +5828,21 @@ test('arbitrates wheel zoom and preserves camera and layout during dense port pa
       const rail = (name: string) => card.find(name)[0];
       const top = rail('.overflow-rail-right-above');
       const bottom = rail('.overflow-rail-right');
+      const pageTarget = (group: Native | undefined) => {
+        const shape = group?.find('.overflow-page-hit')[0];
+        return shape ? point(shape.width() / 2, shape.height() / 2, shape) : undefined;
+      };
+      const countTarget = (group: Native | undefined) => {
+        const shape = group?.find('.overflow-rail-hit')[0];
+        return shape ? point(shape.width() / 2, shape.height() / 2, shape) : undefined;
+      };
+      const chevron = (group: Native | undefined) => {
+        const shape = group?.find('Line')[0];
+        const coordinates = shape?.points();
+        return shape && coordinates && coordinates.length >= 4
+          ? point(coordinates[2]!, coordinates[3]!, shape)
+          : undefined;
+      };
       return {
         camera: [stage.x(), stage.y(), stage.scaleX()], card: [card.x(), card.y()], wireCount: stage.find('.topology-wire').length,
         left: sockets('left').map(node => node.getAttr('accessibleDescription')),
@@ -5631,9 +5851,9 @@ test('arbitrates wheel zoom and preserves camera and layout during dense port pa
         top: top?.isVisible() ? top.find('Text')[0]?.text() : undefined,
         bottom: bottom?.isVisible() ? bottom.find('Text')[0]?.text() : undefined,
          selected: document.querySelector('.canvas-failure')?.textContent ?? '',
-        pageBack: top?.isVisible() ? point(-46, 14, top) : undefined,
-        belowChevron: bottom?.isVisible() ? point(-46, 14, bottom) : undefined,
-        openBelow: bottom?.isVisible() ? point(-23, 11, bottom) : undefined,
+        pageBack: top?.isVisible() ? pageTarget(top) : undefined,
+        belowChevron: bottom?.isVisible() ? chevron(bottom) : undefined,
+        openBelow: bottom?.isVisible() ? countTarget(bottom) : undefined,
         onHeader: point(95, 47), onLeft: point(52, 130), onRight: point(152, 130)
       };
     });

@@ -11,6 +11,9 @@ export class LocalFraming {
 
   get revision(): number { return this.version; }
 
+  removeCard(id: string): void { if (this.cards.delete(id)) this.version += 1; }
+  removeRoute(id: string): void { if (this.routes.delete(id)) this.version += 1; }
+
   updateCard(node: FixtureNode): void {
     this.cards.set(node.id, { left: node.x, top: node.y, right: node.x + node.width, bottom: node.y + cardHeight(node) });
     this.version += 1;

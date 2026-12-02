@@ -1,0 +1,17 @@
+.view-controls > .topology-layout-backup-root { position: relative; flex: 0 0 auto; color: rgb(var(--nodel-fg)); font-size: 13px; }
+.topology-layout-backup-root > summary { min-height: 34px; display: flex; align-items: center; padding: 0 11px; border: 1px solid rgb(var(--nodel-border)); border-radius: 7px; background: rgb(var(--nodel-surface-raised)); cursor: pointer; list-style: none; }
+.topology-layout-backup-root > summary::-webkit-details-marker { display: none; }
+.topology-layout-backup-root > summary::after { margin-left: 8px; content: "▾"; }
+.topology-layout-backup-root[open] > summary::after { content: "▴"; }
+.topology-layout-backup-panel { position: absolute; z-index: 10; top: calc(100% + 6px); right: 0; width: min(370px, calc(100vw - 24px)); max-height: min(70vh, 620px); overflow: auto; padding: 14px; border: 1px solid rgb(var(--nodel-border)); border-radius: 9px; background: rgb(var(--nodel-surface)); color: rgb(var(--nodel-fg)); box-shadow: 0 8px 28px rgb(0 0 0 / .18); }
+.portable-layout-controls { display: grid; gap: 9px; }
+.portable-layout-controls p { margin: 0; color: rgb(var(--nodel-muted)); font-size: 12px; line-height: 1.45; }
+.portable-layout-controls label { display: grid; gap: 5px; font-size: 12px; font-weight: 600; }
+.portable-layout-controls button { min-height: 34px; padding: 5px 10px; border: 1px solid rgb(var(--nodel-border)); border-radius: 6px; background: rgb(var(--nodel-surface-raised)); color: rgb(var(--nodel-fg)); font: inherit; cursor: pointer; }
+.portable-layout-controls button:focus-visible, .topology-layout-backup-root > summary:focus-visible, .portable-layout-controls input:focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 2px; }
+.portable-layout-controls button:disabled { cursor: not-allowed; opacity: .6; }
+.portable-layout-controls [role="status"] { min-height: 1em; }
+.portable-layout-controls [aria-label="Layout merge preview"] { display: grid; gap: 8px; padding-top: 8px; border-top: 1px solid rgb(var(--nodel-border)); }
+.portable-layout-controls [aria-label="Layout merge preview"][hidden] { display: none !important; }
+.portable-layout-controls [aria-label="Layout merge preview"] > div { display: flex; flex-wrap: wrap; gap: 6px; }
+@media (max-width: 700px) { .topology-layout-backup-panel { position: fixed; top: 104px; right: 12px; } }

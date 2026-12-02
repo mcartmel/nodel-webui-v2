@@ -1,5 +1,6 @@
 import { cardHeight, cardHeightForPortCounts, curvePoint, edgeCurve, NODE_WIDTH, type Curve, type FixtureNode, type FixturePort, type Point } from './fixture';
 import type { LocalGraph, LocalGraphNode, LocalGraphPort } from './local-graph';
+import { arrangePositionChanged } from './arrange-position';
 import { fittedCameraScale } from './camera-selection';
 import { createCardFootprint, footprintHeight, initialFootprintRows, isFullyInspected } from './card-footprint';
 import { isSafeLayoutPoint, SESSION_LAYOUT_WORLD_LIMIT, type SessionCardPosition } from './session-layout';
@@ -28,6 +29,7 @@ const BYPASS_CLEARANCE = 18;
 const BYPASS_SWEEPS = 3;
 const BYPASS_PAIR_LIMIT = 4_096;
 const BYPASS_CHECK_LIMIT = 50_000;
+const ARRANGE_LOCAL_PAIR_LIMIT = 50_000;
 const INVENTORY_GRID_COLUMNS = 10;
 const INVENTORY_GRID_COLUMN_GAP = 44;
 const INVENTORY_GRID_ROW_GAP = 32;
@@ -130,7 +132,7 @@ function clearInitialBypasses(graph: LocalGraph, positions: Map<string, Point>, 
       const side = port.kind === 'remote-action' || port.kind === 'local-event' ? 'right' : 'left';
       return { id: port.id, label: port.name, direction: side === 'right' ? 'out' : 'in', side, localKind: port.kind };
     });
-    fixtureNodes.set(id, { id, name: node.name, x: positions.get(id)!.x, y: 0, width: NODE_WIDTH, ports,
+    fixtureNodes.set(id, { id, name: node.name, x: positions.get(id)!.x, y: 0, width: localWidth(geometry, id), ports,
       ...(geometry.viewportHeight !== undefined ? { footprint: createCardFootprint(ports, isFullyInspected(node), geometry.viewportHeight) } : {}) });
   }
 
@@ -212,8 +214,11 @@ function clearInitialBypasses(graph: LocalGraph, positions: Map<string, Point>, 
 export interface LocalGraphGeometry {
   portsByNode: ReadonlyMap<string, readonly LocalGraphPort[]>;
   heightsByNode: ReadonlyMap<string, number>;
+  widthsByNode?: ReadonlyMap<string, number>;
   viewportHeight?: number;
 }
+
+const localWidth = (geometry: LocalGraphGeometry, id: string): number => geometry.widthsByNode?.get(id) ?? NODE_WIDTH;
 
 export function compareLocalPorts(a: LocalGraphPort, b: LocalGraphPort): number {
   return compare(a.kind, b.kind) || compare(a.name, b.name) || compare(a.id, b.id);
@@ -358,15 +363,9 @@ export function placeLocalGraph(graph: LocalGraph, options: LocalPlacementOption
       const center = Math.floor((fan.length - 1) / 2);
       ordered.forEach((id, i) => { fan[center + (i % 2 ? (i + 1) / 2 : -i / 2)] = id; });
     }
-    let minColumn = Infinity;
-    let maxColumn = -Infinity;
-    for (const column of buckets.keys()) {
-      minColumn = Math.min(minColumn, column);
-      maxColumn = Math.max(maxColumn, column);
-    }
     const localPositions = new Map<string, Point>();
-    let minX = Infinity;
-    let minY = Infinity;
+    let x = 0;
+    let componentHeight = 0;
     // A fan-out hub aligned with the top of a tall peer column makes most
     // links needlessly traverse its entire height. Center only a singleton
     // hub against a directly adjacent fan; retain the normal small layout.
@@ -381,18 +380,17 @@ export function placeLocalGraph(graph: LocalGraph, options: LocalPlacementOption
           y = Math.max(y, (height - geometry.heightsByNode.get(hub)!) / 2);
         }
       }
+      let columnWidth = 0;
       for (const id of items) {
-        const x = (column - minColumn) * (NODE_WIDTH + columnGap);
         localPositions.set(id, { x, y });
-        minX = Math.min(minX, x);
-        minY = Math.min(minY, y);
-        y += geometry.heightsByNode.get(id)! + rowGap;
+        columnWidth = Math.max(columnWidth, localWidth(geometry, id));
+        const height = geometry.heightsByNode.get(id)!;
+        componentHeight = Math.max(componentHeight, y + height);
+        y += height + rowGap;
       }
+      x += columnWidth + columnGap;
     }
-    const componentWidth = (maxColumn - minColumn + 1) * (NODE_WIDTH + columnGap) - columnGap;
-    let componentHeight = 0;
-    for (const [id, point] of localPositions) componentHeight = Math.max(componentHeight, point.y + geometry.heightsByNode.get(id)! - minY);
-    components.push({ id: [...peers].sort(compare)[0]!, local: localPeers.length > 0, width: componentWidth, height: componentHeight, points: localPositions });
+    components.push({ id: [...peers].sort(compare)[0]!, local: localPeers.length > 0, width: x - columnGap, height: componentHeight, points: localPositions });
   }
 
   // Stable shelf packing keeps unrelated groups near one another rather than
@@ -422,9 +420,12 @@ export function placeLocalGraph(graph: LocalGraph, options: LocalPlacementOption
   if (isolated.length) {
     const columns = Math.ceil(Math.sqrt(isolated.length));
     const rowHeights: number[] = [];
+    const columnWidths: number[] = [];
     isolated.forEach((id, index) => {
       const row = Math.floor(index / columns);
+      const column = index % columns;
       rowHeights[row] = Math.max(rowHeights[row] ?? 0, geometry.heightsByNode.get(id)!);
+      columnWidths[column] = Math.max(columnWidths[column] ?? 0, localWidth(geometry, id));
     });
     const rowOffsets: number[] = [];
     let nextY = connectedBottom + (components.length ? componentGap : 0);
@@ -432,10 +433,16 @@ export function placeLocalGraph(graph: LocalGraph, options: LocalPlacementOption
       rowOffsets[row] = nextY;
       nextY += height + rowGap;
     });
+    let nextX = 0;
+    const columnOffsets = columnWidths.map(width => {
+      const x = nextX;
+      nextX += width + componentGap;
+      return x;
+    });
     isolated.forEach((id, index) => {
       const column = index % columns;
       const row = Math.floor(index / columns);
-      result.set(id, { x: column * (NODE_WIDTH + componentGap), y: rowOffsets[row]! });
+      result.set(id, { x: columnOffsets[column]!, y: rowOffsets[row]! });
     });
   }
   clearInitialBypasses(graph, result, geometry);
@@ -467,7 +474,9 @@ export function localCardRectanglesOverlap(a: LocalCardRectangle, b: LocalCardRe
 }
 
 /** Nearest Euclidean top-left outside all expanded obstacles. Touching edges are legal. */
-function closestClearPosition(card: LocalCardRectangle, target: Point, occupied: readonly LocalCardRectangle[]): Point {
+function closestClearPosition(
+  card: LocalCardRectangle, target: Point, occupied: readonly LocalCardRectangle[], valid: (point: Point) => boolean = () => true
+): Point {
   const { x, y } = isSafeLayoutPoint(target.x, target.y) ? target : { x: 0, y: 0 };
   const candidate = { ...card, x, y };
   if (!occupied.some(other => localCardRectanglesOverlap(candidate, other))) return { x, y };
@@ -482,7 +491,7 @@ function closestClearPosition(card: LocalCardRectangle, target: Point, occupied:
   let best: Point | undefined;
   let bestDistance = Infinity;
   const consider = (candidateX: number, candidateY: number) => {
-    if (!isSafeLayoutPoint(candidateX, candidateY)) return;
+    if (!isSafeLayoutPoint(candidateX, candidateY) || !valid({ x: candidateX, y: candidateY })) return;
     const distance = (candidateX - x) ** 2 + (candidateY - y) ** 2;
     if (!best || distance < bestDistance || (distance === bestDistance &&
       (candidateX < best.x || (candidateX === best.x && candidateY < best.y)))) {
@@ -633,6 +642,103 @@ export function placeInitialLocalGraph(
   return { membership, graph: visibleGraph, positions, ...(candidates[0] ? { initialGroup: candidates[0].frame } : {}) };
 }
 
+/** Find the nearest point outside open intervals on an axis, allowing touching edges. */
+function nearestClearAxis(target: number, min: number, max: number, bands: Band[]): number | undefined {
+  let start = -Infinity;
+  let end = -Infinity;
+  for (const band of bands.sort((a, b) => a.start - b.start || a.end - b.end)) {
+    if (band.start < end) {
+      end = Math.max(end, band.end);
+    } else {
+      if (start < target && target < end) break;
+      if (band.start >= target) return target;
+      start = band.start;
+      end = band.end;
+    }
+  }
+  if (!(start < target && target < end)) return target;
+  if (start >= min && (end > max || target - start <= end - target)) return start;
+  return end <= max ? end : undefined;
+}
+
+/** Shift the whole shape, first looking for a nearby gap on either preferred axis. */
+function findArrangeShift(
+  cards: readonly LocalCardRectangle[], obstacles: readonly LocalCardRectangle[], isClear: (shift: Point) => boolean
+): Point {
+  const envelope = cards.reduce((box, card) => ({
+    left: Math.min(box.left, card.x), top: Math.min(box.top, card.y),
+    right: Math.max(box.right, card.x + card.width), bottom: Math.max(box.bottom, card.y + card.height),
+    lastX: Math.max(box.lastX, card.x), lastY: Math.max(box.lastY, card.y)
+  }), { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity, lastX: -Infinity, lastY: -Infinity });
+  const origin = { x: envelope.left, y: envelope.top };
+  const worldLimit = SESSION_LAYOUT_WORLD_LIMIT;
+  const minX = -worldLimit - origin.x;
+  const maxX = worldLimit - envelope.lastX;
+  const minY = -worldLimit - origin.y;
+  const maxY = worldLimit - envelope.lastY;
+  if (minX > maxX || minY > maxY) throw new Error('No safe Arrange position is available within the layout world bounds.');
+  const x = Math.max(minX, Math.min(maxX, 0));
+  const y = Math.max(minY, Math.min(maxY, 0));
+  const nearest = (candidates: Point[], clear = isClear) => candidates.filter(clear)
+    .sort((a, b) => Math.hypot(a.x, a.y) - Math.hypot(b.x, b.y))[0];
+
+  const block = { id: 'arrange-block', ...origin, width: envelope.right - origin.x, height: envelope.bottom - origin.y };
+  // Above the pair budget sweep the component's bounding rectangle instead.
+  // Reservations outside the swept row/column cannot force a distant escape.
+  const sweepCards = cards.length * obstacles.length <= ARRANGE_LOCAL_PAIR_LIMIT ? cards : [block];
+  const vertical: Band[] = [];
+  const horizontal: Band[] = [];
+  for (const card of sweepCards) for (const other of obstacles) {
+    const left = other.x - card.width - card.x;
+    const right = other.x + other.width - card.x;
+    const top = other.y - card.height - card.y;
+    const bottom = other.y + other.height - card.y;
+    if (left < x && x < right) vertical.push({ start: top, end: bottom });
+    if (top < y && y < bottom) horizontal.push({ start: left, end: right });
+  }
+  const dy = nearestClearAxis(y, minY, maxY, vertical);
+  const dx = nearestClearAxis(x, minX, maxX, horizontal);
+  const local: Point[] = [];
+  if (dy !== undefined) local.push({ x, y: dy });
+  if (dx !== undefined) local.push({ x: dx, y });
+  // Validate the dense candidate in linear time, adding shifts before extents
+  // just as the renderer will, even for fractional anchor coordinates.
+  const blockClear = ({ x, y }: Point) => {
+    let right = -Infinity;
+    let bottom = -Infinity;
+    for (const card of cards) {
+      if (!isSafeLayoutPoint(card.x + x, card.y + y)) return false;
+      right = Math.max(right, card.x + x + card.width);
+      bottom = Math.max(bottom, card.y + y + card.height);
+    }
+    return obstacles.every(other => right <= other.x || other.x + other.width <= origin.x + x ||
+      bottom <= other.y || other.y + other.height <= origin.y + y);
+  };
+  const nearby = nearest(local, sweepCards === cards ? isClear : blockClear); // Original column wins ties.
+  if (nearby) return nearby;
+
+  // For blocked axes, retain the escape outside the occupied envelope
+  // and the existing rectangle search as a fallback. Validate every result.
+  const bounds = obstacles.reduce((box, other) => ({ left: Math.min(box.left, other.x), top: Math.min(box.top, other.y),
+    right: Math.max(box.right, other.x + other.width), bottom: Math.max(box.bottom, other.y + other.height) }),
+  { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity });
+  const escape = nearest([
+    { x: bounds.left - envelope.right, y }, { x: bounds.right - origin.x, y },
+    { x, y: bounds.top - envelope.bottom }, { x, y: bounds.bottom - origin.y }
+  ]);
+  if (escape) return escape;
+  const shiftOf = (point: Point) => ({ x: point.x - origin.x, y: point.y - origin.y });
+  const closest = closestClearPosition(block, { x: origin.x + x, y: origin.y + y }, obstacles, point => {
+    const shift = shiftOf(point);
+    return shift.x >= minX && shift.x <= maxX && shift.y >= minY && shift.y <= maxY;
+  });
+  const shift = shiftOf(closest);
+  if (isClear(shift)) return shift;
+  const edge = nearest([{ x: minX, y }, { x: maxX, y }, { x, y: minY }, { x, y: maxY }]);
+  if (edge) return edge;
+  throw new Error('No safe Arrange position is available within the layout world bounds.');
+}
+
 /** Arrange without moving dragged anchors; return only auto-card coordinates. */
 export function arrangeLocalGraph(
   graph: LocalGraph,
@@ -644,72 +750,105 @@ export function arrangeLocalGraph(
   reservations: Iterable<LocalCardRectangle> = []
 ): Map<string, Point> {
   const heightsByNode = new Map(geometry.heightsByNode);
-  for (const [id, footprint] of footprints) heightsByNode.set(id, footprint.height);
-  const proposed = placeLocalGraph(graph, options, { ...geometry, heightsByNode });
-  // Preserve each connected component relative to its moved anchor instead of
-  // leaving its related cards behind at the canonical origin.
+  const widthsByNode = new Map(geometry.widthsByNode);
+  for (const [id, { width, height }] of footprints) {
+    heightsByNode.set(id, height);
+    widthsByNode.set(id, width);
+  }
+  const actualGeometry = { ...geometry, heightsByNode, widthsByNode };
+  const proposed = placeLocalGraph(graph, options, actualGeometry);
   const adjacency = new Map([...graph.nodes.keys()].map((id) => [id, new Set<string>()]));
   for (const connection of graph.connections.values()) {
     const from = graph.ports.get(connection.fromPortId)?.nodeId;
     const to = graph.ports.get(connection.toPortId)?.nodeId;
-    if (!from || !to || from === to) continue;
+    if (!from || !to) continue;
     adjacency.get(from)?.add(to);
     adjacency.get(to)?.add(from);
   }
-  const visited = new Set<string>();
-  for (const seed of graph.nodes.keys()) {
-    if (visited.has(seed)) continue;
-    const component: string[] = [];
+  const componentGap = options.componentGap ?? 180;
+  const columnGap = options.columnGap ?? 150;
+  const rowGap = options.rowGap ?? 28;
+  const footprint = (id: string): LocalCardFootprint => ({ width: localWidth(actualGeometry, id), height: heightsByNode.get(id) ?? 90 });
+  const result = new Map<string, Point>();
+  // Match the same undirected components used by the placement pass. Isolated
+  // inventory cards are one virtual component: their compact grid spacing is
+  // intentional and must not be inflated to the connected-component margin.
+  const componentById = new Map<string, string>();
+  const groups: string[][] = [];
+  const isolated: string[] = [];
+  const grouped = new Set<string>();
+  for (const seed of [...graph.nodes.keys()].sort(compare)) {
+    if (grouped.has(seed)) continue;
+    const ids: string[] = [];
     const queue = [seed];
     for (let cursor = 0; cursor < queue.length; cursor += 1) {
       const id = queue[cursor]!;
-      if (visited.has(id)) continue;
-      visited.add(id);
-      component.push(id);
-      for (const peer of adjacency.get(id) ?? []) if (!visited.has(peer)) queue.push(peer);
+      if (grouped.has(id)) continue;
+      grouped.add(id);
+      ids.push(id);
+      for (const peer of adjacency.get(id) ?? []) if (!grouped.has(peer)) queue.push(peer);
     }
-    const anchorId = component.filter((id) => draggedAnchors.has(id) && currentPositions.has(id)).sort(compare)[0];
-    if (!anchorId) continue;
-    const canonical = proposed.get(anchorId);
-    const anchored = currentPositions.get(anchorId);
-    if (!canonical || !anchored) continue;
-    const dx = anchored.x - canonical.x;
-    const dy = anchored.y - canonical.y;
-    for (const id of component) {
-      if (draggedAnchors.has(id)) continue;
-      const point = proposed.get(id);
-      if (point) proposed.set(id, { x: point.x + dx, y: point.y + dy });
+    ids.sort(compare);
+    groups.push(ids);
+    for (const id of ids) componentById.set(id, ids[0]!);
+    if (!adjacency.get(seed)?.size) {
+      isolated.push(seed);
+      continue;
+    }
+    // Translate the reference for pins too, without changing their actual
+    // positions. Pins already on that reference are part of the base layout.
+    const anchor = ids.find(id => draggedAnchors.has(id) && currentPositions.has(id));
+    if (anchor !== undefined) {
+      const canonical = proposed.get(anchor)!;
+      const pinned = currentPositions.get(anchor)!;
+      const dx = pinned.x - canonical.x;
+      const dy = pinned.y - canonical.y;
+      for (const id of ids) {
+        const point = proposed.get(id)!;
+        proposed.set(id, id === anchor ? pinned : { x: point.x + dx, y: point.y + dy });
+      }
     }
   }
-  const gap = options.componentGap ?? 180;
-  const footprint = (id: string): LocalCardFootprint => footprints.get(id) ?? { width: NODE_WIDTH, height: geometry.heightsByNode.get(id) ?? 90 };
-  const result = new Map<string, Point>();
-  const occupied: { id: string; point: Point; bounds: LocalCardFootprint }[] = [];
+  if (isolated.length > 1) {
+    for (const id of isolated) componentById.set(id, isolated[0]!);
+  }
+  type Occupied = LocalCardRectangle & { component?: string; atPreferred?: boolean };
+  const occupied: Occupied[] = [];
   for (const id of [...graph.nodes.keys()].sort(compare)) {
     const point = draggedAnchors.has(id) ? currentPositions.get(id) : undefined;
-    if (point) occupied.push({ id, point, bounds: footprint(id) });
+    if (point) {
+      const preferred = proposed.get(id)!;
+      occupied.push({ id, component: componentById.get(id)!, ...point, ...footprint(id), atPreferred: !arrangePositionChanged(point, preferred) });
+    }
   }
-  for (const { id, x, y, width, height } of reservations) occupied.push({ id, point: { x, y }, bounds: { width, height } });
-  const intersects = (point: Point, bounds: LocalCardFootprint, other: typeof occupied[number]): boolean =>
-    point.x < other.point.x + other.bounds.width + gap && point.x + bounds.width + gap > other.point.x &&
-    point.y < other.point.y + other.bounds.height + gap && point.y + bounds.height + gap > other.point.y;
-  for (const id of [...graph.nodes.keys()].filter((nodeId) => !draggedAnchors.has(nodeId)).sort(compare)) {
-    const bounds = footprint(id);
-    const preferred = proposed.get(id) ?? { x: 0, y: 0 };
-    let point = { ...preferred };
-    let attempts = 0;
-    while (occupied.some((other) => intersects(point, bounds, other)) && attempts < 10_000) {
-      const blocking = occupied.find((other) => intersects(point, bounds, other))!;
-      point.y = blocking.point.y + blocking.bounds.height + gap;
-      attempts += 1;
+  for (const { id, x, y, width, height } of reservations) occupied.push({ id, x, y, width, height });
+  const placementGroups = isolated.length > 1 ? [...groups.filter(([id]) => adjacency.get(id!)?.size), isolated] : groups;
+  for (const ids of placementGroups) {
+    const movable = ids.filter(id => !draggedAnchors.has(id)).map(id => ({ id, ...proposed.get(id)!, ...footprint(id) }));
+    if (!movable.length) continue;
+    const component = componentById.get(ids[0]!)!;
+    const pointIsSafe = (dx: number, dy: number) => movable.every(card => isSafeLayoutPoint(card.x + dx, card.y + dy));
+    const obstacles = occupied.map(other => {
+      const gapX = component === other.component ? columnGap : componentGap;
+      const gapY = component === other.component ? rowGap : componentGap;
+      return { id: other.id, x: other.x - gapX, y: other.y - gapY, width: other.width + gapX * 2, height: other.height + gapY * 2,
+        inBaseLayout: component === other.component && other.atPreferred };
+    });
+    const isClear = ({ x: dx, y: dy }: Point) => pointIsSafe(dx, dy) && movable.every(card => {
+      const x = card.x + dx;
+      const y = card.y + dy;
+      return obstacles.every(other => (dx === 0 && dy === 0 && other.inBaseLayout) ||
+        x + card.width <= other.x || other.x + other.width <= x || y + card.height <= other.y || other.y + other.height <= y);
+    });
+    let shift: Point = { x: 0, y: 0 };
+    if (!isClear(shift)) {
+      shift = findArrangeShift(movable, obstacles, isClear);
     }
-    if (!isSafeLayoutPoint(point.x, point.y) || attempts === 10_000) {
-      point = closestClearPosition({ id, ...preferred, ...bounds },
-        isSafeLayoutPoint(preferred.x, preferred.y) ? preferred : (currentPositions.get(id) ?? { x: 0, y: 0 }),
-        occupied.map(({ id: occupiedId, point, bounds }) => ({ id: occupiedId, ...point, ...bounds })));
+    for (const card of movable) {
+      const point = { x: card.x + shift.x, y: card.y + shift.y };
+      result.set(card.id, point);
+      occupied.push({ ...card, ...point, component });
     }
-    result.set(id, point);
-    occupied.push({ id, point, bounds });
   }
   return result;
 }

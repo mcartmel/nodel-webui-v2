@@ -1,0 +1,244 @@
+import { decodePortableLayout, encodePortableLayout, PORTABLE_LAYOUT_MAX_BYTES } from './portable-layout-codec';
+import type { RememberedLayout } from './remembered-map-model';
+import type { RememberedCommit } from './remembered-map-store';
+
+export interface PortableLayoutSnapshot {
+  /** Authoritative in-memory layout, including unflushed/pending positions; never storage-only. */
+  readonly layout: RememberedLayout;
+  readonly revision: number;
+  readonly durable: boolean;
+}
+
+export interface PortableLayoutControlHost {
+  snapshot(): PortableLayoutSnapshot;
+  /** Must atomically commit at expectedRevision and apply positions/pins/camera only after success. */
+  apply(expectedRevision: number, imported: RememberedLayout): Promise<RememberedCommit>;
+  /** Optional export-only durable reread for recovery after storage rollback; must not write or discover. */
+  exportLayout?(): Promise<RememberedLayout | undefined>;
+  readonly sourcePage: string;
+}
+
+export interface PortableLayoutControls { dispose(): void }
+
+const element = <K extends keyof HTMLElementTagNameMap>(doc: Document, tag: K, text: string) => {
+  const node = doc.createElement(tag);
+  node.textContent = text;
+  return node;
+};
+
+function download(raw: string, doc: Document, win: Window): void {
+  const blob = new Blob([raw], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const anchor = doc.createElement('a');
+  anchor.href = url;
+  anchor.download = 'topology-layout.json';
+  anchor.hidden = true;
+  doc.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  win.setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+/** Accessible import/export panel. File contents are parsed as inert JSON; no field is treated as a URL. */
+export function createPortableLayoutControls(root: HTMLElement, host: PortableLayoutControlHost): PortableLayoutControls {
+  const doc = root.ownerDocument;
+  const win = doc.defaultView;
+  if (!win) throw new Error('Portable layout controls require a window');
+  const section = element(doc, 'section', 'Layout backup');
+  section.className = 'portable-layout-controls';
+  section.setAttribute('aria-label', 'Portable layout backup');
+  const help = element(doc, 'p', 'Export positions and camera only. Files can contain sensitive node names; they contain no wiring or connection data.');
+  if (host.exportLayout) help.append(' The saved device layout and this tab’s current view are separate backups. The current view includes pending tab placements, not saved-only placements.');
+  const exportButton = element(doc, 'button', host.exportLayout ? 'Export saved device layout' : 'Export layout');
+  exportButton.type = 'button';
+  const viewExport = element(doc, 'button', 'Export current view only');
+  viewExport.type = 'button';
+  viewExport.hidden = !host.exportLayout;
+  const fileLabel = element(doc, 'label', 'Import layout file');
+  const file = doc.createElement('input');
+  file.type = 'file';
+  file.accept = '.json,application/json';
+  fileLabel.append(file);
+  const status = element(doc, 'p', '');
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  const preview = element(doc, 'div', '');
+  preview.hidden = true;
+  preview.setAttribute('aria-label', 'Layout merge preview');
+  preview.setAttribute('role', 'region');
+  const summary = element(doc, 'p', '');
+  summary.tabIndex = -1;
+  const sourceWarning = element(doc, 'p', '');
+  const storageWarning = element(doc, 'p', '');
+  const beforeApply = element(doc, 'button', host.exportLayout ? 'Export saved device layout before applying' : 'Export current layout before applying');
+  beforeApply.type = 'button';
+  const apply = element(doc, 'button', 'Apply merge');
+  apply.type = 'button';
+  const cancel = element(doc, 'button', 'Cancel import');
+  cancel.type = 'button';
+  const actions = element(doc, 'div', '');
+  actions.append(beforeApply, apply, cancel);
+  preview.append(summary, sourceWarning, storageWarning, actions);
+  section.append(help, exportButton, viewExport, fileLabel, status, preview);
+  root.append(section);
+
+  let staged: { layout: RememberedLayout; revision: number; importedSource?: string; focus: HTMLElement } | undefined;
+  let disposed = false;
+  let applying = false;
+  let fileGeneration = 0;
+  let exportGeneration = 0;
+  let applyGeneration = 0;
+  const showError = (message: string) => { status.textContent = message; };
+  const isFileReadCurrent = (generation: number) => !disposed && !applying && generation === fileGeneration;
+  const isExportCurrent = (generation: number) => !disposed && !applying && generation === exportGeneration;
+  const exportCurrent = async (saved: boolean) => {
+    if (applying) return;
+    const generation = ++exportGeneration;
+    exportButton.disabled = true;
+    beforeApply.disabled = true;
+    viewExport.disabled = true;
+    showError('Preparing layout export…');
+    try {
+      const current = saved && host.exportLayout ? await host.exportLayout() : host.snapshot().layout;
+      if (!isExportCurrent(generation)) return;
+      if (!current) {
+        showError('No saved device layout for this page. Use Export current view only for this tab’s layout.');
+        return;
+      }
+      const raw = encodePortableLayout(current, host.sourcePage);
+      download(raw, doc, win);
+      showError(!saved && host.exportLayout ? 'Current-view-only layout exported.' : 'Layout export downloaded.');
+    } catch (error) {
+      if (isExportCurrent(generation)) {
+        showError(error instanceof RangeError
+          ? 'Export exceeds the portable layout limits; no file was created.'
+          : saved ? 'Durable layout could not be read. You can still export the current view.' : 'Unable to export the current view.');
+      }
+    } finally {
+      if (isExportCurrent(generation)) {
+        exportButton.disabled = false;
+        beforeApply.disabled = false;
+        viewExport.disabled = false;
+      }
+    }
+  };
+  const dismiss = (message = 'Import cancelled.') => {
+    ++fileGeneration;
+    ++exportGeneration;
+    ++applyGeneration;
+    staged = undefined;
+    preview.hidden = true;
+    file.value = '';
+    apply.disabled = false;
+    cancel.disabled = false;
+    if (!applying) {
+      exportButton.disabled = false;
+      beforeApply.disabled = false;
+      viewExport.disabled = false;
+    }
+    showError(message);
+    file.focus();
+  };
+  exportButton.addEventListener('click', () => { void exportCurrent(!!host.exportLayout); });
+  beforeApply.addEventListener('click', () => { void exportCurrent(!!host.exportLayout); });
+  viewExport.addEventListener('click', () => { void exportCurrent(false); });
+  cancel.addEventListener('click', () => dismiss());
+  file.addEventListener('change', () => {
+    if (applying || disposed) return;
+    const generation = ++fileGeneration;
+    ++exportGeneration;
+    staged = undefined;
+    exportButton.disabled = false;
+    beforeApply.disabled = false;
+    viewExport.disabled = false;
+    preview.hidden = false;
+    summary.textContent = 'Reading selected layout file…';
+    sourceWarning.textContent = '';
+    storageWarning.textContent = '';
+    apply.disabled = true;
+    showError('Reading layout file. Nothing has changed.');
+    const selected = file.files?.[0];
+    if (!selected) {
+      dismiss('No layout file selected.');
+      return;
+    }
+    if (selected.size > PORTABLE_LAYOUT_MAX_BYTES) {
+      dismiss('Import rejected: file exceeds the size limit.');
+      return;
+    }
+    const focus = file;
+    void selected.text().then((raw) => {
+      if (!isFileReadCurrent(generation)) return;
+      const result = decodePortableLayout(raw);
+      if (!result.ok) {
+        dismiss(`Import rejected: ${result.error.replaceAll('-', ' ')}.`);
+        return;
+      }
+      const baseline = host.snapshot();
+      if (!Number.isSafeInteger(baseline.revision) || baseline.revision < 0) {
+        dismiss('Import preview unavailable: remembered layout revision is not ready.');
+        return;
+      }
+      let matching = 0;
+      let conflicts = 0;
+      let pinsChanged = 0;
+      let unmatched = 0;
+      for (const [key, incoming] of result.layout.cards) {
+        const current = baseline.layout.cards.get(key);
+        if (!current) ++unmatched;
+        else {
+          ++matching;
+          if (current.x !== incoming.x || current.y !== incoming.y || current.pinned !== incoming.pinned) ++conflicts;
+          if (current.pinned !== incoming.pinned) ++pinsChanged;
+        }
+      }
+      staged = { layout: result.layout, revision: baseline.revision, ...(result.sourcePage ? { importedSource: result.sourcePage } : {}), focus };
+      summary.textContent = `${matching} matching placement${matching === 1 ? '' : 's'}; ${conflicts} changed placement${conflicts === 1 ? '' : 's'}; ${pinsChanged} pin change${pinsChanged === 1 ? '' : 's'}; ${unmatched} unmatched placement${unmatched === 1 ? '' : 's'} will wait for discovery. Unrelated current layout is retained.`;
+      sourceWarning.textContent = result.sourcePage && result.sourcePage !== host.sourcePage
+        ? `This file names a different source page (${result.sourcePage}). Positions match only by canonical logical identity; no network address or page from the file will be opened.`
+        : '';
+      storageWarning.textContent = baseline.durable
+        ? (result.layout.camera ? 'The imported camera will be restored only after Apply.' : 'The current camera will be retained; this file has no camera.')
+        : 'Persistent storage is unavailable. Export remains available, but import cannot be applied transactionally.';
+      apply.disabled = !baseline.durable;
+      preview.hidden = false;
+      showError('Review the merge preview. Nothing has changed yet.');
+      summary.focus();
+    }).catch(() => { if (isFileReadCurrent(generation)) dismiss('Import rejected: the file could not be read.'); });
+  });
+  apply.addEventListener('click', () => {
+    const current = staged;
+    if (!current || apply.disabled || applying) return;
+    ++fileGeneration;
+    ++exportGeneration;
+    const generation = ++applyGeneration;
+    applying = true;
+    file.disabled = true;
+    exportButton.disabled = true;
+    beforeApply.disabled = true;
+    viewExport.disabled = true;
+    apply.disabled = true;
+    cancel.disabled = true;
+    showError('Applying layout merge…');
+    void host.apply(current.revision, current.layout).then((result) => {
+      if (disposed || generation !== applyGeneration) return;
+      if (result.status === 'committed') {
+        dismiss('Layout merge applied.');
+      } else if (result.status === 'conflict') dismiss('Layout changed in another tab. Reload the map and preview this file again; no import was applied.');
+      else if (result.status === 'obsolete') dismiss('Layout changed while the preview was open. Nothing was applied; preview the file again.');
+      else dismiss('Layout merge failed. The previous layout remains intact.');
+    }).catch(() => { if (!disposed && generation === applyGeneration) dismiss('Layout merge failed. The previous layout remains intact.'); })
+      .finally(() => {
+        if (disposed) return;
+        applying = false;
+        file.disabled = false;
+        exportButton.disabled = false;
+        beforeApply.disabled = false;
+        viewExport.disabled = false;
+        apply.disabled = !staged;
+        cancel.disabled = false;
+      });
+  });
+
+  return { dispose() { disposed = true; ++fileGeneration; ++exportGeneration; ++applyGeneration; staged = undefined; section.remove(); } };
+}

@@ -1,14 +1,13 @@
-import { CARD_HEADER_HEIGHT, PORTS_TOP, PORT_ROW_HEIGHT, cardHeightForPortCounts, cardHeight, type FixtureNode, type FixturePort, type PortSide } from './fixture';
+import { CARD_HEADER_HEIGHT, OVERFLOW_RAIL_HEIGHT, PORTS_TOP, PORT_ROW_HEIGHT, cardHeightForPortCounts, cardHeight, type FixtureNode, type FixturePort, type PortSide } from './fixture';
 import type { LocalGraphNode } from './local-graph';
 
 export const MAX_PORT_ROWS = 16;
 const MIN_ROW_BUDGET = 6;
 const SPARE_ROWS = 2;
-const BOTTOM_RAIL_EXTRA = 22;
-// The header gap plus the first row's leading pad already forms a reserved
-// top rail. Its region ends at the first label, so even late overflow does
-// not move existing sockets or grow a mounted card.
-export const TOP_RAIL_HEIGHT = PORTS_TOP - CARD_HEADER_HEIGHT + (PORT_ROW_HEIGHT / 2 - 7);
+// Every footprint reserves the same rail band above and below its rows,
+// including cards that are not currently windowed. Late overflow therefore
+// never moves a mounted socket or grows the card.
+export const TOP_RAIL_HEIGHT = OVERFLOW_RAIL_HEIGHT;
 export const FOOTPRINT_GUTTER = 28;
 export const PORT_SIDES = ['left', 'right'] as const;
 export const OVERFLOW_DIRECTIONS = ['above', 'below'] as const;
@@ -31,7 +30,7 @@ export function initialFootprintRows(known: PortRows, fullyInspected: boolean, v
   return { left: Math.min(limit, known.left + spare), right: Math.min(limit, known.right + spare) };
 }
 
-export const footprintHeight = (rows: PortRows): number => cardHeightForPortCounts(rows.left, rows.right) + BOTTOM_RAIL_EXTRA;
+export const footprintHeight = (rows: PortRows): number => cardHeightForPortCounts(rows.left, rows.right);
 export const takeoffRole = (port: FixturePort): TakeoffRole => port.localKind?.startsWith('local-') ? 'local' : 'alias';
 
 interface RankedPort { port: FixturePort; rank: number }
@@ -125,6 +124,20 @@ export class CardFootprint {
 
   get canExpand(): boolean { return PORT_SIDES.some(side => this.rows[side] < MAX_PORT_ROWS && this.overflowCount(side) > 0); }
   get canCompact(): boolean { return PORT_SIDES.some(side => this.rows[side] > this.compactRows[side]); }
+
+  /** Preserve surviving ranks and the window as much as possible on an owner diff. */
+  reconcile(ports: readonly FixturePort[], keepVisible: Iterable<string>): CardFootprint {
+    const remaining = new Map(ports.map(port => [port.id, port]));
+    const next = new CardFootprint(this.rows, this.compactRows);
+    for (const { port } of this.known.values()) {
+      const current = remaining.get(port.id);
+      if (current) { next.append([current]); remaining.delete(port.id); }
+    }
+    next.append(remaining.values());
+    for (const side of PORT_SIDES) next.sides[side].start = Math.min(this.start(side), next.maxStart(side));
+    for (const id of keepVisible) next.reveal(id);
+    return next;
+  }
 
   resize(mode: 'expand' | 'compact', keepVisible: Iterable<string> = []): CardFootprint | undefined {
     if (mode === 'expand' ? !this.canExpand : !this.canCompact) return;

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cardHeight, type FixtureNode } from '../src/experiments/konva-canvas/fixture';
 import { restoreInitialLocalCards, restoreLateLocalCard } from '../src/experiments/konva-canvas/local-placement';
 import {
-  captureSessionCamera, decodeSessionLayout, encodeSessionLayout, mergeSessionCardPositions, readSessionLayout, retirePendingSessionCards, sessionCameraPosition,
+  captureSessionCamera, decodeSessionLayout, encodeSessionLayout, mergeSessionCardPositions, readSessionLayout, sessionCameraPosition,
   sessionLayoutStorageKey,
   SESSION_LAYOUT_MAX_BYTES, SESSION_LAYOUT_MAX_CARDS, SESSION_LAYOUT_STORAGE_KEY, SESSION_LAYOUT_WORLD_LIMIT,
   SessionLayoutWriter, writeSessionLayout, type SessionCardPosition
@@ -115,13 +115,30 @@ describe('Konva session layout codec', () => {
     ]);
   });
 
-  it('keeps all pins ahead of live auto positions and pending autos, then retires stale pending IDs explicitly', () => {
+  it.each(['card count', 'byte budget'])('refuses to publish when the %s clips an outstanding move member', limit => {
+    const first = layoutId('first-move') + (limit === 'byte budget' ? '1234'.repeat(275) : ''), latest = layoutId('second-move');
+    const entries: [string, SessionCardPosition][] = [[latest, saved(5, 8, true)]];
+    const count = limit === 'byte budget' ? 570 : SESSION_LAYOUT_MAX_CARDS;
+    for (let i = 0; i < count; i++) {
+      entries.push([`n-${i.toString(16).padStart(4, '0')}${limit === 'byte budget' ? 'abcd'.repeat(250) : ''}`, saved(i, i, true)]);
+    }
+    entries.push([first, saved(20, 30)]);
+    const decoded = decodeSessionLayout(encodeSessionLayout(entries, camera))!;
+    expect(decoded.cards.has(latest)).toBe(true);
+    expect(decoded.cards.has(first)).toBe(false);
+    if (limit === 'byte budget') expect(decoded.cards.size).toBeLessThan(SESSION_LAYOUT_MAX_CARDS);
+    const setItem = vi.fn();
+    expect(writeSessionLayout(() => ({ setItem }), entries, camera, new Set([first, latest]))).toBe(false);
+    expect(setItem).not.toHaveBeenCalled();
+    expect(writeSessionLayout(() => ({ setItem }), entries, camera, new Set([latest]))).toBe(true);
+    expect(setItem).toHaveBeenCalledOnce();
+  });
+
+  it('keeps all pins ahead of live auto positions and skips no unmounted pending positions', () => {
     const pending = new Map([['n-70696e', saved(10, 20, true)], ['n-6c617465', saved(30, 40)], ['n-6f6c64', saved(50, 60)]]);
     const mounted = new Map([['n-6175746f', { x: 1, y: 2 }]]);
     const merged = [...mergeSessionCardPositions(mounted, new Set(), pending, (_id, point) => point)];
     expect(merged.map(([id]) => id)).toEqual(['n-70696e', 'n-6175746f', 'n-6c617465', 'n-6f6c64']);
-    expect(retirePendingSessionCards(pending, new Set(['n-70696e', 'n-6c617465']))).toBe(1);
-    expect(pending.has('n-6f6c64')).toBe(false);
   });
 });
 

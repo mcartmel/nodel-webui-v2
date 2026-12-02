@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { CardFootprint, canExpandFootprint, createCardFootprint, footprintHeight, initialFootprintRows, visibleRowBudget } from '../src/experiments/konva-canvas/card-footprint';
-import { NODE_WIDTH, cardHeight, edgeCurves, overflowSocketOffset, portPoint, type FixtureEdge, type FixtureNode, type FixturePort } from '../src/experiments/konva-canvas/fixture';
+import { CARD_HEADER_HEIGHT, NODE_WIDTH, OVERFLOW_RAIL_HEIGHT, OVERFLOW_ROLE_HIT_HEIGHT, PORTS_TOP, PORT_ROW_HEIGHT, cardHeight, cardHeightForPortCounts, edgeCurves, overflowSocketOffset, portPoint, type FixtureEdge, type FixtureNode, type FixturePort } from '../src/experiments/konva-canvas/fixture';
 import { portWheelStep } from '../src/experiments/konva-canvas/port-wheel';
 import { buildLocalGraph } from '../src/experiments/konva-canvas/local-graph';
 import { placeLocalGraph } from '../src/experiments/konva-canvas/local-placement';
@@ -14,6 +14,11 @@ const many = (count: number, prefix: string, kind?: FixturePort['localKind']) =>
 const card = (id: string, ports: FixturePort[], complete: boolean, x = 0, y = 0): FixtureNode => ({
   id, name: id, x, y, width: NODE_WIDTH, ports, footprint: createCardFootprint(ports, complete, 650)
 });
+const syntheticCard = (id: string, ports: FixturePort[]): FixtureNode => {
+  const node = card(id, ports, true);
+  delete node.footprint;
+  return node;
+};
 
 describe('real Konva card footprint', () => {
   it('packs dense and pending cards using exactly the reservation the first scene projects', () => {
@@ -26,7 +31,7 @@ describe('real Konva card footprint', () => {
     const positions = placeLocalGraph(graph, { viewportHeight: 650 });
     const { nodes, edges } = projectLocalGraph(graph, positions);
     const [dense, pending, sparse] = ['Dense', 'Pending', 'Sparse'].map(name => nodes.find(node => node.name === name)!);
-    expect(dense!.footprint?.rows.right).toBe(12);
+    expect(dense!.footprint?.rows.right).toBe(11);
     expect(pending!.footprint?.rows.right).toBe(3);
     expect(dense!.x).toBe(pending!.x);
     expect(pending!.x).toBe(sparse!.x);
@@ -35,18 +40,60 @@ describe('real Konva card footprint', () => {
     expect(edges).toHaveLength(27);
   });
 
-  it('uses a side-local row budget, tolerates twelve rows at 650 and reserves a dormant rail even on empty cards', () => {
+  it('uses a side-local row budget, tolerates eleven rows at 650 and reserves a dormant rail even on empty cards', () => {
     expect(visibleRowBudget(300)).toBe(6);
-    expect(visibleRowBudget(650)).toBe(12);
+    expect(visibleRowBudget(650)).toBe(11);
     expect(visibleRowBudget(1600)).toBe(16);
     expect(initialFootprintRows({ left: 6, right: 6 }, true, 650)).toEqual({ left: 6, right: 6 });
-    expect(initialFootprintRows({ left: 12, right: 1 }, false, 650)).toEqual({ left: 12, right: 3 });
+    expect(initialFootprintRows({ left: 12, right: 1 }, false, 650)).toEqual({ left: 11, right: 3 });
     const empty = card('empty', [], true);
     expect(cardHeight(empty)).toBeGreaterThan(90);
     expect(empty.footprint!.overflowCount('left') + empty.footprint!.overflowCount('right')).toBe(0);
-    expect(cardHeight(card('normal', many(12, 'right'), true))).toBe(footprintHeight({ left: 0, right: 12 }));
+    expect(cardHeight(card('normal', many(12, 'right'), true))).toBe(footprintHeight({ left: 0, right: 11 }));
     const dense = card('dense', many(25, 'right'), true);
-    expect(dense.footprint!.overflowCount('right')).toBe(13);
+    expect(dense.footprint!.overflowCount('right')).toBe(14);
+  });
+
+  it('uses equal, stable rail bands and mirrored socket/hit geometry for real footprints', () => {
+    const ordinary = card('ordinary', [port('first')], true);
+    const manyPorts = many(244, 'port');
+    const dense = card('dense', manyPorts, true);
+    const footprint = dense.footprint!;
+    expect(OVERFLOW_RAIL_HEIGHT).toBe(24);
+    expect(CARD_HEADER_HEIGHT + OVERFLOW_RAIL_HEIGHT).toBe(PORTS_TOP);
+    expect(footprintHeight({ left: 0, right: 1 })).toBe(cardHeightForPortCounts(0, 1));
+    expect(cardHeight(ordinary)).toBe(footprintHeight({ left: 0, right: 1 }));
+    const firstRowCenter = portPoint(ordinary, 'first').y - ordinary.y;
+    expect(firstRowCenter - CARD_HEADER_HEIGHT).toBe(OVERFLOW_RAIL_HEIGHT + 13);
+    expect(cardHeight(ordinary) - firstRowCenter).toBe(firstRowCenter - CARD_HEADER_HEIGHT);
+    const synthetic = syntheticCard('synthetic', [port('synthetic-first')]);
+    const syntheticFirstRowCenter = portPoint(synthetic, 'synthetic-first').y - synthetic.y;
+    expect(cardHeight(synthetic)).toBe(cardHeightForPortCounts(0, 1));
+    expect(syntheticFirstRowCenter - CARD_HEADER_HEIGHT).toBe(OVERFLOW_RAIL_HEIGHT + 13);
+    expect(cardHeight(synthetic) - syntheticFirstRowCenter).toBe(syntheticFirstRowCenter - CARD_HEADER_HEIGHT);
+    const syntheticEmpty = syntheticCard('synthetic-empty', []);
+    const syntheticSixteen = syntheticCard('synthetic-sixteen', many(16, 'sixteen'));
+    expect(cardHeight(syntheticEmpty)).toBe(CARD_HEADER_HEIGHT + 2 * OVERFLOW_RAIL_HEIGHT);
+    expect(cardHeight(syntheticSixteen)).toBe(cardHeightForPortCounts(16, 0));
+    const firstOfSixteen = portPoint(syntheticSixteen, 'sixteen-0').y - syntheticSixteen.y;
+    const lastOfSixteen = portPoint(syntheticSixteen, 'sixteen-15').y - syntheticSixteen.y;
+    expect(firstOfSixteen - CARD_HEADER_HEIGHT).toBe(cardHeight(syntheticSixteen) - lastOfSixteen);
+    expect(footprint.railTop('above')).toBe(CARD_HEADER_HEIGHT);
+    expect(footprint.railTop('below') + OVERFLOW_RAIL_HEIGHT).toBe(dense.y + cardHeight(dense) - dense.y);
+    expect(PORTS_TOP + footprint.rows.right * PORT_ROW_HEIGHT).toBe(footprint.railTop('below'));
+    expect(OVERFLOW_ROLE_HIT_HEIGHT).toBe(10);
+    expect(overflowSocketOffset('above', 'alias')).toBe(overflowSocketOffset('below', 'local'));
+    expect(overflowSocketOffset('above', 'local')).toBe(overflowSocketOffset('below', 'alias'));
+
+    const before = manyPorts.slice(0, 2).map(({ id }) => portPoint(dense, id));
+    const originalHeight = cardHeight(dense);
+    footprint.append(many(2, 'late'));
+    expect(['port-0', 'port-1'].map(id => portPoint(dense, id))).toEqual(before);
+    expect(cardHeight(dense)).toBe(originalHeight);
+    footprint.move('right', footprint.maxStart('right'));
+    expect(portPoint(dense, 'port-0').y).toBe(dense.y + footprint.railTop('above') + overflowSocketOffset('above', 'alias'));
+    footprint.move('right', 0);
+    expect(portPoint(dense, 'port-243').y).toBe(dense.y + footprint.railTop('below') + overflowSocketOffset('below', 'alias'));
   });
 
   it('retains old sockets and size across reordered enrichment, shared takeoffs and drag', () => {
@@ -135,7 +182,7 @@ describe('real Konva card footprint', () => {
     const source: FixtureNode = { id: 'source', name: '', width: 218, x: 12, y: 35, ports: right, footprint };
     expect(portPoint(source, 'out-1').y).toBe(source.y + footprint.railTop('above') + overflowSocketOffset('above', 'local'));
     expect(portPoint(source, 'out-243').y).toBe(source.y + footprint.railTop('below') + overflowSocketOffset('below', 'local'));
-    expect(portPoint(source, 'out-0').y).toBeLessThan(portPoint(source, 'out-1').y);
+    expect(portPoint(source, 'out-0').y).toBeGreaterThan(portPoint(source, 'out-1').y);
     expect(footprint.move('right', 125)).toHaveLength(17); // 15 retained seats plus the leaving and entering ranks.
     footprint.append([port('late'), { ...right[126]!, label: 'Exact late label' }]);
     expect(footprint.start('right')).toBe(125);

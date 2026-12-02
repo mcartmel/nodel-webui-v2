@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 
 const root = resolve('.');
 const baselineRoot = '/tmp/kilo/konva-label-baseline-20261124';
-const outputDir = resolve('artifacts/konva-local');
+const outputDir = resolve(process.env.KONVA_LOCAL_EVIDENCE_DIR ?? 'artifacts/konva-local');
 const storageKey = 'nodel.topology-canvas.layout.v1';
 const candidatePath = '/candidate/topology-canvas.html';
 const candidateStorageKey = `${storageKey}:${candidatePath}`;
@@ -209,10 +209,43 @@ async function waitForSettled(page: Page) {
   await expect.poll(() => page.locator('[data-topology-accessible-summary]').textContent(), { timeout: 15_000 }).toContain('scheduler settled');
 }
 
+test('Arrange ignores fractional pin roundoff in preflight and when applying a real move', async ({ page }) => {
+  await installLocalFixture(page);
+  await page.goto(`${origin}${candidatePath}?source=local&rememberedMap=off`);
+  await ready(page, 3);
+  await waitForSettled(page);
+  const arrange = page.getByRole('button', { name: 'Arrange by connections' });
+  const dialog = page.getByRole('dialog', { name: 'Arrange cards?' });
+  await arrange.click();
+  if (await dialog.isVisible()) await dialog.getByRole('button', { name: 'Confirm' }).click();
+  const names = ['Anchor', 'Peer', 'Deferred'];
+  const canonical = await Promise.all(names.map(name => cardPosition(page, name)));
+  for (const displaced of [false, true]) {
+    const cards = canonical.map(({ id, x, y }, i) => [id, x + 0.1 + (displaced && i === 2 ? 40 : 0), y + 0.2, i === 1]);
+    // Seed at document start, after the previous page's final layout flush.
+    await page.addInitScript(({ key, cards, path }) => {
+      if (location.search.includes(path)) sessionStorage.setItem(key, JSON.stringify({ version: 1, cards }));
+    }, { key: candidateStorageKey, cards, path: `mixed=${displaced}` });
+    await page.goto(`${origin}${candidatePath}?source=local&rememberedMap=off&mixed=${displaced}`);
+    await ready(page, 3);
+    await waitForSettled(page);
+    const anchor = await cardPosition(page, 'Anchor');
+    const deferred = await cardPosition(page, 'Deferred');
+    await arrange.click();
+    if (displaced) {
+      await dialog.getByRole('button', { name: 'Confirm' }).click();
+      expect((await cardPosition(page, 'Deferred')).x).toBeCloseTo(deferred.x - 40, 8);
+    } else {
+      await expect(dialog).toBeHidden();
+    }
+    expect(await cardPosition(page, 'Anchor')).toEqual(anchor);
+  }
+});
+
 test('real-mode session layout is opt-in, scoped, lifecycle-safe and data-minimal', async ({ page, context }) => {
   const fixture = await installLocalFixture(page, { delayed: 'Deferred' });
   await addDragProbe(page);
-  await page.goto(`${origin}${candidatePath}?source=local`);
+  await page.goto(`${origin}${candidatePath}?source=local&rememberedMap=off`);
   await ready(page, 3);
 
   const anchorBefore = await cardPosition(page, 'Anchor');
@@ -241,6 +274,7 @@ test('real-mode session layout is opt-in, scoped, lifecycle-safe and data-minima
 
   const peerBeforeArrange = await cardPosition(page, 'Peer');
   await page.getByRole('button', { name: 'Arrange by connections' }).click();
+  await page.getByRole('dialog', { name: 'Arrange cards?' }).getByRole('button', { name: 'Confirm' }).click();
   await page.waitForTimeout(240);
   const afterArrange = await cardPosition(page, 'Anchor');
   const peerAfterArrange = await cardPosition(page, 'Peer');
@@ -302,7 +336,7 @@ test('real-mode session layout is opt-in, scoped, lifecycle-safe and data-minima
   // sessionStorage is per top-level browsing context; sibling tab starts clean.
   const sibling = await context.newPage();
   await installLocalFixture(sibling);
-  await sibling.goto(`${origin}${candidatePath}?source=local`);
+  await sibling.goto(`${origin}${candidatePath}?source=local&rememberedMap=off`);
   await ready(sibling, 3);
   expect(await storage(sibling)).toBeNull();
 
@@ -314,7 +348,7 @@ test('real-mode session layout is opt-in, scoped, lifecycle-safe and data-minima
 
   // A real-mode alias gets a distinct path-scoped key and starts with fresh positions.
   const differentPath = '/candidate/alternate.html';
-  await page.goto(`${origin}${differentPath}?source=local`);
+  await page.goto(`${origin}${differentPath}?source=local&rememberedMap=off`);
   await ready(page, 3);
   expect(await storage(page, storageKeyForPath(differentPath))).toBeNull();
   const alternateInitial = await cardPosition(page, 'Anchor');
@@ -327,11 +361,11 @@ test('real-mode session layout is opt-in, scoped, lifecycle-safe and data-minima
   await sibling.close();
 });
 
-test('rename prunes stale IDs, denied storage is harmless, and drag write/frame evidence compares 450-card builds', async ({ browser }) => {
+test('rename retains pending pins, denied storage is harmless, and drag write/frame evidence compares 450-card builds', async ({ browser }) => {
   const page = await browser.newPage({ viewport: { width: 1366, height: 768 } });
   const fixture = await installLocalFixture(page, { nodes: 450 });
   await addDragProbe(page);
-  await page.goto(`${origin}${candidatePath}?source=local`);
+  await page.goto(`${origin}${candidatePath}?source=local&rememberedMap=off`);
   await ready(page, 450);
   await expect.poll(() => page.locator('[data-topology-accessible-summary]').textContent(), { timeout: 30_000 }).toContain('inventory coverage complete');
   await page.waitForTimeout(400);
@@ -376,7 +410,7 @@ test('rename prunes stale IDs, denied storage is harmless, and drag write/frame 
   const renamedPage = await browser.newPage();
   await installLocalFixture(renamedPage, { nodes: 3, rename: 'Renamed Anchor' });
   await renamedPage.addInitScript(({ raw, key }: { raw: string; key: string }) => { sessionStorage.setItem(key, raw); }, { raw: savedBeforeRename, key: candidateStorageKey });
-  await renamedPage.goto(`${origin}${candidatePath}?source=local`);
+  await renamedPage.goto(`${origin}${candidatePath}?source=local&rememberedMap=off`);
   await ready(renamedPage, 3);
   await expect(renamedPage.locator('.canvas-stage canvas')).toHaveCount(2);
   await waitForSettled(renamedPage);
@@ -384,7 +418,7 @@ test('rename prunes stale IDs, denied storage is harmless, and drag write/frame 
   const savedAfterRenameRaw = await storage(renamedPage);
   if (savedAfterRenameRaw === null) throw new Error('Renamed real-mode page lost its session layout');
   const savedAfterRename = parseSessionLayout(savedAfterRenameRaw);
-  const renameGhostPresent = savedAfterRename.cards.some((row: unknown[]) => row[0] === firstNamePosition.id);
+  const renamePinRetained = savedAfterRename.cards.some((row: unknown[]) => row[0] === firstNamePosition.id && row[3] === true);
   expect(await cardCount(renamedPage)).toBe(3);
   await renamedPage.close();
 
@@ -392,7 +426,7 @@ test('rename prunes stale IDs, denied storage is harmless, and drag write/frame 
   const denied = await browser.newPage();
   await denied.addInitScript(() => Object.defineProperty(window, 'sessionStorage', { configurable: true, get() { throw new DOMException('blocked', 'SecurityError'); } }));
   await installLocalFixture(denied);
-  await denied.goto(`${origin}${candidatePath}?source=local`);
+  await denied.goto(`${origin}${candidatePath}?source=local&rememberedMap=off`);
   await ready(denied, 3);
   await dragCard(denied, 'Anchor');
   await denied.waitForTimeout(250);
@@ -402,7 +436,7 @@ test('rename prunes stale IDs, denied storage is harmless, and drag write/frame 
   const baseline = await browser.newPage({ viewport: { width: 1366, height: 768 } });
   await installLocalFixture(baseline, { nodes: 450 });
   await addDragProbe(baseline);
-  await baseline.goto(`${origin}/baseline/topology-canvas.html?source=local`);
+  await baseline.goto(`${origin}/baseline/topology-canvas.html?source=local&rememberedMap=off`);
   await ready(baseline, 450);
   await centerCardForPointer(baseline, 'Anchor');
   const baselineBefore = await cardPosition(baseline, 'Anchor');
@@ -448,9 +482,9 @@ test('rename prunes stale IDs, denied storage is harmless, and drag write/frame 
     checks: { baselineContainsSessionCode: false, noWritesDuringHeldDrag: drag.writesWhileHeld === 0,
       oneSuccessfulVisibleWrite: currentMetrics.writes.length === 1 && currentMetrics.writes[0]?.visible,
       cameraUsesCxCy: Object.keys(beforeRename.camera ?? {}).includes('cx') && Object.keys(beforeRename.camera ?? {}).includes('cy'),
-      renamePrunedOldCard: !renameGhostPresent, renameGhostPresent, deniedStorageDidNotBreakStartup: true,
+      renamePinRetained, deniedStorageDidNotBreakStartup: true,
       externalRequestCount, cleartextGraphDataSerialized: payloadContainsNames }
   };
   await writeFile(resolve(outputDir, 'session-layout-browser-evidence.json'), `${JSON.stringify(report, null, 2)}\n`);
-  expect(renameGhostPresent, `Stale opaque card ID ${firstNamePosition.id} remained in sessionStorage after owner rename`).toBe(false);
+  expect(renamePinRetained, `Pending pin ${firstNamePosition.id} must remain in sessionStorage after owner rename`).toBe(true);
 });

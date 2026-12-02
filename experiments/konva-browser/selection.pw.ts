@@ -1,11 +1,12 @@
 import { expect, test, type Page } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
+import { resolve } from 'node:path';
 
 const receiver = 'Receiver';
 const longPrefix = 'A structured endpoint label for the shared receiver — command channel ';
 const aliases = Array.from({ length: 100 }, (_, index) => `${longPrefix}${String(index + 1).padStart(3, '0')}`);
 
-async function installFanout(page: Page): Promise<string[]> {
+async function installFanout(page: Page, rollback = false): Promise<string[]> {
   const requests: string[] = [];
   await page.route('**/*', async (route) => {
     const url = new URL(route.request().url());
@@ -36,10 +37,14 @@ async function installFanout(page: Page): Promise<string[]> {
     }
     await route.continue();
   });
-  await page.goto('/topology-canvas.html?source=local');
+  await page.goto(`/topology-canvas.html?source=local${rollback ? '&rememberedMap=off' : ''}`);
   await expect(page.locator('[data-fixture-summary]')).toContainText('2 nodes');
   await expect(page.locator('.canvas-stage canvas')).toHaveCount(2);
   await expect.poll(() => requests.length).toBe(2);
+  await page.waitForFunction(() => {
+    const stage = window.Konva?.stages[0];
+    return stage && stage.width() > 1 && stage.find('.topology-wire').length === 100;
+  });
   await page.waitForTimeout(200);
   return requests;
 }
@@ -76,6 +81,12 @@ async function sceneState(page: Page) {
 }
 
 async function socketPoint(page: Page, title: string, portLabel: string) {
+  await page.waitForFunction(({ title, portLabel }) => {
+    const stage = (window as Window & { Konva?: { stages?: any[] } }).Konva?.stages?.[0];
+    const card = stage?.find('.topology-card').find((item: any) => item.find('Text').some((text: any) => text.text() === title));
+    const label = card?.find('Text').find((text: any) => text.text() === portLabel);
+    return Boolean(label && card?.find('Circle').some((shape: any) => shape.name().startsWith('socket-') && Math.abs(shape.y() - label.y() - 7) < 0.1));
+  }, { title, portLabel });
   return page.evaluate(({ title, portLabel }) => {
     const stage = (window as Window & { Konva?: { stages?: any[] } }).Konva?.stages?.[0];
     const card = stage?.find('.topology-card').find((item: any) => item.find('Text').some((text: any) => text.text() === title));
@@ -129,10 +140,25 @@ async function hitWirePoint(page: Page, between: [string, string], fromOverflow 
 }
 
 async function snapshot(page: Page, name: string) {
-  await mkdir('artifacts/konva-local/selection', { recursive: true });
+  const directory = resolve(process.env.KONVA_LOCAL_EVIDENCE_DIR ?? 'artifacts/konva-local', 'selection');
+  await mkdir(directory, { recursive: true });
   await frame(page);
-  return page.screenshot({ path: `artifacts/konva-local/selection/${name}.png`, animations: 'disabled' });
+  return page.screenshot({ path: resolve(directory, `${name}.png`), animations: 'disabled' });
 }
+
+test('synthetic Konva wire click without a DOM event type remains selectable', async ({ page }) => {
+  await installFanout(page);
+  const selected = page.locator('.canvas-failure');
+  await page.evaluate(() => {
+    const stage = window.Konva?.stages[0];
+    const wire = stage?.find('.topology-wire')[0];
+    if (!wire) throw new Error('Fixture wire unavailable');
+    // Konva integrations may synthesize an event payload containing only the
+    // button; it is not a DOM Event and therefore has no `type` property.
+    wire.fire('click', { evt: { button: 0 }, target: wire }, true);
+  });
+  await expect(selected).toContainText('Action call selected: Publisher,');
+});
 
 test('trusted socket groups, exact wire narrowing, chooser structure, and stable shape identity', async ({ page }) => {
   const requests = await installFanout(page);
@@ -476,4 +502,496 @@ test('incident socket updates are distinct from scene repaint and do not rebuild
   const zoomed = await measure.evaluate(read => read());
   expect(zoomed.counts).toEqual({ wires: { scene: 2, hit: 1 }, cards: { scene: 2, hit: 1 } });
   expect(zoomed.writes).toBe(selected.writes);
+});
+
+async function sceneInteractionPoints(page: Page) {
+  return page.evaluate(() => {
+    const stage = window.Konva!.stages[0]!;
+    const rect = stage.getContent().getBoundingClientRect();
+    const client = (point: { x: number; y: number }) => ({ x: rect.x + point.x, y: rect.y + point.y });
+    const cards = stage.find('.topology-card').map(card => {
+      const body = card.findOne('Rect')!;
+      const title = card.findOne('.topology-node-title-link, .topology-node-title')!;
+      const start = body.getAbsolutePosition(), text = title.getAbsolutePosition();
+      return {
+        id: card.id(), label: String(title.getAttr('text')), title: client({ x: text.x + 10, y: text.y + 6 }),
+        left: start.x, top: start.y, right: start.x + body.width() * stage.scaleX(), bottom: start.y + body.height() * stage.scaleY(),
+        body: client({ x: start.x + body.width() * stage.scaleX() / 2, y: start.y + body.height() * stage.scaleY() / 2 })
+      };
+    });
+    const low = { x: Math.max(5, Math.min(...cards.map(card => card.left)) - 15), y: Math.max(5, Math.min(...cards.map(card => card.top)) - 15) };
+    const high = { x: Math.min(stage.width() - 5, Math.max(...cards.map(card => card.right)) + 15), y: Math.min(stage.height() - 5, Math.max(...cards.map(card => card.bottom)) + 15) };
+    if (stage.getIntersection(low) || stage.getIntersection(high)) throw new Error('Marquee test expects blank corner hits');
+    return { cards, low: client(low), high: client(high), camera: [stage.x(), stage.y(), stage.scaleX()] };
+  });
+}
+
+async function moveSelectionInk(page: Page) {
+  return page.evaluate(() => {
+    const stage = window.Konva!.stages[0]!;
+    const marquee = stage.findOne('.selection-marquee')!;
+    return {
+      ids: stage.find('.selection-outline').map(shape => shape.getParent()!.id()).sort(),
+      marquee: marquee.isVisible(),
+      listening: marquee.isListening(),
+      camera: [stage.x(), stage.y(), stage.scaleX()]
+    };
+  });
+}
+
+async function membershipPixels(page: Page) {
+  await frame(page);
+  return page.locator('.canvas-stage canvas').last().evaluate(canvas => {
+    const surface = canvas as HTMLCanvasElement;
+    const color = getComputedStyle(document.documentElement).getPropertyValue('--nodel-topology-membership').trim().split(/\s+/).map(Number);
+    const { data } = surface.getContext('2d')!.getImageData(0, 0, surface.width, surface.height);
+    let count = 0;
+    for (let i = 0; i < data.length; i += 4) if (data[i] === color[0] && data[i + 1] === color[1] && data[i + 2] === color[2] && data[i + 3]! > 100) count++;
+    return count;
+  });
+}
+
+async function marqueeFillAlpha(page: Page, corner: { x: number; y: number }) {
+  await frame(page);
+  return page.locator('.canvas-stage canvas').last().evaluate((canvas, { x, y }) => {
+    const surface = canvas as HTMLCanvasElement;
+    const rect = surface.getBoundingClientRect();
+    return surface.getContext('2d')!.getImageData(x - rect.left + 5, y - rect.top + 5, 1, 1).data[3];
+  }, corner);
+}
+
+test('0ms real scene previews reverse boxes, settles membership, and cancels while retaining the press set', async ({ page }) => {
+  await installFanout(page);
+  const diagram = page.locator('.canvas-stage');
+  const status = page.locator('[data-selection-status]');
+  const select = page.getByRole('button', { name: 'Select tool' });
+  const pan = page.getByRole('button', { name: 'Pan tool' });
+  await expect(pan).toHaveAttribute('aria-pressed', 'true');
+  await select.click();
+  await expect(diagram).toBeFocused();
+  await expect(select).toHaveAttribute('aria-pressed', 'true');
+  await expect(pan).toHaveAttribute('aria-pressed', 'false');
+  const points = await sceneInteractionPoints(page);
+  const receiverCard = points.cards.find(card => card.label === receiver)!;
+  const all = points.cards.map(({ id }) => id).sort();
+  await page.mouse.click(receiverCard.title.x, receiverCard.title.y);
+  await expect(status).toHaveText('1 node selected');
+  const socket = await socketPoint(page, receiver, 'Accept');
+  await page.mouse.click(socket.x, socket.y);
+  await expect(page.locator('.canvas-failure')).toContainText('100 action connections selected');
+  await expect(page).toHaveURL(/topology-canvas\.html/);
+  const settledPixels = await membershipPixels(page);
+  expect(settledPixels).toBeGreaterThan(5);
+  expect(await marqueeFillAlpha(page, points.low)).toBe(0);
+
+  await page.mouse.move(points.high.x, points.high.y);
+  await page.mouse.down();
+  await page.mouse.move(points.low.x, points.low.y, { steps: 4 });
+  await expect.poll(() => moveSelectionInk(page)).toMatchObject({ ids: all, marquee: true, listening: false });
+  await expect(status).toHaveText('1 node selected');
+  expect(await marqueeFillAlpha(page, points.low)).toBeGreaterThan(0);
+  // Even Ctrl-wheel must not zoom through a live rubber band.
+  await page.keyboard.down('Control');
+  await page.mouse.wheel(0, -400);
+  await page.keyboard.up('Control');
+  expect((await moveSelectionInk(page)).camera).toEqual(points.camera);
+  await page.keyboard.down('Escape');
+  await page.keyboard.down('Escape');
+  await page.keyboard.up('Escape');
+  await page.mouse.move(2, 2);
+  await page.mouse.up();
+  await expect.poll(() => moveSelectionInk(page)).toMatchObject({ ids: [receiverCard.id], marquee: false });
+  await expect(status).toHaveText('1 node selected');
+  await expect(page.locator('.canvas-failure')).toContainText('100 action connections selected');
+
+  await page.selectOption('[data-theme-select]', 'dark');
+  await page.keyboard.down('Shift');
+  await page.mouse.move(points.low.x, points.low.y);
+  await page.mouse.down();
+  await page.mouse.move(points.high.x, points.high.y, { steps: 3 });
+  await expect.poll(() => moveSelectionInk(page)).toMatchObject({ ids: all, marquee: true });
+  expect(await marqueeFillAlpha(page, points.low)).toBeGreaterThan(0);
+  await page.mouse.up();
+  await page.keyboard.up('Shift');
+  await expect(status).toHaveText('2 nodes selected');
+  await expect.poll(() => moveSelectionInk(page)).toMatchObject({ ids: all, marquee: false });
+  expect(await membershipPixels(page)).toBeGreaterThan(5);
+
+  await page.keyboard.down('Shift');
+  await page.mouse.click(receiverCard.title.x, receiverCard.title.y);
+  await page.keyboard.up('Shift');
+  await expect(status).toHaveText('1 node selected');
+  const unchanged = (await moveSelectionInk(page)).ids;
+  await page.keyboard.press('ArrowRight');
+  expect((await moveSelectionInk(page)).ids).toEqual(unchanged);
+  await page.keyboard.press('ArrowLeft');
+  await page.keyboard.press('Shift+Space');
+  await expect(status).toHaveText('2 nodes selected');
+
+  const cardPositions = (await sceneState(page)).positions;
+  await page.mouse.click(socket.x, socket.y);
+  await expect(page.locator('.canvas-failure')).toContainText('100 action connections selected');
+  expect((await moveSelectionInk(page)).ids).toEqual(all);
+  expect((await sceneState(page)).positions).toEqual(cardPositions);
+
+  await frame(page);
+  const wire = await page.evaluate(() => {
+    const stage = window.Konva!.stages[0]!;
+    const rect = stage.getContent().getBoundingClientRect();
+    // The selected fanout can use orthogonal lanes, not just Bézier paths.
+    for (let dx = -40; dx <= 40; dx += 2) for (let y = 0; y < stage.height(); y += 2) {
+      const x = Math.round(stage.width() / 2) + dx;
+      if (stage.getIntersection({ x, y })?.hasName('topology-wire')) return { x: rect.x + x, y: rect.y + y };
+    }
+    throw new Error('No hittable wire in the gap between cards');
+  });
+  await page.keyboard.down('Space');
+  await page.mouse.move(wire.x, wire.y);
+  await page.mouse.down();
+  await page.mouse.move(wire.x + 20, wire.y + 20, { steps: 3 });
+  await page.mouse.up();
+  await page.keyboard.up('Space');
+  expect((await moveSelectionInk(page))).toMatchObject({ marquee: false, ids: all, camera: points.camera });
+  await expect(page.locator('.canvas-failure')).toContainText('100 action connections selected');
+  await page.mouse.click(wire.x, wire.y);
+  await expect(page.locator('.canvas-failure')).toContainText('Action call selected: Publisher');
+  expect((await moveSelectionInk(page)).ids).toEqual(all);
+
+  // The chooser owns Escape and returns focus without dropping membership.
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('p');
+  await expect(page.locator('.canvas-binding-chooser')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.canvas-binding-chooser')).toBeHidden();
+  await expect(status).toHaveText('2 nodes selected');
+  await page.getByRole('combobox', { name: 'Theme' }).focus();
+  await page.keyboard.press('Escape');
+  await expect(status).toHaveText('2 nodes selected');
+
+  await pan.click();
+  await expect(diagram).toBeFocused();
+  await expect(status).toHaveText('2 nodes selected');
+  // A retained multi-selection in Pan moves as one group from any member.
+  await page.mouse.move(receiverCard.body.x, receiverCard.body.y);
+  await page.mouse.down();
+  await page.mouse.move(receiverCard.body.x + 30, receiverCard.body.y + 20, { steps: 3 });
+  await page.mouse.up();
+  const moved = (await sceneState(page)).positions.filter((position, index) => JSON.stringify(position) !== JSON.stringify(cardPositions[index]));
+  expect(moved.map(([id]) => id).sort()).toEqual(all);
+  await expect(status).toHaveText('2 nodes selected');
+  await page.reload();
+  await expect(pan).toHaveAttribute('aria-pressed', 'true');
+  await expect(status).not.toHaveText('2 nodes selected');
+});
+
+test('0ms rollback scene distinguishes a focused socket Space tap from temporary pan', async ({ page }) => {
+  await installFanout(page, true);
+  await page.getByRole('button', { name: 'Select tool' }).click();
+  const receiverCard = (await sceneInteractionPoints(page)).cards.find(card => card.label === receiver)!;
+  await page.mouse.click(receiverCard.title.x, receiverCard.title.y);
+  const diagram = page.locator('.canvas-stage');
+  const inspection = page.locator('.canvas-failure');
+  // Rollback can mount a compact receiver before its incoming alias arrives.
+  if ((await diagram.getAttribute('aria-label'))?.includes('1 hidden left port')) {
+    await page.getByRole('button', { name: /Receiver: Ports and bindings/ }).click();
+    await page.getByRole('button', { name: 'Expand ports' }).click();
+    await page.keyboard.press('Escape');
+  }
+  await page.keyboard.press(']');
+  await expect(diagram).toHaveAttribute('aria-label', /Port: Accept\./);
+  const points = await sceneInteractionPoints(page);
+  await page.keyboard.down('Space');
+  await expect(inspection).not.toContainText('100 action connections selected');
+  await page.mouse.move(points.high.x, points.low.y);
+  await page.mouse.down();
+  await page.mouse.move(points.high.x - 30, points.low.y + 30, { steps: 4 });
+  await page.mouse.up();
+  await page.keyboard.up('Space');
+  await expect(inspection).not.toContainText('100 action connections selected');
+  expect((await moveSelectionInk(page)).camera).toEqual([points.camera[0]! - 30, points.camera[1]! + 30, points.camera[2]]);
+  await expect(page.locator('[data-selection-status]')).toHaveText('1 node selected');
+  await page.keyboard.press('Space');
+  await expect(inspection).toContainText('100 action connections selected');
+  await expect(page.locator('[data-selection-status]')).toHaveText('1 node selected');
+});
+
+test('Pan moves selected card set with native drag, preserves selection, undoes once, and still pans blank canvas', async ({ page }) => {
+  await page.goto('/topology-canvas.html?nodes=9');
+  await page.waitForFunction(() => (window.Konva?.stages[0]?.width() ?? 0) > 1);
+  const points = await sceneInteractionPoints(page);
+  const first = points.cards.find(card => card.id === 'room-controller')!;
+  const second = points.cards.find(card => card.id === 'schedule')!;
+  const neighbor = points.cards.find(card => card.id === 'touch-panel')!;
+  const select = page.getByRole('button', { name: 'Select tool' });
+  const pan = page.getByRole('button', { name: 'Pan tool' });
+  const status = page.locator('[data-selection-status]');
+  await select.click();
+  // Title text is an ordinary physical selection target when present; use it
+  // for the first node, then extend the set with a physical body click.
+  await page.mouse.click(first.title.x, first.title.y);
+  await expect(status).toHaveText('1 node selected');
+  for (const card of [second]) {
+    await page.keyboard.down('Shift');
+    await page.mouse.click(card.body.x, card.body.y);
+    await page.keyboard.up('Shift');
+  }
+  await expect(status).toHaveText('2 nodes selected');
+  const selected = [first.id, second.id].sort();
+  await pan.click();
+  await expect(pan).toHaveAttribute('aria-pressed', 'true');
+  await expect(status).toHaveText('2 nodes selected');
+
+  const before = (await sceneState(page)).positions;
+  const scale = points.camera[2]!;
+  await page.mouse.move(first.body.x, first.body.y);
+  await page.mouse.down();
+  await page.mouse.move(first.body.x + 36, first.body.y + 24, { steps: 4 });
+  await page.mouse.up();
+  const after = (await sceneState(page)).positions;
+  for (const [id, x, y] of before) {
+    const moved = after.find(position => position[0] === id)!;
+    if (selected.includes(id)) {
+      expect(moved[1] - x).toBeCloseTo(36 / scale, 7);
+      expect(moved[2] - y).toBeCloseTo(24 / scale, 7);
+    } else expect(moved).toEqual([id, x, y]);
+  }
+  expect((await moveSelectionInk(page)).ids).toEqual(selected);
+  await expect(status).toHaveText('2 nodes selected');
+  await expect(page.locator('[data-move-status]')).toHaveText('Moved 2 nodes · Undo');
+  await page.keyboard.press('Control+z');
+  expect((await sceneState(page)).positions).toEqual(before);
+  expect((await moveSelectionInk(page)).ids).toEqual(selected);
+  await expect(status).toHaveText('2 nodes selected');
+
+  // An unselected card is a singleton even while the group remains selected.
+  const singletonBefore = (await sceneState(page)).positions;
+  await page.mouse.move(neighbor.body.x, neighbor.body.y);
+  await page.mouse.down();
+  await page.mouse.move(neighbor.body.x + 20, neighbor.body.y + 15, { steps: 3 });
+  await page.mouse.up();
+  const singletonAfter = (await sceneState(page)).positions;
+  for (const [id, x, y] of singletonBefore) {
+    const moved = singletonAfter.find(position => position[0] === id)!;
+    if (id === neighbor.id) expect(moved).not.toEqual([id, x, y]);
+    else expect(moved).toEqual([id, x, y]);
+  }
+  expect((await moveSelectionInk(page)).ids).toEqual(selected);
+
+  // A blank-canvas drag changes only the camera, not node positions or selection.
+  const blank = await sceneInteractionPoints(page);
+  const blankBefore = (await sceneState(page)).positions;
+  const blankCameraBefore = (await moveSelectionInk(page)).camera;
+  await page.mouse.move(blank.low.x, blank.low.y);
+  await page.mouse.down();
+  await page.mouse.move(blank.low.x + 28, blank.low.y + 18, { steps: 3 });
+  await page.mouse.up();
+  expect((await sceneState(page)).positions).toEqual(blankBefore);
+  const afterBlankPan = await moveSelectionInk(page);
+  expect(afterBlankPan.camera).not.toEqual(blankCameraBefore);
+  expect(afterBlankPan.ids).toEqual(selected);
+  await expect(status).toHaveText('2 nodes selected');
+});
+
+test('0ms synthetic scene handles trusted pen, touch drift, a second finger, and cancellation without ghost clicks', async ({ page }) => {
+  await page.goto('/topology-canvas.html?nodes=9');
+  await page.waitForFunction(() => (window.Konva?.stages[0]?.width() ?? 0) > 1);
+  await page.getByRole('button', { name: 'Select tool' }).click();
+  const { cards, low, high, camera } = await sceneInteractionPoints(page);
+  const status = page.locator('[data-selection-status]');
+  const { body, id } = cards[0]!;
+  const positions = (await sceneState(page)).positions;
+  const client = await page.context().newCDPSession(page);
+  await client.send('Input.dispatchMouseEvent', { type: 'mousePressed', pointerType: 'pen', ...body, button: 'left', buttons: 1, clickCount: 1 });
+  await client.send('Input.dispatchMouseEvent', { type: 'mouseReleased', pointerType: 'pen', ...body, button: 'left', buttons: 0, clickCount: 1 });
+  await expect(status).toHaveText('1 node selected');
+  expect((await moveSelectionInk(page)).ids).toEqual([id]);
+
+  await client.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 2 });
+  await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ ...low, id: 1 }] });
+  await client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: low.x + 4, y: low.y + 2, id: 1 }] });
+  expect((await moveSelectionInk(page)).marquee).toBe(false);
+  await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ ...low, id: 1 }, { ...body, id: 2 }] });
+  await client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...high, id: 1 }, { x: body.x + 30, y: body.y, id: 2 }] });
+  await expect.poll(() => moveSelectionInk(page)).toMatchObject({ marquee: true, camera });
+  await client.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+  await expect.poll(() => moveSelectionInk(page)).toMatchObject({ marquee: false, ids: [id], camera });
+  expect((await sceneState(page)).positions).toEqual(positions);
+  await expect(status).toHaveText('1 node selected');
+
+  await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ ...high, id: 3 }] });
+  await client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...low, id: 3 }] });
+  await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await expect(status).toHaveText('9 nodes selected');
+  expect((await moveSelectionInk(page)).camera).toEqual(camera);
+  expect((await sceneState(page)).positions).toEqual(positions);
+});
+
+test('0ms synthetic Select announces the focused card and traces a keyboard-inspected socket without changing membership', async ({ page }) => {
+  await page.goto('/topology-canvas.html?nodes=9');
+  await page.waitForFunction(() => (window.Konva?.stages[0]?.width() ?? 0) > 1);
+  const diagram = page.locator('.canvas-stage');
+  const inspection = page.locator('.canvas-failure');
+  const status = page.locator('[data-selection-status]');
+  await page.getByRole('button', { name: 'Select tool' }).click();
+  await expect(diagram).toBeFocused();
+  await page.keyboard.press('ArrowRight');
+  await expect(diagram).toHaveAttribute('aria-label', /^Schedule\. .*inspect port names/);
+  expect(await diagram.getAttribute('title')).toBeNull();
+  await page.keyboard.press('Shift+Space');
+  await expect(status).toHaveText('1 node selected');
+  await page.keyboard.press(']');
+  await expect(diagram).toHaveAttribute('aria-label', /Port: Scene call\./);
+  await page.keyboard.press(']');
+  await expect(diagram).toHaveAttribute('aria-label', /Port: Clock sync\./);
+  await page.keyboard.press('[');
+  await expect(diagram).toHaveAttribute('aria-label', /Port: Scene call\./);
+  await page.keyboard.down('Space');
+  await expect(inspection).not.toContainText('1 connection selected');
+  await page.keyboard.up('Space');
+  await expect(inspection).toContainText('Scene call, 1 connection selected.');
+  await expect(diagram).toHaveAttribute('aria-label', /Port: Scene call\./);
+  await expect(status).toHaveText('1 node selected');
+  expect((await moveSelectionInk(page)).ids).toEqual(['schedule']);
+  await page.keyboard.press('ArrowRight');
+  await expect(diagram).toHaveAttribute('aria-label', /^Touch Panel\./);
+  await expect(diagram).not.toHaveAttribute('aria-label', /Port:/);
+  await expect(status).toHaveText('1 node selected');
+  await page.keyboard.press('Escape');
+  await expect(diagram).toHaveAttribute('aria-label', 'Room network diagram.');
+  await expect(status).toHaveText('0 nodes selected');
+});
+
+test('450-card selection border stays readable at fitted and wheel zoom in both themes', async ({ page }, testInfo) => {
+  await page.goto('/topology-canvas.html?nodes=450');
+  await page.waitForFunction(() => {
+    const stage = window.Konva?.stages[0];
+    return stage && stage.width() > 1 && stage.find('.topology-card').length === 450 && stage.find('.topology-wire').length === 700;
+  });
+  await page.getByRole('button', { name: 'Select tool' }).click();
+  await frame(page);
+  const card = await page.evaluate(() => {
+    const stage = window.Konva!.stages[0]!;
+    const rect = stage.getContent().getBoundingClientRect();
+    for (const card of stage.find('.topology-card')) {
+      const body = card.findOne('Rect')!;
+      const transform = body.getAbsoluteTransform();
+      const point = transform.point({ x: body.width() / 2, y: body.height() / 2 });
+      if (Math.abs(point.x - stage.width() / 2) > 120 || Math.abs(point.y - stage.height() / 2) > 100) continue;
+      if (stage.getIntersection(point) === body) return { id: card.id(), x: rect.left + point.x, y: rect.top + point.y };
+    }
+    throw new Error('No dense card body hit close to the stage center');
+  });
+  await page.mouse.click(card.x, card.y);
+  await expect(page.locator('[data-selection-status]')).toHaveText('1 node selected');
+  expect((await moveSelectionInk(page)).ids).toEqual([card.id]);
+
+  const probes = [];
+  for (const theme of ['light', 'dark']) {
+    await page.selectOption('[data-theme-select]', theme);
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    await page.getByRole('button', { name: 'Reset view', exact: true }).click();
+    let fittedScale = 0;
+    for (const zoom of ['fit', 'wheel']) {
+      if (zoom === 'wheel') {
+        await page.mouse.move(card.x, card.y);
+        await page.mouse.wheel(0, -120);
+        await expect.poll(async () => (await moveSelectionInk(page)).camera[2]).toBeGreaterThan(fittedScale);
+      }
+      await frame(page);
+      const probe = await page.locator('.canvas-stage canvas').last().evaluate(canvas => {
+        const stage = window.Konva!.stages[0]!;
+        const outline = stage.findOne('.selection-outline')!;
+        const surface = canvas as HTMLCanvasElement;
+        const context = surface.getContext('2d')!;
+        const ratio = surface.width / surface.getBoundingClientRect().width;
+        const top = outline.getAbsoluteTransform().point({ x: outline.width() / 2, y: 0 });
+        const color = getComputedStyle(document.documentElement).getPropertyValue('--nodel-topology-membership').trim().split(/\s+/).map(Number);
+        const span = Math.ceil(8 * ratio);
+        const { data } = context.getImageData(Math.floor(top.x * ratio), Math.floor((top.y - 4) * ratio), 1, span);
+        let solid = 0, visible = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          const distance = Math.max(...color.map((channel, index) => Math.abs(channel - data[i + index]!)));
+          if (data[i + 3]! > 150 && distance <= 8) solid++;
+          if (data[i + 3]! > 150 && distance <= 65) visible++;
+        }
+        return { scale: stage.scaleX(), solidCssPx: solid / ratio, visibleCssPx: visible / ratio, listening: outline.isListening() };
+      });
+      if (zoom === 'fit') {
+        fittedScale = probe.scale;
+        expect(fittedScale).toBeLessThan(0.2);
+      }
+      expect(probe.solidCssPx, `${theme} ${zoom} must show solid membership ink`).toBeGreaterThanOrEqual(1);
+      expect(probe.visibleCssPx, `${theme} ${zoom} must show at least 2 px of membership ink`).toBeGreaterThanOrEqual(2);
+      expect(probe.listening).toBe(false);
+      probes.push({ theme, zoom, ...probe });
+      await testInfo.attach(`${theme}-${zoom}`, { body: await page.locator('.canvas-stage').screenshot(), contentType: 'image/png' });
+    }
+  }
+  await testInfo.attach('density-pixel-probe', { body: JSON.stringify(probes, null, 2), contentType: 'application/json' });
+});
+
+test('0ms rigid group uses one world delta, cancels outside, and leaves nonmembers and canvas unchanged', async ({ page }) => {
+  await page.goto('/topology-canvas.html?nodes=9');
+  await page.waitForFunction(() => (window.Konva?.stages[0]?.width() ?? 0) > 1);
+  await page.getByRole('button', { name: 'Select tool' }).click();
+  const points = await sceneInteractionPoints(page);
+  const anchor = points.cards.find(card => card.id === 'room-controller')!;
+  const included = ['schedule', 'room-controller', 'projector-a', 'projector-b', 'audio-dsp', 'lighting'];
+  for (const id of included) {
+    const { body } = points.cards.find(card => card.id === id)!;
+    await page.keyboard.down('Shift');
+    await page.mouse.click(body.x, body.y);
+    await page.keyboard.up('Shift');
+  }
+  const status = page.locator('[data-selection-status]');
+  await expect(status).toHaveText('6 nodes selected');
+  const excluded = points.cards.find(card => card.id === 'projector-b')!;
+  await page.keyboard.down('Shift');
+  await page.mouse.click(excluded.body.x, excluded.body.y);
+  await page.keyboard.up('Shift');
+  await expect(status).toHaveText('5 nodes selected');
+  const members = included.filter(id => id !== excluded.id);
+  const before = (await sceneState(page)).positions;
+  const { x, y } = anchor.body;
+  const scale = points.camera[2]!;
+  expect(scale).not.toBe(1);
+
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(2, 2, { steps: 4 });
+  await expect.poll(async () => (await sceneState(page)).positions).not.toEqual(before);
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
+  expect((await sceneState(page)).positions).toEqual(before);
+  expect((await moveSelectionInk(page)).ids).toEqual(members.sort());
+
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + 45, y - 27, { steps: 4 });
+  await page.mouse.up();
+  const after = (await sceneState(page)).positions;
+  for (const [id, originX, originY] of before) {
+    const row = after.find(position => position[0] === id)!;
+    if (members.includes(id)) {
+      expect(row[1] - originX).toBeCloseTo(45 / scale, 7);
+      expect(row[2] - originY).toBeCloseTo(-27 / scale, 7);
+    } else expect(row).toEqual([id, originX, originY]);
+  }
+  expect((await moveSelectionInk(page)).camera).toEqual(points.camera);
+  await expect(status).toHaveText('5 nodes selected');
+  await expect(page.locator('[data-move-status]')).toHaveText('Moved 5 nodes · Undo');
+  await page.getByRole('button', { name: 'Undo last move' }).click();
+  expect((await sceneState(page)).positions).toEqual(before);
+  expect((await moveSelectionInk(page)).camera).toEqual(points.camera);
+  await expect(status).toHaveText('5 nodes selected');
+  await expect(page.locator('.canvas-stage')).toBeFocused();
+  await expect(page.getByRole('button', { name: 'Undo last move' })).toBeDisabled();
+
+  for (const shortcut of ['Control+z', 'Meta+z']) {
+    await page.mouse.move(x, y); await page.mouse.down();
+    await page.mouse.move(x + 30, y + 25, { steps: 3 }); await page.mouse.up();
+    await expect(page.getByRole('button', { name: 'Undo last move' })).toBeEnabled();
+    await page.keyboard.press(shortcut);
+    expect((await sceneState(page)).positions).toEqual(before);
+  }
 });
