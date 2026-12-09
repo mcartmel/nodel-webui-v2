@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "rules": {
+    "DS-TOKEN-01": { "severity": "warning" },
+    "DS-COLOR-01": { "severity": "info" },
+    "DS-SPACE-01": { "severity": "info" },
+    "DS-TYPE-01": { "severity": "info" },
+    "DS-SHAPE-01": { "severity": "warning" },
+    "DS-ELEVATION-01": { "severity": "warning" },
+    "DS-DENSITY-01": { "severity": "error" },
+    "DS-STATE-01": { "severity": "info" },
+    "DS-MEDIA-01": { "severity": "info" },
+    "DS-SCOPE-01": { "severity": "warning" },
+    "DS-AES-BOUNDARY": { "severity": "info", "band": { "min": 3, "max": 3.8 } },
+    "DS-AES-CHROMA": { "severity": "info", "band": { "max": 0.3, "dangerToAccentRatioMax": 1.5, "crossThemeDeltaMax": 0.08 } },
+    "DS-AES-NEUTRAL": { "severity": "info", "band": { "chromaMax": 0.02 } },
+    "DS-AES-EMPHASIS": { "severity": "info", "band": { "maxSolidPrimaryPerTaskGroup": 1 } },
+    "DS-AES-SELECTION": { "severity": "info" },
+    "DS-AES-DISABLED": { "severity": "info", "band": { "neutralChromaMax": 0.02 } },
+    "DS-AES-NESTING": { "severity": "info", "band": { "maxVisibleBorderAncestors": 2 } },
+    "DS-AES-LABEL": { "severity": "info" },
+    "DS-AES-RADIUS": { "severity": "info", "band": { "elevatedSurfaceRadiusCount": 1 } },
+    "DS-AES-RAWCOLOR": { "severity": "info" }
+  },
+  "bands": {
+    "chroma": { "max": 0.3 },
+    "neutralChromaMax": 0.02,
+    "neutralTokenPattern": "nodel-(bg|fg|surface|border|muted|backdrop|subtle|divider)"
+  },
+  "source": {
+    "entry": "src/styles.css",
+    "densityHosts": ["nodel-console", "nodel-actsig", "nodel-log", "nodel-params", "nodel-bindings", "nodel-editor"],
+    "templateGlobs": [
+      "src/**/*.ts",
+      "src/**/*.html",
+      "index.html",
+      "nodes.html",
+      "nodel.html",
+      "toolkit.html",
+      "components.html"
+    ],
+    "excluded": ["src/experiments/**", "experiments/**", "artifacts/**", "build/**", "dist/**", "node_modules/**", ".kilo/plans/**"]
+  }
+}

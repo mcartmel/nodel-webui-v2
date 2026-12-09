@@ -3,7 +3,7 @@
   min-height: 3rem;
   border: 1px solid rgb(var(--nodel-border));
   border-radius: .35rem;
-  background-color: rgb(var(--nodel-bg));
+  background-color: var(--nodel-body-background, rgb(var(--nodel-bg)));
   background-image: var(--nodel-background-pattern);
   background-repeat: repeat;
 }

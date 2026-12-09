@@ -124,6 +124,52 @@ describe('nodel-app restart coordination', () => {
     await waitFor(() => sourceMock.refreshNodeConsoleForRestart.mock.calls.length === 1);
   });
 
+  it('cancels and consumes reload attribution across every Params host in the app', async () => {
+    document.body.innerHTML = '<nodel-app><nodel-page title="Config"><nodel-params id="first"></nodel-params><nodel-params id="second"></nodel-params><nodel-bindings></nodel-bindings></nodel-page></nodel-app>';
+    await customElements.whenDefined('nodel-app');
+    const app = document.querySelector('nodel-app')!;
+    const params = Array.from(app.querySelectorAll<HTMLElement>('nodel-params'));
+    const cancel = params.map(() => vi.fn());
+    const consume = params.map((_, index) => vi.fn(() => index === 0));
+    params.forEach((element, index) => Object.assign(element, {
+      cancelPendingReload: cancel[index],
+      consumeRestartStatusAnnouncement: consume[index],
+      refreshAfterRestart: vi.fn(async () => ({ status: 'verified' as const }))
+    }));
+
+    app.querySelector('nodel-bindings')!.dispatchEvent(new Event('nodel-bindings-saved', { bubbles: true }));
+    expect(cancel.map((spy) => spy.mock.calls.length)).toEqual([1, 1]);
+
+    restartMock.listener?.({ previousTimestamp: 'start-1', timestamp: 'start-2' });
+    await waitFor(() => consume.every((spy) => spy.mock.calls.length === 1));
+    expect(consume.map((spy) => spy.mock.calls.length)).toEqual([1, 1]);
+  });
+
+  it.each(['verified', 'dirty-preserved'] as const)('dedupes Params acknowledgement only for a clean %s summary', async (status) => {
+    document.body.innerHTML = '<nodel-app><nodel-page title="Config"><nodel-params></nodel-params><nodel-bindings></nodel-bindings></nodel-page></nodel-app>';
+    const detail = { previousTimestamp: 'start-1', timestamp: 'start-2' };
+    const consume = vi.fn((restart) => restart === detail);
+    Object.assign(document.querySelector('nodel-params')!, {
+      consumeRestartStatusAnnouncement: consume,
+      refreshAfterRestart: vi.fn(async () => ({ status: 'verified' }))
+    });
+    Object.assign(document.querySelector('nodel-bindings')!, {
+      refreshAfterRestart: vi.fn(async () => ({ status, detail: 'Local bindings were preserved.' }))
+    });
+
+    restartMock.listener?.(detail);
+    const message = status === 'verified' ? 'Node reloaded. View is up to date.' : 'Node reloaded. Unsaved changes were preserved.';
+    await waitFor(() => document.querySelector('.nodel-toast-message')?.textContent === message);
+    expect(consume).toHaveBeenCalledWith(detail);
+    const polite = () => document.querySelector('[data-toast-announcer="polite"]')?.textContent;
+    if (status === 'verified') {
+      expect(polite()).toBe('');
+    } else {
+      await waitFor(() => polite()?.includes(message) ?? false);
+      expect(polite()).toContain('Local bindings were preserved.');
+    }
+  });
+
   it('shows a warning toast when a restart refresh partly fails', async () => {
     document.body.innerHTML = `
       <nodel-app>
@@ -157,11 +203,18 @@ describe('nodel-app restart coordination', () => {
     await customElements.whenDefined('nodel-app');
     const source = document.querySelector<HTMLElement>('[data-event-source]')!;
 
-    source.dispatchEvent(new CustomEvent('nodel-params-saved', { bubbles: true }));
+    const paramsSaved = new CustomEvent('nodel-params-saved', { bubbles: true, detail: { payload: { name: 'unchanged' } } });
+    source.dispatchEvent(paramsSaved);
     expect(document.body.textContent).toContain('Parameters saved');
+    const toastHost = document.querySelector<HTMLElement>('nodel-toast-host')!;
+    expect(toastHost.querySelector('.nodel-toast-message')?.textContent).toBe('Parameters saved');
+    expect(toastHost.querySelector('[data-toast-announcer="polite"]')?.textContent).toBe('');
+    expect(paramsSaved.detail).toEqual({ payload: { name: 'unchanged' } });
 
     source.dispatchEvent(new CustomEvent('nodel-bindings-saved', { bubbles: true }));
     expect(document.body.textContent).toContain('Bindings saved');
+    expect(toastHost.querySelectorAll('.nodel-toast[aria-live]')).toHaveLength(0);
+    expect(toastHost.querySelector('[data-toast-announcer="polite"]')?.textContent).toBe('');
 
     source.dispatchEvent(new CustomEvent('nodel-editor-file-saved', {
       bubbles: true,

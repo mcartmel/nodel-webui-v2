@@ -1,0 +1,17 @@
+[
+  {
+    "id": "DOM-PILOT-HIT-001",
+    "rule": "DS-A11Y-HIT",
+    "scope": {
+      "fixture": "mechanics-specimens"
+    },
+    "selector": "[data-audit-id=\"excepted\"]",
+    "property": "target-size",
+    "value": "12x12 CSS px",
+    "reason": "Intentional undersized specimen exists only to verify report classification; it is not a production exception.",
+    "owner": "design-audit",
+    "evidence": "e2e/design-audit/pilot.spec.ts mechanics-specimens test",
+    "reviewDate": "2027-01-15",
+    "removalCondition": "Remove when the bounded-exception mechanics fixture no longer needs a known undersized target."
+  }
+]

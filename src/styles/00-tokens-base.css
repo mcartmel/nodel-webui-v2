@@ -50,6 +50,10 @@
     --nodel-subtle-background: #eeeeee;
     --nodel-subtle-hover-background: #e4e4e4;
     --nodel-card-border: #d4d4d4;
+    --nodel-disabled-solid-background: var(--nodel-subtle-background);
+    --nodel-disabled-solid-border: var(--nodel-card-border);
+    --nodel-disabled-solid-color: rgb(var(--nodel-muted));
+    --nodel-disabled-solid-opacity: 1;
     --nodel-panel-border: #c8c8c8;
     --nodel-divider: #e0e0e0;
     --nodel-shadow-card: none;
@@ -116,10 +120,7 @@
     --nodel-status-off: 163 163 163;
     --nodel-status-track-background: 51 51 51;
     --nodel-status-track-border: 163 163 163;
-    --nodel-body-background: rgb(var(--nodel-bg));
-    --nodel-card-background: rgb(var(--nodel-surface));
-    --nodel-panel-background: rgb(var(--nodel-surface-raised));
-    --nodel-popover-background: rgb(var(--nodel-surface-raised));
+    --nodel-body-background: #090909;
     --nodel-toolbar-background: rgb(var(--nodel-surface));
     --nodel-toolbar-border: #454545;
     --nodel-control-background: #303030;
@@ -133,12 +134,12 @@
     --nodel-subtle-background: #303030;
     --nodel-subtle-hover-background: #383838;
     --nodel-card-border: #454545;
+    --nodel-disabled-solid-background: initial;
+    --nodel-disabled-solid-border: initial;
+    --nodel-disabled-solid-color: initial;
+    --nodel-disabled-solid-opacity: initial;
     --nodel-panel-border: #555555;
     --nodel-divider: #454545;
-    --nodel-shadow-card: none;
-    --nodel-shadow-control: none;
-    --nodel-shadow-control-active: none;
-    --nodel-shadow-panel: none;
     --nodel-shadow-popover: 0 24px 70px rgb(0 0 0 / 0.48), 0 8px 24px rgb(0 0 0 / 0.32);
     --nodel-shadow-editor-status: 0 0.5rem 1.5rem rgb(0 0 0 / 0.55);
     --nodel-editor-selection: rgb(var(--nodel-accent) / 0.28);
@@ -425,11 +426,7 @@
     grid-auto-rows: minmax(var(--nodel-control-min-height, 3.5rem), 1fr);
   }
 
-  nodel-column[data-fill-child='true'] {
-    @apply grid h-full min-h-0;
-    grid-template-rows: minmax(0, 1fr);
-  }
-
+  nodel-column[data-fill-child='true'],
   nodel-column[data-fill-child='true'] > [data-column] {
     @apply grid h-full min-h-0;
     grid-template-rows: minmax(0, 1fr);
@@ -503,8 +500,7 @@
     @apply flex min-h-0 min-w-0 flex-1 flex-col;
   }
 
-  .nodel-group-body > :where(nodel-control-grid, nodel-button, nodel-toggle, nodel-segmented, nodel-select, nodel-meter, nodel-fader, nodel-stepper, nodel-pad, nodel-readout, nodel-palette, nodel-image, nodel-icon, nodel-qrcode),
-  .nodel-status-body > :where(nodel-control-grid, nodel-button, nodel-toggle, nodel-segmented, nodel-select, nodel-meter, nodel-fader, nodel-stepper, nodel-pad, nodel-readout, nodel-palette, nodel-image, nodel-icon, nodel-qrcode) {
+  :is(.nodel-group-body, .nodel-status-body) > :where(nodel-control-grid, nodel-button, nodel-toggle, nodel-segmented, nodel-select, nodel-meter, nodel-fader, nodel-stepper, nodel-pad, nodel-readout, nodel-palette, nodel-image, nodel-icon, nodel-qrcode) {
     @apply flex-1;
   }
 

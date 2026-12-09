@@ -57,9 +57,9 @@ const schemaFieldTemplate = `
     {{else kind === 'object'}}
       {^{if rootObjectGroup}}
       <details class="nodel-schema-root-object nodel-collapse nodel-card" data-link="open{:open}; hidden{:presenceState === 'null'}; aria-invalid{:errors.length ? 'true' : 'false'}; aria-describedby{:errors.length ? errorId : ''}">
-        <summary class="nodel-collapse-summary nodel-schema-root-object-summary" aria-label="Arguments">
+        <summary class="nodel-collapse-summary nodel-schema-root-object-summary">
           <span class="nodel-schema-root-object-summary-text">
-            {^{if label}}<span class="nodel-schema-root-object-title">{^{>label}}</span>{{/if}}
+            {^{if label}}<span class="nodel-schema-root-object-title">{^{>label}}</span>{{else}}<span class="nodel-schema-root-object-title">Arguments</span>{{/if}}
             {^{if description}}<small>{^{>description}}</small>{{/if}}
           </span>
           <span class="nodel-collapse-icon" aria-hidden="true">${collapseIconMarkup}</span>
@@ -75,7 +75,7 @@ const schemaFieldTemplate = `
       </details>
       {^{if errors.length}}<div class="nodel-alert nodel-alert-danger nodel-alert-sm mt-2" role="alert" data-link="id{:errorId} text{:errors[0]}"></div>{{/if}}
       {{else}}
-      <details class="nodel-schema-nested nodel-collapse nodel-card" data-link="open{:open}; hidden{:presenceState === 'null'}; aria-invalid{:errors.length ? 'true' : 'false'}; aria-describedby{:errors.length ? errorId : ''}">
+      <details class="nodel-schema-nested nodel-collapse nodel-card" data-link="data-schema-leaf{:!enclosesDisclosure ? 'true' : null}; open{:open}; hidden{:presenceState === 'null'}; aria-invalid{:errors.length ? 'true' : 'false'}; aria-describedby{:errors.length ? errorId : ''}">
         <summary class="nodel-collapse-summary nodel-schema-nested-summary">
           <span class="nodel-collapse-label">{^{>label || 'Details'}}</span>
           {^{if description}}<small>{^{>description}}</small>{{/if}}
@@ -93,7 +93,7 @@ const schemaFieldTemplate = `
       {^{if errors.length}}<div class="nodel-alert nodel-alert-danger nodel-alert-sm mt-2" role="alert" data-link="id{:errorId} text{:errors[0]}"></div>{{/if}}
       {{/if}}
     {{else kind === 'array'}}
-      <details class="nodel-schema-nested nodel-collapse nodel-card" data-link="open{:open}; hidden{:presenceState === 'null'}; aria-invalid{:errors.length ? 'true' : 'false'}; aria-describedby{:errors.length ? errorId : ''}">
+      <details class="nodel-schema-nested nodel-collapse nodel-card" data-link="data-schema-leaf{:!enclosesDisclosure ? 'true' : null}; open{:open}; hidden{:presenceState === 'null'}; aria-invalid{:errors.length ? 'true' : 'false'}; aria-describedby{:errors.length ? errorId : ''}">
         <summary class="nodel-collapse-summary nodel-schema-nested-summary">
           <span class="nodel-collapse-label">{^{>label || 'Items'}}</span>
           {^{if description}}<small>{^{>description}}</small>{{/if}}
@@ -363,28 +363,25 @@ export function handleSchemaFormInput(event: Event, root: HTMLElement, findField
 
 export type SchemaFieldFinder = (fieldId: string) => SchemaField | null;
 
+// Return true only when the click mutates the form, not merely when it targets an array control.
 export function handleSchemaFormClick(event: MouseEvent, root: HTMLElement, findField: SchemaFieldFinder) {
   const target = event.target;
   if (!(target instanceof Element)) return false;
   const addButton = target.closest<HTMLElement>('[data-schema-array-add]');
   if (addButton && root.contains(addButton)) {
     const field = arrayFieldFor(addButton, findField);
-    if (field) {
-      addArrayEntry(field);
-      const form = (field as SchemaField & { form?: SchemaFormModel }).form;
-      if (form) syncSchemaFormControls(form, root);
-    }
+    if (!field || !addArrayEntry(field)) return false;
+    const form = (field as SchemaField & { form?: SchemaFormModel }).form;
+    if (form) syncSchemaFormControls(form, root);
     return true;
   }
   const removeButton = target.closest<HTMLElement>('[data-schema-array-remove]');
   if (removeButton && root.contains(removeButton)) {
     const field = arrayFieldFor(removeButton, findField);
     const entryId = removeButton.closest<HTMLElement>('[data-schema-array-entry]')?.dataset.schemaArrayEntry;
-    if (field && entryId) {
-      removeArrayEntry(field, entryId);
-      const form = (field as SchemaField & { form?: SchemaFormModel }).form;
-      if (form) syncSchemaFormControls(form, root);
-    }
+    if (!field || !entryId || !removeArrayEntry(field, entryId)) return false;
+    const form = (field as SchemaField & { form?: SchemaFormModel }).form;
+    if (form) syncSchemaFormControls(form, root);
     return true;
   }
   const moveButton = target.closest<HTMLElement>('[data-schema-array-move]');
@@ -392,11 +389,9 @@ export function handleSchemaFormClick(event: MouseEvent, root: HTMLElement, find
     const field = arrayFieldFor(moveButton, findField);
     const entryId = moveButton.closest<HTMLElement>('[data-schema-array-entry]')?.dataset.schemaArrayEntry;
     const direction = moveButton.dataset.schemaArrayMove === 'up' ? 'up' : 'down';
-    if (field && entryId) {
-      moveArrayEntry(field, entryId, direction);
-      const form = (field as SchemaField & { form?: SchemaFormModel }).form;
-      if (form) syncSchemaFormControls(form, root);
-    }
+    if (!field || !entryId || !moveArrayEntry(field, entryId, direction)) return false;
+    const form = (field as SchemaField & { form?: SchemaFormModel }).form;
+    if (form) syncSchemaFormControls(form, root);
     return true;
   }
   return false;
@@ -413,7 +408,7 @@ export function handleSchemaFormToggle(event: Event, root: HTMLElement, findFiel
 }
 
 export function addArrayEntry(field: SchemaField) {
-  if (field.kind !== 'array' || (field.maxItems >= 0 && field.entries.length >= field.maxItems)) return;
+  if (field.kind !== 'array' || (field.maxItems >= 0 && field.entries.length >= field.maxItems)) return false;
   field.dirty = true;
   const entry = buildArrayEntry(field, undefined, field.entries.length);
   getJQuery().observable(field.entries).refresh(syncArrayEntryIndexes(field, [...field.entries, entry]));
@@ -428,34 +423,37 @@ export function addArrayEntry(field: SchemaField) {
     field.presenceState = 'value';
   }
   applyFieldFormValidation(field);
+  return true;
 }
 
 export function removeArrayEntry(field: SchemaField, entryId: string) {
-  if (field.kind !== 'array' || (field.minItems >= 0 && field.entries.length <= field.minItems)) return;
+  if (field.kind !== 'array' || (field.minItems >= 0 && field.entries.length <= field.minItems)) return false;
   const index = field.entries.findIndex((entry) => entry.id === entryId);
-  if (index < 0) return;
+  if (index < 0) return false;
   field.dirty = true;
   getJQuery().observable(field.entries).remove(index);
   getJQuery().observable(field.entries).refresh(syncArrayEntryIndexes(field, field.entries));
   const form = (field as SchemaField & { form?: SchemaFormModel }).form;
   if (form) form.dirty = true;
   applyFieldFormValidation(field);
+  return true;
 }
 
 export function moveArrayEntry(field: SchemaField, entryId: string, direction: 'up' | 'down') {
-  if (field.kind !== 'array') return;
+  if (field.kind !== 'array') return false;
   const index = field.entries.findIndex((entry) => entry.id === entryId);
   const targetIndex = direction === 'up' ? index - 1 : index + 1;
-  if (index < 0 || targetIndex < 0 || targetIndex >= field.entries.length) return;
-  field.dirty = true;
+  if (index < 0 || targetIndex < 0 || targetIndex >= field.entries.length) return false;
   const next = [...field.entries];
   const [entry] = next.splice(index, 1);
-  if (!entry) return;
+  if (!entry) return false;
+  field.dirty = true;
   next.splice(targetIndex, 0, entry);
   getJQuery().observable(field.entries).refresh(syncArrayEntryIndexes(field, next));
   const form = (field as SchemaField & { form?: SchemaFormModel }).form;
   if (form) form.dirty = true;
   applyFieldFormValidation(field);
+  return true;
 }
 
 function applyFieldFormValidation(field: SchemaField) {

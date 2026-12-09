@@ -62,6 +62,8 @@ export interface SchemaField {
   itemSchema: NodelJsonSchema;
   mapItemSchema: NodelJsonSchema | null;
   rootObjectGroup: boolean;
+  /** Schema topology, even when a closed disclosure hasn't rendered its children. */
+  enclosesDisclosure: boolean;
   open: boolean;
   min: number | string;
   max: number | string;
@@ -448,6 +450,7 @@ function buildField(key: string, input: NodelJsonSchema | null | undefined, opti
     itemSchema: isRecord(schema.items) ? schema.items : emptySchema,
     mapItemSchema: kind === 'object' && isRecord(schema.items) ? schema.items : null,
     rootObjectGroup: kind === 'object' && Boolean(options.hideKeyLabel) && !options.inObject && !options.arrayItem,
+    enclosesDisclosure: false,
     open: false,
     min: numericConstraint(schema.min),
     max: numericConstraint(schema.max),
@@ -474,8 +477,21 @@ function buildField(key: string, input: NodelJsonSchema | null | undefined, opti
       parent: field,
       // Nested fields retain their own stable path-derived IDs.
     }));
+    field.enclosesDisclosure = field.children.some((child) => child.kind === 'object' || child.kind === 'array')
+      || schemaHasDisclosure(field.mapItemSchema);
+  } else if (kind === 'array') {
+    const item = normalizeSchema(field.itemSchema);
+    // Object array entries render a card, not another schema disclosure; their fields can have disclosures.
+    field.enclosesDisclosure = item.type === 'array'
+      || (item.type === 'object' && orderedProperties(item.schema).some(([, child]) => schemaHasDisclosure(child)));
   }
   return field;
+}
+
+function schemaHasDisclosure(schema: NodelJsonSchema | null) {
+  if (!schema) return false;
+  const { type } = normalizeSchema(schema);
+  return type === 'object' || type === 'array';
 }
 
 export function buildArrayEntry(field: SchemaField, value: unknown, index: number, ordinal = field.nextEntryOrdinal++, entryId?: string): SchemaArrayEntry {

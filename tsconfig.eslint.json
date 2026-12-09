@@ -15,6 +15,7 @@
     "vite.config.ts",
     "playwright.config.ts",
     "playwright.deployment.config.ts",
+    "playwright.design-audit.config.ts",
     "tailwind.config.ts"
   ]
 }

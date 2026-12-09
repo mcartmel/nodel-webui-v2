@@ -38,6 +38,8 @@ export interface ActSigFormModel {
   requestEligible: boolean;
   busy: boolean;
   error: string;
+  errorSummary: string;
+  technicalError: string;
   pulse: boolean;
   copyLabel: string;
   copyTitle: string;
@@ -155,7 +157,7 @@ function makeForm(pointType: ActSigPointType, definition: NodelActionDefinition 
     description: typeof definition.desc === 'string' ? definition.desc : '',
     caution: typeof definition.caution === 'string' ? definition.caution : '',
     schema: wrappedSchema(definition.schema), schemaForm: null, materialized: false,
-    requestEligible, busy: false, error: requestEligible ? '' : `This ${action ? 'action' : 'signal'} name cannot be represented safely in a request URL.`,
+    requestEligible, busy: false, error: requestEligible ? '' : `This ${action ? 'action' : 'signal'} name cannot be represented safely in a request URL.`, errorSummary: requestEligible ? '' : `This ${action ? 'action' : 'signal'} name cannot be represented safely in a request URL.`, technicalError: '',
     pulse: false,
     copyLabel: `Copy ${action ? 'action' : 'signal'} name ${name}`, copyTitle: `Copy ${action ? 'action' : 'signal'} name`
   };

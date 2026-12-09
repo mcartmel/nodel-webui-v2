@@ -1,6 +1,7 @@
 import type { NodelFileEntry } from '../api/nodel-types';
 import { deleteNodeFile, getNodeFileContents, listNodeFiles, saveNodeFile } from '../api/nodel-host-client';
 import { requestConfirm } from '../data/confirm';
+import { captureFocusRestoration } from '../utils/focus-restoration';
 import {
   type NodeRestartEvent,
   type NodeRestartRefreshContext,
@@ -113,7 +114,7 @@ const template = `
     {{/if}}
 
     <div class="nodel-editor-body relative">
-      <div role="status" aria-live="polite" aria-atomic="true" class="nodel-editor-status" data-link="class{:error ? 'nodel-editor-status is-error' : 'nodel-editor-status'} hidden{:!error && (!status || (!notice && !loading && !saving && !deleting))}">
+      <div data-editor-outcome role="status" aria-live="polite" aria-atomic="true" tabindex="-1" class="nodel-editor-status" data-link="class{:error ? 'nodel-editor-status is-error' : 'nodel-editor-status'} hidden{:!error && (!status || (!notice && !loading && !saving && !deleting))}">
         {^{if error}}
           {^{>error}}
           {^{if editorImportError}}
@@ -211,6 +212,7 @@ export class NodelEditor extends HTMLElement {
   get scriptReloadState() { return this.restartBridge.state.state; }
   private uploadFocusFrame: number | null = null;
   private transientNoticeTimer: number | null = null;
+  private expiredTransientNoticeStatus: string | null = null;
   private dragCancellationListenersActive = false;
   private state: EditorViewModel = {
     addFilePath: '',
@@ -362,6 +364,7 @@ export class NodelEditor extends HTMLElement {
   private bindEventListeners() {
     this.addEventListener('click', this.handleClick);
     this.addEventListener('submit', this.handleSubmit);
+    this.addEventListener('focusout', this.handleOutcomeFocusOut);
     this.addEventListener('change', this.handleChange);
     this.addEventListener('dragenter', this.handleDragEnter);
     this.addEventListener('dragover', this.handleDragOver);
@@ -387,6 +390,7 @@ export class NodelEditor extends HTMLElement {
   private removeEventListeners() {
     this.removeEventListener('click', this.handleClick);
     this.removeEventListener('submit', this.handleSubmit);
+    this.removeEventListener('focusout', this.handleOutcomeFocusOut);
     this.removeEventListener('change', this.handleChange);
     this.removeEventListener('dragenter', this.handleDragEnter);
     this.removeEventListener('dragover', this.handleDragOver);
@@ -426,7 +430,11 @@ export class NodelEditor extends HTMLElement {
   private syncTransientNotice(values: Partial<EditorViewModel>) {
     if (values.notice === false || values.error || values.loading || values.saving || values.deleting) {
       this.clearTransientNoticeTimer();
+      if (values.notice === false || values.error || values.status !== undefined) this.expiredTransientNoticeStatus = null;
       return;
+    }
+    if (values.status !== undefined && values.status.trim() !== this.expiredTransientNoticeStatus) {
+      this.expiredTransientNoticeStatus = null;
     }
     if (!this.state.notice || this.state.error || this.state.loading || this.state.saving || this.state.deleting) {
       return;
@@ -448,6 +456,10 @@ export class NodelEditor extends HTMLElement {
         && !this.state.loading
         && !this.state.saving
         && !this.state.deleting) {
+        if (this.querySelector('[data-editor-outcome]') === document.activeElement) {
+          this.expiredTransientNoticeStatus = status;
+          return;
+        }
         this.setState({ notice: false, status: '' });
       }
     }, EDITOR_TRANSIENT_NOTICE_MS);
@@ -960,7 +972,7 @@ export class NodelEditor extends HTMLElement {
     }
 
     if (target.closest('[data-editor-save]')) {
-      void this.saveSelectedFile();
+      void this.saveSelectedFile(target.closest('[data-editor-save]'));
       return;
     }
 
@@ -1224,7 +1236,7 @@ export class NodelEditor extends HTMLElement {
     const newerEditsRemain = this.documentSession.state.revision !== revision || (this.editor?.getDocument() ?? '') !== content;
     this.documentSession.completeSave({ path, content, revision, currentContent: this.editor?.getDocument() ?? content });
     this.projectDocumentState({
-      notice: newerEditsRemain,
+      notice: true,
       status: newerEditsRemain
         ? `Saved previous revision of ${path}; newer edits remain unsaved.`
         : `Saved ${path}.`
@@ -1233,7 +1245,7 @@ export class NodelEditor extends HTMLElement {
     this.refreshFileViews();
   }
 
-  async saveSelectedFile() {
+  async saveSelectedFile(trigger: Element | null = null) {
     const scope = this.lifecycle.current;
     const selectedPath = this.state.selectedPath;
     if (!scope
@@ -1251,19 +1263,21 @@ export class NodelEditor extends HTMLElement {
     if (selectedPath === 'script.py' && this.restartBridge.writeBlocked) {
       return;
     }
+    let restoreFocus = captureFocusRestoration(this, trigger);
     const ticket = this.beginOperation('save', scope);
     const path = selectedPath;
     const content = this.editor?.getDocument() ?? '';
     const revision = this.documentSession.state.revision;
     const session = this.documentSession.snapshot();
     const isCurrent = () => this.operationIsCurrent(ticket, scope) && this.state.selectedPath === path;
+    let outcome: 'saved' | 'error' | undefined;
     this.setState({ error: '', notice: false, status: `Checking ${path} for remote changes...` });
     try {
-      if (path === 'script.py' && !await this.confirmCorrectiveScriptSave(
-        this.querySelector('[data-editor-save]'),
-        ticket.signal, isCurrent
-      )) {
-        return;
+      if (path === 'script.py' && this.restartBridge.correctiveWrite) {
+        if (!await this.confirmCorrectiveScriptSave(this.querySelector('[data-editor-save]'), ticket.signal, isCurrent)) return;
+        // The operation's own modal took focus. Start a fresh capture only for
+        // the original owner; subsequent user moves still invalidate it.
+        if (restoreFocus) restoreFocus = captureFocusRestoration(this, trigger, true);
       }
       this.setState({ status: `Saving ${path}...` });
       const result = await this.fileOperations.checkAndSave(session, content, { signal: ticket.signal, isCurrent }, {
@@ -1282,7 +1296,7 @@ export class NodelEditor extends HTMLElement {
         const newerEditsRemain = this.documentSession.state.revision !== revision || (this.editor?.getDocument() ?? '') !== content;
         this.documentSession.completeSave({ path, content, revision, currentContent: this.editor?.getDocument() ?? content });
         this.projectDocumentState({
-          notice: newerEditsRemain,
+          notice: true,
           status: newerEditsRemain
             ? `Saved previous revision of ${path}; newer edits remain unsaved.`
             : `Saved ${path}.`
@@ -1306,14 +1320,20 @@ export class NodelEditor extends HTMLElement {
           }
         }
       }
+      outcome = 'saved';
     } catch (error) {
       if (!this.operationIsCurrent(ticket, scope)) {
         return;
       }
       this.setState({ error: error instanceof Error ? error.message : `Failed to save ${path}` });
       this.dispatchEvent(new CustomEvent('nodel-editor-error', { bubbles: true, detail: { message: this.state.error } }));
+      outcome = 'error';
     } finally {
+      const canRestoreFocus = outcome !== undefined && isCurrent();
       this.finishOperation(ticket);
+      if (canRestoreFocus && scope.isCurrent() && this.state.selectedPath === path) {
+        restoreFocus?.(outcome === 'saved' ? this.querySelector<HTMLElement>('[data-editor-outcome]') : null);
+      }
     }
   }
 
@@ -1438,6 +1458,7 @@ export class NodelEditor extends HTMLElement {
     }
     const revision = this.documentSession.state.revision;
     const session = this.documentSession.snapshot();
+    const hadFocus = this.ownerDocument.activeElement === trigger;
     const ticket = this.beginOperation('delete', scope);
     const confirmed = await requestConfirm(this, {
       title: 'Delete file?',
@@ -1448,21 +1469,22 @@ export class NodelEditor extends HTMLElement {
       cancelLabel: 'Cancel',
       tone: 'danger'
     }, trigger, ticket.signal);
-    if (!confirmed || !this.operationIsCurrent(ticket, scope)
-      || this.state.selectedPath !== path
-      || this.documentSession.state.revision !== revision) {
+    const isCurrent = () => this.operationIsCurrent(ticket, scope) && this.state.selectedPath === path;
+    const dialogIsCurrent = isCurrent() && this.documentSession.state.revision === revision;
+    const restoreFocus = dialogIsCurrent && hadFocus ? captureFocusRestoration(this, trigger, true) : null;
+    if (!confirmed || !dialogIsCurrent) {
       this.finishOperation(ticket);
-      if (!confirmed) {
-        this.restoreTriggerFocus(trigger);
-      }
+      if (!confirmed && scope.isCurrent() && this.state.selectedPath === path) restoreFocus?.();
       return;
     }
 
+    let deletedSelection: string | undefined;
+    let failed = false;
     this.setState({ error: '', notice: false, status: `Deleting ${path}...` });
     try {
       const result = await this.fileOperations.checkAndDelete(session, {
         signal: ticket.signal,
-        isCurrent: () => this.operationIsCurrent(ticket, scope) && this.state.selectedPath === path
+        isCurrent
       });
       if (result.kind !== 'deleted') {
         return;
@@ -1476,21 +1498,37 @@ export class NodelEditor extends HTMLElement {
         this.documentSession.selectMissing(path);
         this.projectDocumentState({ notice: true, status: `Deleted ${path}; newer local document state remains open and unsaved.` });
       }
+      deletedSelection = this.state.selectedPath;
       this.dispatchEvent(new CustomEvent('nodel-editor-file-deleted', { bubbles: true, detail: { path } }));
       await this.refreshFilesPreservingEditor(scope, true);
+      if (this.operationIsCurrent(ticket, scope) && this.state.selectedPath === deletedSelection) {
+        this.setState({ notice: true, status: this.state.status || `Deleted ${path}.` });
+      }
     } catch (error) {
-      if (!this.operationIsCurrent(ticket, scope)) {
+      if (!isCurrent()) {
         return;
       }
       this.setState({ error: error instanceof Error ? error.message : `Failed to delete ${path}` });
       this.dispatchEvent(new CustomEvent('nodel-editor-error', { bubbles: true, detail: { message: this.state.error } }));
+      failed = true;
     } finally {
+      const focusPath = failed ? path : deletedSelection;
+      const canRestoreFocus = focusPath !== undefined && this.operationIsCurrent(ticket, scope) && this.state.selectedPath === focusPath;
       this.finishOperation(ticket);
-      if (confirmed) {
-        this.restoreTriggerFocus(trigger);
+      if (canRestoreFocus && scope.isCurrent() && this.state.selectedPath === focusPath) {
+        restoreFocus?.(failed ? null : this.querySelector<HTMLElement>('[data-editor-outcome]'));
       }
     }
   }
+
+  private handleOutcomeFocusOut = (event: FocusEvent) => {
+    if (!(event.target instanceof HTMLElement) || !event.target.matches('[data-editor-outcome]')) return;
+    if (event.relatedTarget instanceof Node && event.target.contains(event.relatedTarget)) return;
+    if (this.expiredTransientNoticeStatus && this.state.status.trim() === this.expiredTransientNoticeStatus) {
+      this.expiredTransientNoticeStatus = null;
+      this.setState({ notice: false, status: '' });
+    }
+  };
 
   private handleInitializationError(error: unknown) {
     const message = error instanceof Error ? error.message : 'Failed to initialize editor';

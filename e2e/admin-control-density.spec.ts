@@ -148,7 +148,7 @@ test('published CSS sizes raw admin controls without changing public controls', 
   for (const actual of geometry.defaults) expect(actual).toBeCloseTo(36, 0);
   expect(geometry.compact).toBeCloseTo(36, 0);
   for (const actual of geometry.touch) expect(actual).toBeCloseTo(56, 0);
-  expect(geometry.publicField).toBeCloseTo(38, 0);
+  expect(geometry.publicField).toBeCloseTo(44, 0);
   expect(geometry.publicButton).toBeCloseTo(44, 0);
   await expect(page.locator('nodel-bindings.nodel-controls-touch input')).toHaveCSS('font-size', '16px');
   await expect(page.locator('nodel-console input')).toHaveCSS('font-size', '14px');
@@ -214,9 +214,10 @@ for (const mode of ['default', 'compact', 'touch'] as const) {
     await expect(hold).toBeChecked();
     await hold.press('Space');
     await expect(hold).not.toBeChecked();
-    await holdLabel.getByText('Hold', { exact: true }).click();
+    await holdLabel.click({ position: { x: holdLabelBox!.width - 4, y: holdLabelBox!.height / 2 } });
     await expect(hold).toBeChecked();
-    await holdLabel.getByText('Hold', { exact: true }).click();
+    // Exercise the expanded label hit area rather than double-clicking/selecting the label text.
+    await holdLabel.click({ position: { x: holdLabelBox!.width - 4, y: 3 } });
     await expect(hold).not.toBeChecked();
 
     const override = page.locator(`[data-density-case="${mode}"] nodel-actsig [data-actsig-override]`);
