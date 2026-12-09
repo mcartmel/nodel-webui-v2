@@ -161,11 +161,16 @@ describe('nodel-app restart coordination', () => {
     const message = status === 'verified' ? 'Node reloaded. View is up to date.' : 'Node reloaded. Unsaved changes were preserved.';
     await waitFor(() => document.querySelector('.nodel-toast-message')?.textContent === message);
     expect(consume).toHaveBeenCalledWith(detail);
+    // The progress and completion notices each clear and then populate the
+    // live region on separate frames. Timer polls don't advance that queue.
+    for (let frame = 0; frame < 4; frame++) {
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+    }
     const polite = () => document.querySelector('[data-toast-announcer="polite"]')?.textContent;
     if (status === 'verified') {
-      expect(polite()).toBe('');
+      expect(polite()).not.toContain(message);
     } else {
-      await waitFor(() => polite()?.includes(message) ?? false);
+      expect(polite()).toContain(message);
       expect(polite()).toContain('Local bindings were preserved.');
     }
   });
