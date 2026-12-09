@@ -158,7 +158,8 @@
   }
 
   .nodel-node-menu-header {
-    @apply absolute right-4 top-4 z-10 flex min-w-0 items-center justify-end;
+    /* Reserve a row for Close so it cannot cover the scrollport. */
+    @apply flex min-w-0 shrink-0 items-center justify-end px-4 pb-1 pt-4;
   }
 
   .nodel-node-menu-close {
@@ -545,6 +546,11 @@
     @apply overflow-hidden rounded-control;
   }
 
+  nodel-params .nodel-params-panel .nodel-schema-nested details.nodel-schema-nested[data-schema-leaf],
+  .nodel-actsig-form > fieldset > .nodel-schema-form > .nodel-schema-field > .nodel-schema-root-object {
+    border-color: transparent;
+  }
+
   .nodel-schema-nested-summary {
     @apply px-3 py-2 font-medium;
     cursor: pointer;
@@ -576,6 +582,15 @@
   .nodel-schema-array-entry {
     @apply bg-nodel-bg/35;
     background: var(--nodel-subtle-background, rgb(var(--nodel-bg) / 0.35));
+  }
+
+  .nodel-bindings-row.is-changed {
+    background: var(--nodel-control-hover-background);
+    border-color: rgb(var(--nodel-accent) / 0.45);
+  }
+
+  .nodel-bindings-row.is-selected {
+    border-color: rgb(var(--nodel-accent));
   }
 
   :is(nodel-console, nodel-actsig, nodel-log, nodel-params, nodel-bindings, nodel-editor),

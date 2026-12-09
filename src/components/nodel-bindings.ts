@@ -3,7 +3,7 @@ import type { BindingOption } from '../features/bindings-model';
 import { BindingLookupService } from '../features/bindings-lookup';
 import { BindingsController, createBindingsViewModel, type BindingsViewModel } from '../features/bindings-controller';
 import { subscribeNodeActivity } from '../data/node-activity-source';
-import type { NodeRestartRefreshResult } from '../data/node-restart-source';
+import { beginBindingsWrite, type NodeRestartRefreshResult } from '../data/node-restart-source';
 import { bootstrapJsViews, getJQuery } from '../jsviews/jsviews-runtime';
 import { JsViewsLinkController } from '../jsviews/jsviews-link-controller';
 import { ComponentLifecycle, type ConnectionScope } from '../utils/component-lifecycle';
@@ -11,6 +11,7 @@ import { renderComponentError } from '../utils/render-component-error';
 import { activateActivePopoverOption, clearActivePopoverOption, getPopoverOptions, moveActivePopoverOption } from '../utils/popover-keyboard';
 import { apiErrorMessage } from '../utils/errors';
 import { requestConfirm } from '../data/confirm';
+import { captureFocusRestoration } from '../utils/focus-restoration';
 import { NodeAddressResolver, networkNodeSearchHref } from '../navigation/node-links';
 import { faArrowUpRightFromSquare } from '@fortawesome/free-solid-svg-icons/faArrowUpRightFromSquare';
 import { renderFontAwesomeIcon } from '../icons/fontawesome';
@@ -89,7 +90,7 @@ const template = `
                     </div>
                     {^{if visibleRows.length}}
                       {^{for visibleRows}}
-                        <div class="nodel-bindings-row nodel-card grid min-w-0 items-start gap-2 px-2 py-2 text-13 leading-5" role="row" data-link="data-bindings-row-id{:id}">
+                        <div class="nodel-bindings-row nodel-card grid min-w-0 items-start gap-2 px-2 py-2 text-13 leading-5" role="row" data-link="class{: 'nodel-bindings-row nodel-card grid min-w-0 items-start gap-2 px-2 py-2 text-13 leading-5' + (changed ? ' is-changed' : '') + (selected ? ' is-selected' : '')}; data-bindings-row-id{:id}">
                           <label class="inline-flex h-8 items-center justify-center" role="cell">
                             <input class="nodel-choice" type="checkbox" data-bindings-row-select data-link="checked{:selected} aria-label{: 'Select ' + title + ' (' + alias + ')'}" />
                           </label>
@@ -148,7 +149,7 @@ const template = `
           </button>
            <button type="button" class="nodel-button nodel-button-danger nodel-button-compact" data-bindings-revert data-link="disabled{:saving || !changedCount}">Revert changes</button>
            {^{if invalid}}<div class="nodel-alert nodel-alert-danger" role="status">{^{:invalidCount}} invalid binding rows prevent saving. <button type="button" class="nodel-button nodel-button-ghost nodel-button-compact" data-bindings-show-invalid>Show invalid bindings</button></div>{{/if}}
-          {^{if saveMessage}}<span class="text-sm text-nodel-muted">{^{>saveMessage}}</span>{{/if}}
+           <span data-bindings-outcome role="status" aria-live="polite" aria-atomic="true" tabindex="-1" class="text-sm text-nodel-muted">{^{>saveMessage}}</span>
         </div>
         {^{if saveError}}
           <div class="nodel-alert nodel-alert-danger nodel-alert-sm">{^{>saveError}}</div>
@@ -192,7 +193,14 @@ export class NodelBindings extends HTMLElement {
     api: {
       getSchema: (options) => getNodeRemoteSchema(options),
       getValues: (options) => getNodeRemoteBindings(options),
-      save: (payload, options) => saveNodeRemoteBindings(payload, options)
+      save: async (payload, options) => {
+        const release = beginBindingsWrite(options?.signal);
+        try {
+          return await saveNodeRemoteBindings(payload, options);
+        } finally {
+          release();
+        }
+      }
     },
     lookup: this.lookup
   });
@@ -279,10 +287,15 @@ export class NodelBindings extends HTMLElement {
     if (!(form instanceof HTMLFormElement) || !form.hasAttribute('data-bindings-form')) return;
     event.preventDefault();
     if (this.state.saving || this.state.error || this.state.empty) return;
-    void this.saveBindings();
+    void this.saveBindings(event instanceof SubmitEvent ? event.submitter : null);
   };
 
   private handleInput = (event: Event) => {
+    if (this.state.saveMessage) this.controller.clearSaveMessage();
+    if (this.saveMessageTimer !== null) {
+      window.clearTimeout(this.saveMessageTimer);
+      this.saveMessageTimer = null;
+    }
     const input = event.target;
     const scope = this.lifecycle.current;
     if (!(input instanceof HTMLInputElement) || !scope) return;
@@ -461,21 +474,28 @@ export class NodelBindings extends HTMLElement {
     this.controller.closeLookup(row, input.hasAttribute('data-bindings-node') ? 'node' : 'target');
   }
 
-  private async saveBindings() {
+  private async saveBindings(trigger: Element | null = null) {
     const scope = this.lifecycle.current;
     if (!scope) return;
+    const restoreFocus = captureFocusRestoration(this, trigger);
+    if (this.saveMessageTimer !== null) {
+      window.clearTimeout(this.saveMessageTimer);
+      this.saveMessageTimer = null;
+    }
     const outcome = await this.controller.save(scope);
     if (!outcome || outcome.status === 'stale') return;
     if (outcome.status === 'error') {
       this.dispatchEvent(new CustomEvent('nodel-bindings-error', { bubbles: true, detail: { error: outcome.error, payload: outcome.payload } }));
+      if (scope.isCurrent()) restoreFocus?.();
       return;
     }
     this.dispatchEvent(new CustomEvent('nodel-bindings-saved', { bubbles: true, detail: { payload: outcome.payload } }));
+    if (scope.isCurrent()) restoreFocus?.(this.querySelector<HTMLElement>('[data-bindings-outcome]'));
     if (this.saveMessageTimer !== null) window.clearTimeout(this.saveMessageTimer);
     this.saveMessageTimer = scope.setTimeout(() => {
-      this.controller.clearSaveMessage();
       this.saveMessageTimer = null;
-    }, 2500);
+      this.controller.clearSaveMessage();
+    }, 4000);
   }
 
   private subscribeActivity(scope: ConnectionScope) {
@@ -585,11 +605,27 @@ export class NodelBindings extends HTMLElement {
 
   private async revertChanges(trigger: HTMLElement) {
     if (!this.state.changedCount || this.state.saving) return;
+    const scope = this.lifecycle.current;
+    if (!scope) return;
+    const changedCount = this.state.changedCount;
+    const hadFocus = this.ownerDocument.activeElement === trigger;
     const revision = this.controller.getRevision();
     const hidden = this.state.changedOutsideResultsCount;
     const text = `Discard ${this.state.changedCount} changed binding${this.state.changedCount === 1 ? '' : 's'} locally${hidden ? `, including ${hidden} hidden from the results` : ''}? This does not reload or write configuration.`;
-    const confirmed = await requestConfirm(this, { title: 'Revert binding changes', text, confirmLabel: 'Revert changes', tone: 'danger' }, trigger, this.lifecycle.current?.signal);
-    if (!confirmed || !this.controller.revert(revision)) return;
+    const confirmed = await requestConfirm(this, { title: 'Revert binding changes', text, confirmLabel: 'Revert changes', tone: 'danger' }, trigger, scope.signal);
+    if (!confirmed || !scope.isCurrent()) return;
+    const restoreFocus = hadFocus ? captureFocusRestoration(this, trigger, true) : null;
+    if (!this.controller.revert(revision)) return;
+    if (this.saveMessageTimer !== null) {
+      window.clearTimeout(this.saveMessageTimer);
+      this.saveMessageTimer = null;
+    }
+    getJQuery().observable(this.state).setProperty({ saveMessage: `Reverted ${changedCount} change${changedCount === 1 ? '' : 's'}` });
+    this.saveMessageTimer = scope.setTimeout(() => {
+      this.saveMessageTimer = null;
+      this.controller.clearSaveMessage();
+    }, 4000);
+    restoreFocus?.(this.querySelector<HTMLElement>('[data-bindings-outcome]'));
     this.clearNodeLinks();
     this.syncFilteredDisclosures(true);
     this.scheduleNodeLinks();

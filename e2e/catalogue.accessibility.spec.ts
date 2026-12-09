@@ -195,7 +195,9 @@ test.describe('catalogue accessibility', () => {
       document.body.append(fixture);
       const rootStyle = getComputedStyle(document.documentElement);
       const controls = Array.from(fixture.querySelectorAll<HTMLElement>(':scope > *')).map((element) => {
-        const style = getComputedStyle(element);
+        // The theme switch paints its visible track on ::before; the native
+        // button intentionally has no border of its own.
+        const style = getComputedStyle(element, element.matches('.nodel-theme-switch') ? '::before' : null);
         return { border: style.borderTopColor, borderWidth: Number.parseFloat(style.borderTopWidth), name: element.className };
       });
       fixture.remove();
@@ -317,7 +319,7 @@ test.describe('catalogue accessibility', () => {
 
     await openCatalogue(page, 'Buttons');
 
-    const fixture = await page.evaluate(() => {
+    const fixture = await page.evaluate(async () => {
       const pageContent = document.querySelector<HTMLElement>('nodel-page[data-page-id="Buttons"][active] [data-page-content]');
       if (!pageContent) {
         throw new Error('Missing active Buttons catalogue page.');
@@ -326,6 +328,7 @@ test.describe('catalogue accessibility', () => {
       const matrix = document.createElement('div');
       matrix.className = 'grid gap-4 md:grid-cols-2';
       matrix.dataset.generatedBoundaryMatrix = '';
+      await customElements.whenDefined('nodel-theme-toggle');
 
       const surfaces = [
         { className: 'p-5', name: 'body' },
@@ -350,7 +353,7 @@ test.describe('catalogue accessibility', () => {
           <button class="nodel-stepper-button" data-boundary-control="stepper">Step</button>
           <button class="nodel-pad-button" data-boundary-control="pad">Pad</button>
           <button class="nodel-fader-nudge" data-boundary-control="fader-nudge" aria-label="Nudge">−</button>
-          <button class="nodel-theme-switch" data-boundary-control="theme-switch" aria-label="Theme">&nbsp;</button>
+          <nodel-theme-toggle></nodel-theme-toggle>
           <span class="nodel-status-scale"><span data-status-track-sample="inactive"></span></span>
         `;
         for (const control of samples.querySelectorAll<HTMLElement>('[data-boundary-control]')) {
@@ -385,6 +388,20 @@ test.describe('catalogue accessibility', () => {
           surface
         };
       });
+      // Use the real switch, leaving its borderless hit target and pseudo-element unmodified.
+      const switches = Array.from(matrix.querySelectorAll<HTMLElement>('nodel-theme-toggle [role="switch"]')).map((element) => {
+        const style = getComputedStyle(element, '::before');
+        const width = Number.parseFloat(style.width);
+        const height = Number.parseFloat(style.height);
+        const hit = asBox(element);
+        return {
+          box: { width, height, x: hit.x + (hit.width - width) / 2, y: hit.y + (hit.height - height) / 2 },
+          borderWidth: Number.parseFloat(style.borderTopWidth),
+          borderStyle: style.borderTopStyle,
+          surface: surfaceFor(element),
+          theme: element.dataset.theme
+        };
+      });
       const statuses = Array.from(matrix.querySelectorAll<HTMLElement>('[data-status-track-sample]')).map((element, index): StatusSample => {
         const surface = surfaceFor(element);
         if (!surface) {
@@ -397,7 +414,7 @@ test.describe('catalogue accessibility', () => {
         };
       });
 
-      return { controls, statuses };
+      return { controls, statuses, switches };
     });
 
     const expectedSurfaces = ['body', 'card', 'panel', 'popover'];
@@ -413,6 +430,22 @@ test.describe('catalogue accessibility', () => {
       expect(
         contrastRatio(border, surface),
         `${control.name} boundary on ${control.surface}: ${rgbLabel(border)} against ${rgbLabel(surface)}`
+      ).toBeGreaterThanOrEqual(3);
+    }
+
+    expect(fixture.switches.map((sample) => sample.surface)).toEqual(expectedSurfaces);
+    for (const sample of fixture.switches) {
+      expect(sample.theme).toBe(testInfo.project.use.colorScheme);
+      expect(sample.box).toMatchObject({ width: 64, height: 32 });
+      expect(sample.borderStyle).toBe('solid');
+      expect(sample.borderWidth).toBeGreaterThan(0);
+      // Sample the stroke at the flat top edge, not the button box, thumb, or track fill.
+      const x = sample.box.x + sample.box.width / 2;
+      const y = Math.floor(sample.box.y);
+      const stroke = readPixel(png, x, y);
+      const adjacent = readPixel(png, x, y - 2);
+      expect(contrastRatio(stroke, adjacent),
+        `theme-switch boundary on ${sample.surface}: ${rgbLabel(stroke)} against ${rgbLabel(adjacent)}`
       ).toBeGreaterThanOrEqual(3);
     }
 

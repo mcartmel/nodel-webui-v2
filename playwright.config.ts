@@ -5,7 +5,7 @@ const nodeExecutable = process.env.NODEL_PLAYWRIGHT_CONTAINER === '1' ? '/opt/no
 
 export default defineConfig({
   testDir: './e2e',
-  testIgnore: ['deployment/**'],
+  testIgnore: ['deployment/**', 'design-audit/**'],
   outputDir: 'test-results',
   forbidOnly: isCI,
   fullyParallel: false,

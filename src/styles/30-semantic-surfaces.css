@@ -1,9 +1,13 @@
 @layer components {
   .nodel-field {
-    @apply block min-w-0 rounded-control border border-nodel-border bg-nodel-surface px-3 py-2 text-sm leading-5 text-nodel-fg outline-none;
+    @apply block min-w-0 rounded-control border px-3 py-2 text-sm leading-5 text-nodel-fg outline-none;
     background: var(--nodel-control-background, rgb(var(--nodel-surface)));
     border-color: var(--nodel-control-border, rgb(var(--nodel-border)));
     box-shadow: var(--nodel-shadow-control, none);
+  }
+
+  .nodel-field:where(:not(textarea)) {
+    min-height: 2.75rem;
   }
 
   .nodel-field::placeholder {
@@ -32,6 +36,10 @@
 
   .nodel-field-compact {
     @apply px-2 py-1;
+  }
+
+  .nodel-field-compact:where(:not(textarea)) {
+    min-height: 2.25rem;
   }
 
   .nodel-link {
@@ -130,21 +138,21 @@
   }
 
   .nodel-card {
-    @apply rounded-card border border-nodel-border bg-nodel-surface;
+    @apply rounded-card border;
     background: var(--nodel-card-background, rgb(var(--nodel-surface)));
     border-color: var(--nodel-card-border, rgb(var(--nodel-border)));
     box-shadow: var(--nodel-shadow-card, none);
   }
 
   .nodel-panel {
-    @apply rounded-panel border border-nodel-border bg-nodel-surface shadow-nodel-panel;
+    @apply rounded-panel border;
     background: var(--nodel-panel-background, rgb(var(--nodel-surface)));
     border-color: var(--nodel-panel-border, rgb(var(--nodel-border)));
     box-shadow: var(--nodel-shadow-panel, none);
   }
 
   .nodel-popover {
-    @apply overflow-hidden rounded-popover border border-nodel-border bg-nodel-surfaceRaised shadow-nodel-popover;
+    @apply overflow-hidden rounded-popover border;
     background: var(--nodel-popover-background, rgb(var(--nodel-surface-raised)));
     border-color: var(--nodel-panel-border, rgb(var(--nodel-border)));
     box-shadow: var(--nodel-shadow-popover, none);
@@ -155,7 +163,7 @@
   }
 
   .nodel-list {
-    @apply m-0 overflow-hidden rounded-card border border-nodel-border bg-nodel-surface p-0;
+    @apply m-0 overflow-hidden rounded-card border p-0;
     background: var(--nodel-card-background, rgb(var(--nodel-surface)));
     border-color: var(--nodel-card-border, rgb(var(--nodel-border)));
     box-shadow: var(--nodel-shadow-card, none);
@@ -171,7 +179,7 @@
   }
 
   .nodel-list-item {
-    @apply relative overflow-hidden rounded-card border border-nodel-border bg-nodel-surface text-nodel-fg no-underline;
+    @apply relative overflow-hidden rounded-card border text-nodel-fg no-underline;
     background: var(--nodel-control-background, rgb(var(--nodel-surface)));
     border-color: var(--nodel-control-border, rgb(var(--nodel-border)));
     box-shadow: var(--nodel-shadow-control, none);
@@ -196,14 +204,13 @@
   }
 
   .nodel-list-item:not(:disabled):not(.is-disabled):not([aria-disabled='true']):hover {
-    @apply border-nodel-accent bg-nodel-border/15 text-nodel-accent;
+    @apply text-nodel-accent;
     background: var(--nodel-control-hover-background, rgb(var(--nodel-border) / 0.15));
     border-color: var(--nodel-control-hover-border, rgb(var(--nodel-accent)));
   }
 
-  .nodel-list-item:not(:disabled):not(.is-disabled):not([aria-disabled='true']):hover::before,
-  .nodel-list-item:focus-visible::before,
-  .nodel-list-item:not(:disabled):not(.is-disabled):not([aria-disabled='true']):active::before {
+  .nodel-list-item:not(:disabled):not(.is-disabled):not([aria-disabled='true']):is(:hover, :active)::before,
+  .nodel-list-item:focus-visible::before {
     background: rgb(var(--nodel-accent) / 0.82);
   }
 
@@ -220,7 +227,7 @@
   }
 
   .nodel-list > li > .nodel-list-item {
-    @apply flex min-h-11 w-full items-center rounded-none border-0 bg-transparent shadow-none;
+    @apply flex min-h-11 w-full items-center rounded-none border-0;
     background: transparent;
     border-color: transparent;
     box-shadow: none;
@@ -237,9 +244,8 @@
     box-shadow: none;
   }
 
-  .nodel-list > li > .nodel-list-item:not(:disabled):not(.is-disabled):not([aria-disabled='true']):hover::before,
-  .nodel-list > li > .nodel-list-item:focus-visible::before,
-  .nodel-list > li > .nodel-list-item:not(:disabled):not(.is-disabled):not([aria-disabled='true']):active::before {
+  .nodel-list > li > .nodel-list-item:not(:disabled):not(.is-disabled):not([aria-disabled='true']):is(:hover, :active)::before,
+  .nodel-list > li > .nodel-list-item:focus-visible::before {
     opacity: 1;
   }
 
@@ -258,9 +264,7 @@
     @apply ml-auto h-3 w-3 shrink-0 text-nodel-muted;
   }
 
-  .nodel-list > li > .nodel-list-item:hover .nodel-list-item-affordance,
-  .nodel-list > li > .nodel-list-item:focus-visible .nodel-list-item-affordance,
-  .nodel-list > li > .nodel-list-item:active .nodel-list-item-affordance {
+  .nodel-list > li > .nodel-list-item:is(:hover, :focus-visible, :active) .nodel-list-item-affordance {
     @apply text-nodel-accent;
   }
 
@@ -276,7 +280,6 @@
   }
 
   .nodel-menu-item:not(:disabled):not(.is-disabled):not(.nodel-menu-item-active):not([aria-disabled='true']):hover {
-    @apply bg-nodel-border/30;
     background: var(--nodel-subtle-hover-background, rgb(var(--nodel-border) / 0.3));
     border-color: var(--nodel-control-hover-border, rgb(var(--nodel-border)));
   }
@@ -292,21 +295,15 @@
     @apply outline-none ring-2 ring-nodel-focus;
   }
 
-  .nodel-menu-item-active {
-    @apply bg-nodel-accentFill text-nodel-onAccent;
-    background: rgb(var(--nodel-accent-fill));
-    border-color: rgb(var(--nodel-accent-fill));
-  }
-
-  .nodel-menu-item-active:hover,
-  .nodel-menu-item-active:active {
-    @apply bg-nodel-accentFill text-nodel-onAccent;
+  .nodel-menu-item-active,
+  .nodel-menu-item-active:is(:hover, :active) {
+    @apply text-nodel-onAccent;
     background: rgb(var(--nodel-accent-fill));
     border-color: rgb(var(--nodel-accent-fill));
   }
 
   .nodel-alert {
-    @apply rounded-card border border-dashed border-nodel-border bg-nodel-surface text-nodel-muted;
+    @apply rounded-card border border-dashed text-nodel-muted;
     background: var(--nodel-subtle-background, rgb(var(--nodel-surface)));
     border-color: var(--nodel-card-border, rgb(var(--nodel-border)));
   }
@@ -330,7 +327,6 @@
 
   .nodel-alert-danger {
     @apply border-solid border-nodel-dangerBorder/45 bg-nodel-dangerBg/75 text-nodel-danger;
-    background: rgb(var(--nodel-danger-bg) / 0.75);
   }
 
   .nodel-alert-warning {
@@ -343,9 +339,10 @@
   }
 
   .nodel-toast {
-    @apply pointer-events-auto relative flex min-w-0 items-start gap-3 overflow-hidden rounded-card border bg-nodel-surfaceRaised px-4 py-3 text-sm leading-5 shadow-nodel-popover;
+    @apply pointer-events-auto relative flex min-w-0 items-start gap-3 overflow-hidden rounded-card border px-4 py-3 text-sm leading-5;
     background: var(--nodel-popover-background, rgb(var(--nodel-surface-raised)));
     border-color: var(--nodel-panel-border, rgb(var(--nodel-border)));
+    box-shadow: var(--nodel-shadow-popover, none);
   }
 
   .nodel-toast::before {
@@ -370,7 +367,7 @@
   }
 
   .nodel-toast-close {
-    @apply -mr-1 -mt-1 inline-flex h-7 w-7 flex-none items-center justify-center rounded-control border border-transparent bg-transparent text-base leading-none text-nodel-muted;
+    @apply -mr-3 -mt-3 inline-flex h-11 w-11 flex-none items-center justify-center rounded-control border border-transparent bg-transparent text-base leading-none text-nodel-muted;
     touch-action: manipulation;
     translate: 0 0;
   }
@@ -688,6 +685,10 @@
     max-height: none;
   }
 
+  .nodel-description-body:has(+ .nodel-description-actions:not([hidden])) {
+    padding-bottom: 3.25rem;
+  }
+
   .nodel-description-body.is-overflowing:not(.is-expanded) {
     -webkit-mask-image: linear-gradient(to bottom, black calc(100% - 3rem), transparent);
     mask-image: linear-gradient(to bottom, black calc(100% - 3rem), transparent);
@@ -795,12 +796,21 @@
   }
 
   .nodel-description-toggle {
-    @apply inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-nodel-border bg-nodel-surface p-0 text-nodel-muted shadow-nodel-panel;
+    @apply relative inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-nodel-border bg-nodel-surface p-0 text-nodel-muted shadow-nodel-panel;
     background: var(--nodel-control-background, rgb(var(--nodel-surface)));
     border-color: var(--nodel-control-border, rgb(var(--nodel-border)));
     box-shadow: var(--nodel-shadow-control, none);
     touch-action: manipulation;
     translate: 0 0;
+  }
+
+  .nodel-description-toggle::before {
+    content: '';
+    position: absolute;
+    inset: 50% auto auto 50%;
+    width: 44px;
+    height: 44px;
+    transform: translate(-50%, -50%);
   }
 
   .nodel-description-toggle .nodel-collapse-icon {
@@ -837,26 +847,34 @@
   }
 
   .nodel-theme-switch {
-    @apply relative inline-flex h-8 w-16 items-center rounded-full border border-nodel-border bg-nodel-border p-1 transition;
-    background: var(--nodel-control-background, rgb(var(--nodel-border)));
-    border-color: var(--nodel-control-border, rgb(var(--nodel-border)));
-    box-shadow: var(--nodel-shadow-control, none);
+    @apply relative inline-flex h-11 w-16 shrink-0 items-center rounded-none border-0 bg-transparent p-0;
+    padding-inline: calc(0.25rem + 1px);
     touch-action: manipulation;
-    translate: 0 0;
+  }
+
+  .nodel-theme-switch::before {
+    @apply pointer-events-none absolute inset-0 m-auto h-8 w-16 rounded-full border;
+    border-color: var(--nodel-control-border, rgb(var(--nodel-border)));
+    background: var(--nodel-control-background, rgb(var(--nodel-border)));
+    box-shadow: var(--nodel-shadow-control, none);
+    content: '';
   }
 
   .nodel-theme-switch:not(:disabled) {
     @apply cursor-pointer;
   }
 
-  .nodel-theme-switch:not(:disabled):not([aria-disabled='true']):hover {
-    @apply border-nodel-accent;
+  .nodel-theme-switch:not(:disabled):not([aria-disabled='true']):hover::before {
     border-color: var(--nodel-control-hover-border, rgb(var(--nodel-accent)));
   }
 
-  .nodel-theme-switch:not(:disabled):not([aria-disabled='true']):active {
+  .nodel-theme-switch:not(:disabled):not([aria-disabled='true']):active::before {
     border-color: var(--nodel-control-active-border, rgb(var(--nodel-accent)));
     box-shadow: var(--nodel-shadow-control-active, var(--nodel-shadow-control, none));
+    translate: 0 1px;
+  }
+
+  .nodel-theme-switch:not(:disabled):not([aria-disabled='true']):active .nodel-theme-switch-thumb {
     translate: 0 1px;
   }
 
@@ -864,17 +882,21 @@
     @apply outline-none ring-2 ring-nodel-focus;
   }
 
-  .nodel-theme-switch[data-theme='dark'] {
-    @apply border-nodel-accentFill bg-nodel-accentFill;
+  .nodel-theme-switch[data-theme='dark']::before {
+    border-color: rgb(var(--nodel-accent-fill));
     background: rgb(var(--nodel-accent-fill));
   }
 
   .nodel-theme-switch-thumb {
-    @apply flex h-6 w-6 items-center justify-center rounded-full bg-white text-nodel-warning shadow-sm transition-transform;
+    @apply relative z-10 flex h-6 w-6 items-center justify-center rounded-full bg-white text-nodel-warning shadow-sm transition-transform;
   }
 
   .nodel-theme-switch[data-theme='dark'] .nodel-theme-switch-thumb {
     @apply text-nodel-accent;
     transform: translateX(2rem);
+  }
+
+  .nodel-theme-switch[data-theme='dark']:dir(rtl) .nodel-theme-switch-thumb {
+    transform: translateX(-2rem);
   }
 }

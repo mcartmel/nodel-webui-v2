@@ -1,6 +1,9 @@
-import { flush, waitFor } from './helpers';
+import { flush, flushMicrotasks, waitFor } from './helpers';
 import { deferred } from './lifecycle-helpers';
 import { createSchemaForm } from '../src/schema/schema-model';
+import { JsViewsLinkController } from '../src/jsviews/jsviews-link-controller';
+import type { NodelParams } from '../src/components/nodel-params';
+import type { NodeRestartDetail } from '../src/data/node-restart-source';
 
 function required<T>(value: T | undefined): T {
   if (value === undefined) {
@@ -12,7 +15,8 @@ function required<T>(value: T | undefined): T {
 const paramsMock = vi.hoisted(() => ({
   getNodeParams: vi.fn(),
   getNodeParamsSchema: vi.fn(),
-  saveNodeParams: vi.fn()
+  saveNodeParams: vi.fn(),
+  beginParamsRestartWatch: vi.fn()
 }));
 
 vi.mock('../src/api/nodel-host-client', () => ({
@@ -20,6 +24,19 @@ vi.mock('../src/api/nodel-host-client', () => ({
   getNodeParamsSchema: paramsMock.getNodeParamsSchema,
   saveNodeParams: paramsMock.saveNodeParams
 }));
+
+vi.mock('../src/data/node-restart-source', () => ({ beginParamsRestartWatch: paramsMock.beginParamsRestartWatch }));
+
+function mockWatchedRestart() {
+  const detail: NodeRestartDetail = { previousTimestamp: 'before', timestamp: 'after' };
+  let committed = false;
+  paramsMock.beginParamsRestartWatch.mockReturnValueOnce({
+    commit: () => { committed = true; },
+    cancel: () => { committed = false; },
+    matches: (candidate: NodeRestartDetail) => committed && candidate === detail
+  });
+  return detail;
+}
 
 import '../src/components/nodel-params';
 
@@ -76,10 +93,12 @@ describe('nodel-params', () => {
     paramsMock.getNodeParams.mockReset().mockResolvedValue({});
     paramsMock.getNodeParamsSchema.mockReset().mockResolvedValue({ type: 'object', properties: {} });
     paramsMock.saveNodeParams.mockReset().mockResolvedValue({});
+    paramsMock.beginParamsRestartWatch.mockReset().mockReturnValue(null);
   });
 
   afterEach(() => {
     document.body.innerHTML = '';
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -144,6 +163,27 @@ describe('nodel-params', () => {
       mode: 'Manual'
     }, expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(document.body.textContent).toContain('Saved');
+  });
+
+  it('clears the focused persistent save status at four seconds without moving focus', async () => {
+    paramsMock.getNodeParamsSchema.mockResolvedValue({ type: 'object', properties: { name: { type: 'string' } } });
+    paramsMock.getNodeParams.mockResolvedValue({ name: 'old' });
+    const params = await mountParams();
+    const input = document.querySelector<HTMLInputElement>('[data-schema-field-input]')!;
+    await setInputValue(input, 'new');
+    vi.useFakeTimers();
+    submitForm();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const outcome = params.querySelector<HTMLElement>('[data-params-outcome]')!;
+    expect(outcome.textContent).toContain('Saved');
+    outcome.focus();
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(outcome.textContent).toContain('Saved');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(outcome.textContent?.trim()).toBe('');
+    expect(document.activeElement).toBe(outcome);
+    expect(outcome.isConnected).toBe(true);
   });
 
   it('blocks blank and unbounded values from an empty-schema JSON editor', async () => {
@@ -468,6 +508,47 @@ describe('nodel-params', () => {
     expect(document.querySelector<HTMLButtonElement>('[data-schema-array-remove]')?.disabled).toBe(true);
   });
 
+  it('clears Saved after array add, move, and remove, but not after inert clicks', async () => {
+    paramsMock.getNodeParamsSchema.mockResolvedValue({
+      type: 'object',
+      properties: { servers: { type: 'array', title: 'Servers', minItems: 1, maxItems: 2, items: { type: 'string' } } }
+    });
+    paramsMock.getNodeParams.mockResolvedValue({ servers: ['alpha'] });
+    const params = await mountParams();
+    const servers = schemaDetailsByLabel('Servers')!;
+    await openDetails(servers);
+    const outcome = params.querySelector('[data-params-outcome]')!;
+    const save = async (values: string[]) => {
+      submitForm();
+      await flushMicrotasks();
+      expect(paramsMock.saveNodeParams).toHaveBeenLastCalledWith({ servers: values }, expect.anything());
+      expect(outcome.textContent).toBe('Saved');
+    };
+    const currentValues = () => Array.from(servers.querySelectorAll<HTMLInputElement>('input')).map((input) => input.value);
+
+    await save(['alpha']);
+    outcome.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    // Deliver a click to a recognized control whose operation is blocked by minItems.
+    servers.querySelector('[data-schema-array-remove]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    expect(outcome.textContent).toBe('Saved');
+    expect(currentValues()).toEqual(['alpha']);
+
+    servers.querySelector<HTMLButtonElement>('[data-schema-array-add]')!.click();
+    expect(currentValues()).toEqual(['alpha', '']);
+    expect(outcome.textContent).toBe('');
+
+    await save(['alpha', '']);
+    servers.querySelector<HTMLButtonElement>('[data-schema-array-move="down"]')!.click();
+    expect(currentValues()).toEqual(['', 'alpha']);
+    expect(outcome.textContent).toBe('');
+
+    await save(['', 'alpha']);
+    servers.querySelector<HTMLButtonElement>('[data-schema-array-remove]')!.click();
+    expect(currentValues()).toEqual(['alpha']);
+    expect(outcome.textContent).toBe('');
+    expect(outcome.isConnected).toBe(true);
+  });
+
   it('edits nullable object array entries between value and null and preserves reordered payloads', async () => {
     paramsMock.getNodeParamsSchema.mockResolvedValue({
       type: 'object',
@@ -689,7 +770,8 @@ describe('nodel-params', () => {
     });
     paramsMock.getNodeParams.mockResolvedValueOnce({ second: 'fresh' });
 
-    await (element as any).refreshAfterRestart();
+    const refreshResult = await (element as any).refreshAfterRestart();
+    expect(refreshResult).toMatchObject({ status: 'verified' });
     await waitFor(() => document.querySelector<HTMLInputElement>('input[type="text"]')?.value === 'fresh');
 
     expect(document.body.textContent).toContain('Second');
@@ -707,6 +789,357 @@ describe('nodel-params', () => {
 
     expect(result).toMatchObject({ status: 'failed', detail: 'Parameter schema unavailable' });
     expect(element.textContent).toContain('Parameter schema unavailable');
+  });
+
+  it('keeps the live Params workbench and carries disclosures and focus by path through restart refresh', async () => {
+    const schema = { type: 'object', properties: {
+      room: { type: 'object', title: 'Room', properties: { name: { type: 'string', title: 'Name' } } },
+      servers: { type: 'array', title: 'Servers', items: { type: 'string' } }
+    } };
+    paramsMock.getNodeParamsSchema.mockResolvedValue(schema);
+    paramsMock.getNodeParams.mockResolvedValue({ room: { name: 'Kitchen' }, servers: ['one', 'two'] });
+    const params = await mountParams();
+    const room = schemaDetailsByLabel('Room')!;
+    const servers = schemaDetailsByLabel('Servers')!;
+    await openDetails(room);
+    await openDetails(servers);
+    const focused = room.querySelector<HTMLInputElement>('[data-schema-field-input]')!;
+    focused.focus();
+    const previousId = focused.id;
+    const schemaResponse = deferred<unknown>();
+    const paramsResponse = deferred<unknown>();
+    paramsMock.getNodeParamsSchema.mockImplementationOnce(() => schemaResponse.promise);
+    paramsMock.getNodeParams.mockImplementationOnce(() => paramsResponse.promise);
+
+    const refresh = (params as any).refreshAfterRestart() as Promise<unknown>;
+    await waitFor(() => paramsMock.getNodeParamsSchema.mock.calls.length === 2);
+    expect(params.querySelector('[data-params-form]')?.getAttribute('aria-busy')).toBe('true');
+    expect(params.querySelector('input[data-schema-field-input]')).toBe(focused);
+    expect(params.textContent).not.toContain('Loading parameters');
+    schemaResponse.resolve(schema);
+    paramsResponse.resolve({ room: { name: 'Kitchen' }, servers: ['fresh'] });
+    await expect(refresh).resolves.toMatchObject({ status: 'verified' });
+
+    const refreshedRoom = schemaDetailsByLabel('Room')!;
+    const refreshedServers = schemaDetailsByLabel('Servers')!;
+    const refreshedName = refreshedRoom.querySelector<HTMLInputElement>('[data-schema-field-input]')!;
+    expect(refreshedRoom.open).toBe(true);
+    expect(refreshedServers.open).toBe(true);
+    expect(refreshedName.value).toBe('Kitchen');
+    expect((params as any).state.schemaForm.fields[0].children[0].controlId).not.toBe(previousId);
+    expect(refreshedName.id).not.toBe(previousId);
+    expect(document.activeElement).toBe(refreshedName);
+  });
+
+  it('preserves local scalar and array edits made before or during a restart fetch', async () => {
+    paramsMock.getNodeParamsSchema.mockResolvedValue({ type: 'object', properties: {
+      room: { type: 'string', title: 'Room' },
+      servers: { type: 'array', title: 'Servers', items: { type: 'string' } }
+    } });
+    paramsMock.getNodeParams.mockResolvedValue({ room: 'Kitchen', servers: ['one'] });
+    const params = await mountParams();
+    const room = params.querySelector<HTMLInputElement>('input[data-schema-field-input]')!;
+    const servers = schemaDetailsByLabel('Servers')!;
+    await openDetails(servers);
+    await setInputValue(servers.querySelector<HTMLInputElement>('[data-schema-field-input]')!, 'local array edit');
+    await setInputValue(room, 'Pre-refresh edit');
+    const resultBefore = await (params as any).refreshAfterRestart();
+    expect(resultBefore).toMatchObject({ status: 'dirty-preserved' });
+    expect(room.value).toBe('Pre-refresh edit');
+
+    paramsMock.getNodeParamsSchema.mockResolvedValue({ type: 'object', properties: {
+      room: { type: 'string', title: 'Room' },
+      servers: { type: 'array', title: 'Servers', items: { type: 'string' } }
+    } });
+    const pendingValues = deferred<unknown>();
+    paramsMock.getNodeParams.mockImplementationOnce(() => pendingValues.promise);
+    const pending = (params as any).refreshAfterRestart() as Promise<unknown>;
+    await waitFor(() => paramsMock.getNodeParams.mock.calls.length === 3);
+    await setInputValue(room, 'Edited during refresh');
+    pendingValues.resolve({ room: 'Remote overwrite', servers: ['remote'] });
+    await expect(pending).resolves.toMatchObject({ status: 'dirty-preserved' });
+    expect(room.value).toBe('Edited during refresh');
+    expect((params.querySelector('[data-schema-array-entry] input[data-schema-field-input]') as HTMLInputElement | null)?.value).toBe('local array edit');
+  });
+
+  it('rejects a stale read when a successful Params save overlaps the pending refresh', async () => {
+    const watched = mockWatchedRestart();
+    paramsMock.getNodeParamsSchema.mockResolvedValue({ type: 'object', properties: { room: { type: 'string', title: 'Room' } } });
+    paramsMock.getNodeParams.mockResolvedValue({ room: 'Kitchen' });
+    const params = await mountParams();
+    const room = params.querySelector<HTMLInputElement>('[data-schema-field-input]')!;
+    await setInputValue(room, 'Study');
+
+    const staleRead = deferred<unknown>();
+    paramsMock.getNodeParams.mockImplementationOnce(() => staleRead.promise);
+    const refresh = (params as any).refreshAfterRestart() as Promise<unknown>;
+    await waitFor(() => paramsMock.getNodeParams.mock.calls.length === 2);
+
+    const saveResponse = deferred<void>();
+    paramsMock.saveNodeParams.mockImplementationOnce(() => saveResponse.promise);
+    submitForm();
+    await waitFor(() => paramsMock.saveNodeParams.mock.calls.length === 1);
+    saveResponse.resolve();
+    await flushMicrotasks();
+    expect(params.querySelector('[data-params-outcome]')?.textContent).toBe('Saved');
+
+    staleRead.resolve({ room: 'Kitchen' });
+    await expect(refresh).resolves.toMatchObject({ status: 'dirty-preserved' });
+    expect(room.value).toBe('Study');
+    expect(params.querySelector('[data-params-outcome]')?.textContent).toBe('Saved');
+    expect((params as any).consumeRestartStatusAnnouncement()).toBe(false);
+
+    paramsMock.getNodeParams.mockResolvedValue({ room: 'Study' });
+    await (params as any).refreshAfterRestart(undefined, watched);
+    expect(params.querySelector('[data-params-outcome]')?.textContent).toBe('Saved · node reloaded');
+  });
+
+  it('does not fetch or verify a restart while a Params save is already pending', async () => {
+    paramsMock.getNodeParamsSchema.mockResolvedValue({ type: 'object', properties: { room: { type: 'string', title: 'Room' } } });
+    paramsMock.getNodeParams.mockResolvedValue({ room: 'Kitchen' });
+    const params = await mountParams();
+    const saveResponse = deferred<void>();
+    paramsMock.saveNodeParams.mockImplementationOnce(() => saveResponse.promise);
+    submitForm();
+    await waitFor(() => paramsMock.saveNodeParams.mock.calls.length === 1);
+    const readsBefore = paramsMock.getNodeParams.mock.calls.length;
+    const result = await (params as any).refreshAfterRestart();
+    expect(result).toMatchObject({ status: 'dirty-preserved' });
+    expect(paramsMock.getNodeParams.mock.calls.length).toBe(readsBefore);
+    expect(params.querySelector('[data-params-outcome]')?.textContent).not.toContain('node reloaded');
+    saveResponse.resolve();
+    await flushMicrotasks();
+  });
+
+  it('does not steal focus or reopen a disclosure changed while refresh is pending', async () => {
+    paramsMock.getNodeParamsSchema.mockResolvedValue({ type: 'object', properties: {
+      room: { type: 'object', title: 'Room', properties: { name: { type: 'string', title: 'Name' } } }
+    } });
+    paramsMock.getNodeParams.mockResolvedValue({ room: { name: 'Kitchen' } });
+    const params = await mountParams();
+    const room = schemaDetailsByLabel('Room')!;
+    await openDetails(room);
+    const name = room.querySelector<HTMLInputElement>('[data-schema-field-input]')!;
+    name.focus();
+    const pending = deferred<unknown>();
+    paramsMock.getNodeParams.mockImplementationOnce(() => pending.promise);
+    const refresh = (params as any).refreshAfterRestart() as Promise<unknown>;
+    await waitFor(() => paramsMock.getNodeParamsSchema.mock.calls.length === 2);
+    room.querySelector('summary')!.click();
+    await waitFor(() => !room.open);
+    room.dispatchEvent(new Event('toggle'));
+    const outside = document.createElement('button');
+    outside.textContent = 'Other control';
+    document.body.append(outside);
+    outside.focus();
+    pending.resolve({ room: { name: 'Remote' } });
+    await expect(refresh).resolves.toMatchObject({ status: 'verified' });
+    expect(schemaDetailsByLabel('Room')!.open).toBe(false);
+    expect(document.activeElement).toBe(outside);
+    outside.remove();
+  });
+
+  it('captures the latest in-form field focus at the refresh swap', async () => {
+    paramsMock.getNodeParamsSchema.mockResolvedValue({ type: 'object', properties: {
+      room: { type: 'object', title: 'Room', properties: {
+        name: { type: 'string', title: 'Name' }, code: { type: 'string', title: 'Code' }
+      } }
+    } });
+    paramsMock.getNodeParams.mockResolvedValue({ room: { name: 'Kitchen', code: 'K1' } });
+    const params = await mountParams();
+    const room = schemaDetailsByLabel('Room')!;
+    await openDetails(room);
+    const fields = room.querySelectorAll<HTMLInputElement>('[data-schema-field-input]');
+    fields.item(0).focus();
+    const staleRead = deferred<unknown>();
+    paramsMock.getNodeParams.mockImplementationOnce(() => staleRead.promise);
+    const refresh = (params as any).refreshAfterRestart() as Promise<unknown>;
+    await waitFor(() => paramsMock.getNodeParams.mock.calls.length === 2);
+    fields.item(1).focus();
+    staleRead.resolve({ room: { name: 'Kitchen', code: 'K1' } });
+    await expect(refresh).resolves.toMatchObject({ status: 'verified' });
+    const refreshedFields = schemaDetailsByLabel('Room')!.querySelectorAll<HTMLInputElement>('[data-schema-field-input]');
+    expect(document.activeElement).toBe(refreshedFields.item(1));
+  });
+
+  it.each([
+    ['button[type="submit"]', false],
+    ['[data-params-outcome]', false],
+    ['button[type="submit"]', true],
+    ['[data-params-outcome]', true]
+  ] as const)('restores rebuilt %s only if no newer focus won (moved: %s)', async (selector, moved) => {
+    paramsMock.getNodeParamsSchema.mockResolvedValue({ type: 'object', properties: { room: { type: 'string' } } });
+    paramsMock.getNodeParams.mockResolvedValue({ room: 'Kitchen' });
+    const params = await mountParams() as NodelParams;
+    const oldControl = params.querySelector<HTMLElement>(selector)!;
+    oldControl.focus();
+    expect(document.activeElement).toBe(oldControl);
+    const oldLink = JsViewsLinkController.prototype.link;
+    const rebuilt = deferred<void>();
+    const complete = deferred<void>();
+    const link = vi.spyOn(JsViewsLinkController.prototype, 'link').mockImplementationOnce(async function (this: JsViewsLinkController, ...args) {
+      const result = await oldLink.apply(this, args);
+      rebuilt.resolve();
+      await complete.promise;
+      return result;
+    });
+    try {
+      const refresh = params.refreshAfterRestart();
+      await rebuilt.promise;
+      const newControl = params.querySelector<HTMLElement>(selector)!;
+      expect(newControl).not.toBe(oldControl);
+      expect(document.activeElement).toBe(document.body);
+      if (moved) {
+        const outside = document.createElement('button');
+        document.body.append(outside);
+        outside.focus();
+        expect(document.activeElement).toBe(outside);
+        outside.remove();
+      }
+      complete.resolve();
+      await expect(refresh).resolves.toMatchObject({ status: 'verified' });
+      expect(document.activeElement).toBe(moved ? document.body : newControl);
+    } finally {
+      complete.resolve();
+      link.mockRestore();
+    }
+  });
+
+  it('keeps the current form on refresh failure and ignores stale and disconnected refresh results', async () => {
+    paramsMock.getNodeParamsSchema.mockResolvedValue({ type: 'object', properties: { room: { type: 'string', title: 'Room' } } });
+    paramsMock.getNodeParams.mockResolvedValue({ room: 'Kitchen' });
+    const params = await mountParams();
+    const original = params.querySelector<HTMLInputElement>('[data-schema-field-input]')!;
+    const failedSchema = await (params as any).refreshAfterRestart();
+    expect(failedSchema).toMatchObject({ status: 'verified' });
+
+    paramsMock.getNodeParamsSchema.mockRejectedValueOnce(new Error('Refresh unavailable'));
+    paramsMock.getNodeParams.mockResolvedValueOnce({ room: 'Remote' });
+    const failure = await (params as any).refreshAfterRestart();
+    expect(failure).toMatchObject({ status: 'failed' });
+    expect(params.querySelector('[data-schema-field-input]')).not.toBeNull();
+    expect(params.textContent).toContain('Refresh unavailable');
+
+    const staleSchema = deferred<unknown>();
+    const staleValues = deferred<unknown>();
+    paramsMock.getNodeParamsSchema.mockImplementationOnce(() => staleSchema.promise);
+    paramsMock.getNodeParams.mockImplementationOnce(() => staleValues.promise);
+    const stale = (params as any).refreshAfterRestart() as Promise<unknown>;
+    await waitFor(() => paramsMock.getNodeParamsSchema.mock.calls.length === 4);
+    params.remove();
+    staleSchema.resolve({ type: 'object', properties: { stale: { type: 'string' } } });
+    staleValues.resolve({ stale: 'stale' });
+    await expect(stale).resolves.toMatchObject({ status: 'superseded' });
+    expect(original.isConnected).toBe(false);
+  });
+
+  it('clears an initial load error when a later restart refresh succeeds', async () => {
+    paramsMock.getNodeParamsSchema.mockRejectedValueOnce(new Error('Initial schema unavailable'));
+    paramsMock.getNodeParams.mockResolvedValue({ room: 'Kitchen' });
+    const params = await mountParams();
+    expect(params.textContent).toContain('Initial schema unavailable');
+    paramsMock.getNodeParamsSchema.mockResolvedValue({ type: 'object', properties: { room: { type: 'string', title: 'Room' } } });
+    paramsMock.getNodeParams.mockResolvedValue({ room: 'Kitchen' });
+    const result = await (params as any).refreshAfterRestart();
+    expect(result).toMatchObject({ status: 'verified' });
+    expect(params.textContent).not.toContain('Initial schema unavailable');
+    expect((params.querySelector('[data-schema-field-input]') as HTMLInputElement | null)?.value).toBe('Kitchen');
+  });
+
+  it('announces reload only after a successful associated Params save refresh', async () => {
+    const watched = mockWatchedRestart();
+    paramsMock.getNodeParamsSchema.mockResolvedValue({ type: 'object', properties: { room: { type: 'string', title: 'Room' } } });
+    paramsMock.getNodeParams.mockResolvedValue({ room: 'Kitchen' });
+    const params = await mountParams();
+    const room = params.querySelector<HTMLInputElement>('[data-schema-field-input]')!;
+    await setInputValue(room, 'Study');
+    submitForm();
+    await waitFor(() => paramsMock.saveNodeParams.mock.calls.length === 1);
+    await flushMicrotasks();
+    expect(params.querySelector('[data-params-outcome]')?.textContent).toBe('Saved');
+    await (params as any).refreshAfterRestart(undefined, watched);
+    expect(params.querySelector('[data-params-outcome]')?.textContent).toBe('Saved · node reloaded');
+
+    (params as any).cancelPendingReload();
+    await (params as any).refreshAfterRestart();
+    expect(params.querySelector('[data-params-outcome]')?.textContent).toBe('Saved · node reloaded');
+    expect((params as any).consumeRestartStatusAnnouncement({ ...watched })).toBe(false);
+    expect((params as any).consumeRestartStatusAnnouncement(watched)).toBe(true);
+    expect((params as any).consumeRestartStatusAnnouncement(watched)).toBe(false);
+  });
+
+  it('does not claim a node reload when the post-save Params refresh fails', async () => {
+    const watched = mockWatchedRestart();
+    paramsMock.getNodeParamsSchema.mockResolvedValue({ type: 'object', properties: { room: { type: 'string', title: 'Room' } } });
+    paramsMock.getNodeParams.mockResolvedValue({ room: 'Kitchen' });
+    const params = await mountParams();
+    const room = params.querySelector<HTMLInputElement>('[data-schema-field-input]')!;
+    await setInputValue(room, 'Study');
+    submitForm();
+    await waitFor(() => paramsMock.saveNodeParams.mock.calls.length === 1);
+    await flushMicrotasks();
+    paramsMock.getNodeParamsSchema.mockRejectedValueOnce(new Error('Reload failed'));
+    await (params as any).refreshAfterRestart(undefined, watched);
+    expect(params.querySelector('[data-params-outcome]')?.textContent).toBe('Saved');
+    expect(params.querySelector('[data-params-outcome]')?.textContent).not.toContain('node reloaded');
+  });
+
+  it('does not attribute a separate binding restart to a pending Params save', async () => {
+    const watched = mockWatchedRestart();
+    paramsMock.getNodeParamsSchema.mockResolvedValue({ type: 'object', properties: { room: { type: 'string', title: 'Room' } } });
+    paramsMock.getNodeParams.mockResolvedValue({ room: 'Kitchen' });
+    const params = await mountParams();
+    const room = params.querySelector<HTMLInputElement>('[data-schema-field-input]')!;
+    await setInputValue(room, 'Study');
+    submitForm();
+    await waitFor(() => paramsMock.saveNodeParams.mock.calls.length === 1);
+    await flushMicrotasks();
+    expect(params.querySelector('[data-params-outcome]')?.textContent).toBe('Saved');
+    (params as any).cancelPendingReload();
+    await (params as any).refreshAfterRestart(undefined, watched);
+    expect(params.querySelector('[data-params-outcome]')?.textContent).toBe('Saved');
+    expect((params as any).consumeRestartStatusAnnouncement()).toBe(false);
+  });
+
+  it('keeps successful Params reload attribution local to the saving host', async () => {
+    const watched = mockWatchedRestart();
+    paramsMock.getNodeParamsSchema.mockResolvedValue({ type: 'object', properties: { room: { type: 'string', title: 'Room' } } });
+    paramsMock.getNodeParams.mockResolvedValue({ room: 'Kitchen' });
+    document.body.innerHTML = '<nodel-params id="first"></nodel-params><nodel-params id="second"></nodel-params>';
+    await waitFor(() => paramsMock.getNodeParamsSchema.mock.calls.length === 2 && paramsMock.getNodeParams.mock.calls.length === 2);
+    await waitFor(() => !document.body.textContent?.includes('Loading parameters'));
+    await flush();
+    const first = document.querySelector<HTMLElement>('#first')!;
+    const second = document.querySelector<HTMLElement>('#second')!;
+    const room = first.querySelector<HTMLInputElement>('[data-schema-field-input]')!;
+    await setInputValue(room, 'Study');
+    first.querySelector<HTMLFormElement>('[data-params-form]')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await waitFor(() => paramsMock.saveNodeParams.mock.calls.length === 1);
+    await flushMicrotasks();
+    await (first as any).refreshAfterRestart(undefined, watched);
+    await (second as any).refreshAfterRestart(undefined, watched);
+    expect(first.querySelector('[data-params-outcome]')?.textContent).toBe('Saved · node reloaded');
+    expect(second.querySelector('[data-params-outcome]')?.textContent).toBe('');
+    expect((second as any).consumeRestartStatusAnnouncement()).toBe(false);
+  });
+
+  it('clears pending reload attribution when the Params host reconnects', async () => {
+    const watched = mockWatchedRestart();
+    paramsMock.getNodeParamsSchema.mockResolvedValue({ type: 'object', properties: { room: { type: 'string', title: 'Room' } } });
+    paramsMock.getNodeParams.mockResolvedValue({ room: 'Kitchen' });
+    const params = await mountParams();
+    const room = params.querySelector<HTMLInputElement>('[data-schema-field-input]')!;
+    await setInputValue(room, 'Study');
+    submitForm();
+    await waitFor(() => paramsMock.saveNodeParams.mock.calls.length === 1);
+    await flushMicrotasks();
+    params.remove();
+    document.body.append(params);
+    await waitFor(() => paramsMock.getNodeParamsSchema.mock.calls.length === 2 && paramsMock.getNodeParams.mock.calls.length === 2);
+    await waitFor(() => !params.textContent?.includes('Loading parameters'));
+    await (params as any).refreshAfterRestart(undefined, watched);
+    expect(params.querySelector('[data-params-outcome]')?.textContent).toBe('');
+    expect((params as any).consumeRestartStatusAnnouncement()).toBe(false);
   });
 
   it('clears stale saving state when reconnected during an abort-insensitive save', async () => {

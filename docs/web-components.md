@@ -96,7 +96,9 @@ The nine neutral choices are `carbon-fibre`, `checkerplate`, `brushed-metal`, `w
 
 Colours accept opaque `rgb(...)` channels in comma- or space-separated form, `#RGB`, `#RRGGBB`, or `theme`. Image paths and URLs are validated with the shared safe image policy and resolved against the authored document base URI, so a nested no-build page can use `./images/gallery.jpg`; arbitrary CSS expressions, gradients, alpha colours, unsafe schemes, and credentials are rejected. Transparent image pixels, contain margins, loading, and failures reveal the configured colour underneath.
 
-The backdrop remains fixed while page content scrolls. Brightness applies only to the colour/image layer; texture strength and scale remain independent, and foreground colours, controls, and surfaces are never filtered. Authors must check contrast themselves. With no effective customization, the existing body background contract is unchanged; forced-colours mode removes decorative layers in favour of system Canvas. The catalogue Backgrounds example uses `nodel-palette` and `nodel-select` with the existing in-memory runtime to drive a contained preview and generated markup. Copied markup contains only attributes and needs neither those demo bindings nor a runtime script.
+The `theme` colour (an explicit reset, or the default when other background attributes enable the backdrop) still uses `rgb(var(--nodel-bg))` at the owning `nodel-app`, normally `#fafafa` in light mode and `#171717` in dark mode. Stylesheet and inline `--nodel-bg` values on the app or its ancestors follow the live CSS cascade; a value on the app wins over inheritance from `body` or `:root`. A `--nodel-bg` declaration on the page itself does not change the app-owned backdrop. The ordinary document body is separate: it uses the complete-colour `--nodel-body-background` token, which defaults to the root theme colour in light mode and `#090909` in dark mode. A value declared on `body` wins over one inherited from `:root`, but this token does not replace the app's `theme` mapping. Use an explicit `background-color` value to override that mapping for an app or page.
+
+The backdrop remains fixed while page content scrolls. Brightness applies only to the colour/image layer; texture strength and scale remain independent, and foreground colours, controls, and surfaces are never filtered. Authors must check contrast themselves. With no effective customization, the ordinary body canvas shows through; forced-colours mode removes decorative layers in favour of system Canvas. The catalogue Backgrounds example uses `nodel-palette` and `nodel-select` with the existing in-memory runtime to drive a contained preview and generated markup. Copied markup contains only attributes and needs neither those demo bindings nor a runtime script.
 
 ### Core Nodel Components
 
@@ -296,6 +298,20 @@ The shared action parser accepts comma or semicolon separated entries. `arg-type
 
 Controls that expose continuous or momentary phases use deterministic ordering. `press` runs before `release`; throttled `live` updates are separate from the final `commit`; and delayed confirmations or network completions from older selections cannot overwrite a newer local selection. Error and change events include `action`, `phase`, `phases`, `value` where applicable, `arg`, `payload`, `results`, `failures`, `committed`, and `live` when those fields apply.
 
+An action button requests an operation; it does not itself report completion. When the backend reports the resulting state through a signal, show that signal beside the Reset action. Keep the label outside `nodel-text` because the bound text content is replaced when the signal value arrives; the surrounding polite status region announces the reported value:
+
+```html
+<nodel-group label="Touch panel">
+  <nodel-button action="ResetPanel">Reset panel</nodel-button>
+  <div role="status" aria-live="polite">
+    <span>Current status: </span>
+    <nodel-text signal="Status">Waiting</nodel-text>
+  </div>
+</nodel-group>
+```
+
+`Status` is a literal local signal alias. The example button sends `ResetPanel`; the separate signal reports the current backend status, which may change to a reset result if the backend implements that behavior. It is not a generic “Reset sent” acknowledgement, and a changed value alone does not prove that this particular request caused it. Use the backend's actual signal semantics for the state the operator needs to verify. This pattern needs no `nodel-button` behavior or public API change. The `Status` alias is also used by the `nodel-text` signal test fixture (`test/nodel-text.test.ts`).
+
 ## Host Connectivity
 
 `nodel-app` creates one shared `nodel-connectivity-host` and listens for same-origin host reachability. Custom pages default to `offline-mode="modal"`: a non-dismissible alert dialog blocks pointer and keyboard interaction with page controls until the current Nodel host responds again. Core administration pages use `offline-mode="overlay"`, which displays a fixed warning above the page without shifting layout or blocking controls.
@@ -339,7 +355,16 @@ Signal aliases named `Title` are not globally special; dynamic titles require th
 
 When the document has no authored `link[rel~="icon"]`, `nodel-app` creates a generated host favicon.
 
-The toolbar remains in normal document flow. Below `640px`, its branding/actions occupy the first row and page navigation moves to a horizontally scrollable second row. Nested page menus remain keyboard accessible and use a viewport-clamped overlay on small screens so they are not clipped by the navigation strip.
+Toolbars remain in normal document flow by default. Below `640px`, branding/actions occupy the first row and page navigation moves to a horizontally scrollable second row. Nested page menus remain keyboard accessible and use a viewport-clamped overlay on small screens so they are not clipped by the navigation strip. Only the core node page (`nodel.html`) opts its toolbar into sticky positioning on narrow or short-landscape viewports. The safe-area inset is reserved once by the core app's normal-flow top padding and positions the sticky toolbar; the toolbar observes its border box and adds the same inset to document scroll padding so anchors and keyboard-focused content clear the full visible bar. The measurement is removed when the breakpoint stops matching or the toolbar disconnects. The node-menu drawer restores its opening scroll position and manages modal focus with `preventScroll`; fixed toast focus likewise does not shift the route underneath. Authored toolbars and `nodes.html` remain static. Sticky toolbar menus stay above page content, while dialogs and toast overlays remain above the toolbar.
+
+Authored pages use the ordinary static toolbar markup; the core-page sticky opt-in is an internal implementation detail and should not be copied into authored pages:
+
+```html
+<nodel-app>
+  <nodel-toolbar title="My dashboard"></nodel-toolbar>
+  ...
+</nodel-app>
+```
 
 `nodel-node-menu` can be placed in the toolbar action slot on node pages. It renders a hamburger button that opens a right-side drawer with theme selection, node rename, restart, delete, custom UI links, and host reference links.
 
@@ -615,7 +640,7 @@ Nested grids are supported for mixed layouts. An unconfigured vertical fader exp
 
 ```html
 <nodel-control-grid columns="2">
-  <nodel-group label="Volume">
+  <nodel-group label="Volume" surface="none">
     <nodel-fader></nodel-fader>
   </nodel-group>
   <nodel-control-grid columns="1">
@@ -968,7 +993,7 @@ Vertical faders keep their current preferred and minimum intrinsic sizing whethe
 
 ```html
 <nodel-control-grid columns="2">
-  <nodel-group label="Volume">
+  <nodel-group label="Volume" surface="none">
     <nodel-fader action="SetVolume" signal="Volume" nudge="5">
       <nodel-meter signal="Level" peak="hold" label="Output level"></nodel-meter>
       <nodel-status-indicator signal="Muted" label="Mute state" tone="warning"></nodel-status-indicator>

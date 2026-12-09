@@ -6,6 +6,7 @@ coverage/
 playwright-report/
 test-results/
 blob-report/
+/artifacts/konva-*/
 
 # Kilo working plans
 /.kilo/plans/

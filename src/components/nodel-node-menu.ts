@@ -38,6 +38,7 @@ const menuIconMarkup = renderFontAwesomeIcon(uiIcons.bars, 'h-4 w-4');
 const closeIconMarkup = renderFontAwesomeIcon(uiIcons.xmark, 'h-3.5 w-3.5');
 const linkAffordanceMarkup = renderFontAwesomeIcon(uiIcons.chevronRight, 'nodel-list-item-affordance');
 const scrollLockClass = 'nodel-node-menu-scroll-lock';
+const scrollLockedBodyProperties = ['position', 'top', 'left', 'width', 'overflow'] as const;
 
 const template = `
   <button type="button" class="nodel-button nodel-button-ghost nodel-node-menu-trigger" data-node-menu-open aria-haspopup="dialog" aria-label="Open node menu" data-link="aria-expanded{:open ? 'true' : 'false'}">
@@ -139,6 +140,12 @@ const template = `
 
 export class NodelNodeMenu extends HTMLElement {
   private linked = false;
+  private pageScrollLock: {
+    x: number;
+    y: number;
+    bodyWidth: number;
+    bodyStyles: Record<typeof scrollLockedBodyProperties[number], { value: string; priority: string }>;
+  } | null = null;
   private lastFocused: Element | null = null;
   private lifecycle = new ComponentLifecycle();
   private linkController = new JsViewsLinkController(this);
@@ -191,6 +198,8 @@ export class NodelNodeMenu extends HTMLElement {
     }
     this.linked = true;
     scope.listen(this, 'click', this.handleClick);
+    scope.listen(this, 'mousedown', this.handleMouseDown);
+    scope.listen(this, 'focusin', this.handleDrawerFocusIn);
     scope.listen(this, 'submit', this.handleSubmit);
     scope.listen(document, 'keydown', this.handleDocumentKeydown);
 
@@ -267,6 +276,32 @@ export class NodelNodeMenu extends HTMLElement {
     }
   };
 
+  private handleMouseDown = (event: MouseEvent) => {
+    const target = event.composedPath().find((item): item is HTMLElement => item instanceof HTMLElement && item.matches('[data-node-menu-open]'));
+    if (!target || event.button !== 0) return;
+    // Native pointer focus can scroll the sticky trigger before activation.
+    // Keep focus without scrolling so the click can read the live position.
+    event.preventDefault();
+    target.focus({ preventScroll: true });
+  };
+
+  private handleDrawerFocusIn = (event: FocusEvent) => {
+    if (!this.state.open || !this.modal.isTopLayerActive() || !(event.target instanceof HTMLElement)) return;
+    const scroller = event.target.closest<HTMLElement>('.nodel-node-menu-content');
+    if (!scroller || !this.contains(scroller)) return;
+
+    // Modal focus uses preventScroll to protect the page. Reveal the focused
+    // control locally rather than asking scrollIntoView to scroll ancestors.
+    const top = scroller.getBoundingClientRect().top + scroller.clientTop;
+    const bottom = top + scroller.clientHeight;
+    const target = event.target.getBoundingClientRect();
+    if (target.top < top) {
+      scroller.scrollTop += target.top - top;
+    } else if (target.bottom > bottom) {
+      scroller.scrollTop += target.bottom - bottom;
+    }
+  };
+
   private handleSubmit = (event: SubmitEvent) => {
     const form = event.target;
     if (!(form instanceof HTMLFormElement) || !form.matches('[data-node-menu-rename-form]')) {
@@ -299,14 +334,22 @@ export class NodelNodeMenu extends HTMLElement {
   }
 
   private close() {
+    const scrollPosition = this.pageScrollLock ? { x: this.pageScrollLock.x, y: this.pageScrollLock.y } : null;
     this.setPageScrollLocked(false);
     this.setState({ open: false, deleteConfirming: false });
     this.modal.deactivate({ restoreFocus: false });
     const fallback = this.querySelector<HTMLElement>('[data-node-menu-open]');
     if (this.lastFocused instanceof HTMLElement && this.lastFocused.isConnected) {
-      this.lastFocused.focus();
+      this.lastFocused.focus({ preventScroll: true });
     } else {
-      fallback?.focus();
+      fallback?.focus({ preventScroll: true });
+    }
+    if (scrollPosition) {
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (this.isConnected && !this.state.open) {
+          this.restoreDocumentScrollPosition(scrollPosition);
+        }
+      }));
     }
   }
 
@@ -322,6 +365,7 @@ export class NodelNodeMenu extends HTMLElement {
       container: layer,
       dialog: drawer,
       inertRoot: this.closest('nodel-app') ?? this.parentElement ?? document.body,
+      preventScroll: true,
       onCancel: () => this.close(),
       trigger: this.lastFocused
     });
@@ -332,7 +376,7 @@ export class NodelNodeMenu extends HTMLElement {
     if (!drawer) {
       return [];
     }
-    return Array.from(drawer.querySelectorAll<HTMLElement>('a[href], button:not([disabled]), input:not([disabled]), nodel-theme-toggle, [tabindex]:not([tabindex="-1"])'))
+    return Array.from(drawer.querySelectorAll<HTMLElement>('a[href], button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'))
       .filter((element) => !element.hidden && !element.closest('[hidden]'));
   }
 
@@ -352,18 +396,66 @@ export class NodelNodeMenu extends HTMLElement {
       nextIndex = currentIndex < 0 || currentIndex >= items.length - 1 ? 0 : currentIndex + 1;
     }
     event.preventDefault();
-    items[nextIndex]?.focus();
+    items[nextIndex]?.focus({ preventScroll: true });
   }
 
   private restoreDrawerFocus() {
     if (!this.state.open || this.querySelector('.nodel-node-menu-drawer')?.contains(document.activeElement)) {
       return;
     }
-    this.drawerFocusables()[0]?.focus();
+    this.drawerFocusables()[0]?.focus({ preventScroll: true });
   }
 
   private setPageScrollLocked(locked: boolean) {
-    document.documentElement.classList.toggle(scrollLockClass, locked);
+    if (locked) {
+      if (this.pageScrollLock) return;
+      const body = document.body;
+      const bodyStyles = Object.fromEntries(scrollLockedBodyProperties.map((property) => [property, {
+        value: body.style.getPropertyValue(property),
+        priority: body.style.getPropertyPriority(property)
+      }])) as Record<typeof scrollLockedBodyProperties[number], { value: string; priority: string }>;
+      const position = {
+        x: window.scrollX,
+        y: window.scrollY,
+        bodyWidth: body.getBoundingClientRect().width,
+        bodyStyles
+      };
+      this.pageScrollLock = position;
+      document.documentElement.classList.add(scrollLockClass);
+      body.style.position = 'fixed';
+      body.style.top = `${-position.y}px`;
+      body.style.left = `${-position.x}px`;
+      body.style.width = `${position.bodyWidth}px`;
+      body.style.overflow = 'hidden';
+      document.documentElement.scrollTop = 0;
+      document.body.scrollTop = 0;
+      return;
+    }
+
+    const position = this.pageScrollLock;
+    if (!position) {
+      document.documentElement.classList.remove(scrollLockClass);
+      return;
+    }
+    document.documentElement.classList.remove(scrollLockClass);
+    for (const property of scrollLockedBodyProperties) {
+      const previous = position.bodyStyles[property];
+      if (previous.value) {
+        document.body.style.setProperty(property, previous.value, previous.priority);
+      } else {
+        document.body.style.removeProperty(property);
+      }
+    }
+    this.pageScrollLock = null;
+    this.restoreDocumentScrollPosition(position);
+  }
+
+  private restoreDocumentScrollPosition(position: { x: number; y: number }) {
+    const scrollRoot = document.scrollingElement;
+    if (scrollRoot) {
+      scrollRoot.scrollLeft = position.x;
+      scrollRoot.scrollTop = position.y;
+    }
   }
 
   private async renameNode() {

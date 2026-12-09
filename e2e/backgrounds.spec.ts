@@ -530,7 +530,70 @@ test.describe('authored background rendering', () => {
     await expect.poll(() => backgroundStyle(page.locator('nodel-app[data-generated-background-app]')).then((style) => style.color)).toBe('rgb(7, 8, 9)');
   });
 
-  test('loads every pattern asset and keeps texture strength independent', async ({ page }, testInfo) => {
+  test('keeps the live theme backdrop cascade independent of the ordinary body canvas', async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name === 'chromium-forced-colors', 'Forced colours replace authored backdrop colours with Canvas.');
+    await openBackgroundCatalogue(page);
+    const app = page.locator('nodel-app').first();
+    const html = page.locator('html');
+    const body = page.locator('body');
+    await app.evaluate((element) => element.setAttribute('theme', 'dark'));
+    await expect(html).toHaveAttribute('data-theme', 'dark');
+    await expect(app).toHaveAttribute('data-background-active', 'false');
+    await expect(body).toHaveCSS('background-color', 'rgb(9, 9, 9)');
+
+    const expectBackdrop = (color: string) => expect.poll(async () => (await backgroundStyle(app)).color).toBe(color);
+    // These author rules start in a stylesheet; no inline backdrop override exists at initialization.
+    const authorStyle = await page.addStyleTag({ content: `
+      nodel-app[data-bg-scope] { --nodel-bg: 7 8 9; --nodel-body-background: #445566; }
+      body[data-bg-scope] { --nodel-bg: 33 34 35; --nodel-body-background: #123456; }
+    ` });
+    await app.evaluate((element) => {
+      element.setAttribute('data-bg-scope', '');
+      element.setAttribute('background-color', 'theme');
+    });
+    await expect(app).toHaveAttribute('data-background-active', 'true');
+    await expectBackdrop('rgb(7, 8, 9)');
+    await expect(body).toHaveCSS('background-color', 'rgb(9, 9, 9)');
+
+    await html.evaluate((element) => {
+      element.style.setProperty('--nodel-bg', '22 23 24');
+      element.style.setProperty('--nodel-body-background', '#0c2238');
+    });
+    await expect(body).toHaveCSS('background-color', 'rgb(12, 34, 56)');
+    await expectBackdrop('rgb(7, 8, 9)');
+    await body.evaluate((element) => element.setAttribute('data-bg-scope', ''));
+    await expect(body).toHaveCSS('background-color', 'rgb(18, 52, 86)');
+    await expectBackdrop('rgb(7, 8, 9)');
+
+    // Style changes after activation must repaint without a background attribute update.
+    await authorStyle.evaluate((element) => {
+      element.textContent += '\nnodel-app[data-bg-scope] { --nodel-bg: 10 11 12; }';
+    });
+    await expectBackdrop('rgb(10, 11, 12)');
+    await app.evaluate((element) => element.style.setProperty('--nodel-bg', '13 14 15'));
+    await expectBackdrop('rgb(13, 14, 15)');
+    await app.evaluate((element) => element.style.removeProperty('--nodel-bg'));
+    await expectBackdrop('rgb(10, 11, 12)');
+    await app.evaluate((element) => element.removeAttribute('data-bg-scope'));
+    await expectBackdrop('rgb(33, 34, 35)');
+    await body.evaluate((element) => element.removeAttribute('data-bg-scope'));
+    await expect(body).toHaveCSS('background-color', 'rgb(12, 34, 56)');
+    await expectBackdrop('rgb(22, 23, 24)');
+    await html.evaluate((element) => {
+      element.style.removeProperty('--nodel-bg');
+      element.style.removeProperty('--nodel-body-background');
+    });
+    await expect(body).toHaveCSS('background-color', 'rgb(9, 9, 9)');
+    await expectBackdrop('rgb(23, 23, 23)');
+    await app.evaluate((element) => element.setAttribute('theme', 'light'));
+    await expect(html).toHaveAttribute('data-theme', 'light');
+    await expect(body).toHaveCSS('background-color', 'rgb(250, 250, 250)');
+    await expectBackdrop('rgb(250, 250, 250)');
+    await app.evaluate((element) => element.setAttribute('data-bg-scope', ''));
+    await expectBackdrop('rgb(10, 11, 12)');
+  });
+
+  test('selects every pattern and resets it without changing texture strength', async ({ page }, testInfo) => {
     test.skip(testInfo.project.name === 'chromium-forced-colors', 'Forced-colours intentionally disables decorative background effects.');
     const catalogue = await openBackgroundCatalogue(page);
     const app = catalogue.locator('[data-background-preview]');
@@ -543,9 +606,22 @@ test.describe('authored background rendering', () => {
       urls.add(style.pattern);
     }
     expect(urls.size).toBe(patterns.length);
-    for (const [pattern, width, height] of patternDimensions) {
-      const image = await catalogue.locator(`[data-background-pattern-swatch="${pattern}"]`).evaluate((element) => getComputedStyle(element).backgroundImage);
-      for (const base of seamBases) {
+    const swatches = catalogue.locator('[data-background-pattern-swatch]');
+    await expect(swatches).toHaveCount(10);
+    const swatchImages = await swatches.evaluateAll((elements) => elements.map((element) => getComputedStyle(element).backgroundImage));
+    expect(swatchImages.slice(0, patterns.length).every((image) => image.startsWith('url('))).toBe(true);
+    await catalogue.locator('[aria-label="Texture reference"]').screenshot({ path: testInfo.outputPath('background-pattern-contact-sheet.png') });
+    await chooseCatalogueOption(catalogue, 'SetCatalogueBackgroundPattern', 'none');
+    await expect.poll(() => backgroundStyle(app).then((style) => style.pattern)).toBe('none');
+  });
+
+  // Keep compositor-heavy pixel probes separate from the live interaction deadline.
+  for (const base of seamBases) {
+    test(`loads every pattern asset with continuous seams on ${base.css}`, async ({ page }, testInfo) => {
+      test.skip(testInfo.project.name === 'chromium-forced-colors', 'Forced-colours intentionally disables decorative background effects.');
+      const catalogue = await openBackgroundCatalogue(page);
+      for (const [pattern, width, height] of patternDimensions) {
+        const image = await catalogue.locator(`[data-background-pattern-swatch="${pattern}"]`).evaluate((element) => getComputedStyle(element).backgroundImage);
         const metrics = await renderedTileMetrics(page, image.slice(5, -2), width, height, base);
         expectContinuousTexture(metrics, `${pattern} on ${base.css}`);
         if (pattern === 'brushed-metal') {
@@ -555,15 +631,8 @@ test.describe('authored background rendering', () => {
           ).toBeLessThanOrEqual(2);
         }
       }
-    }
-    const swatches = catalogue.locator('[data-background-pattern-swatch]');
-    await expect(swatches).toHaveCount(10);
-    const swatchImages = await swatches.evaluateAll((elements) => elements.map((element) => getComputedStyle(element).backgroundImage));
-    expect(swatchImages.slice(0, patterns.length).every((image) => image.startsWith('url('))).toBe(true);
-    await catalogue.locator('[aria-label="Texture reference"]').screenshot({ path: testInfo.outputPath('background-pattern-contact-sheet.png') });
-    await chooseCatalogueOption(catalogue, 'SetCatalogueBackgroundPattern', 'none');
-    await expect.poll(() => backgroundStyle(app).then((style) => style.pattern)).toBe('none');
-  });
+    });
+  }
 
   test('calibrates texture seams against sharp motifs, broken edges, and boundary clipping', async ({ page }, testInfo) => {
     test.skip(testInfo.project.name === 'chromium-forced-colors', 'Forced-colours intentionally disables decorative background effects.');

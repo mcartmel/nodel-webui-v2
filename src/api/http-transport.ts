@@ -1,34 +1,50 @@
 import { fetchWithConnectivity } from '../data/connectivity';
-import { boundedErrorMessage } from '../utils/errors';
+import { boundedErrorMessage, MAX_ACTION_ERROR_DETAIL } from '../utils/errors';
 import { DEFAULT_REQUEST_TIMEOUT_MS, runWithDeadline } from './request';
 
 export async function responseError(response: Response) {
   const status = `${response.status}${response.statusText ? ` ${response.statusText}` : ''}`;
   let detail = '';
+  let actionText = '';
+  let rawBody = '';
+  let isJson = false;
 
   try {
-    const body = (await response.text()).trim();
-    if (body) {
+    const body = await response.text();
+    rawBody = body.slice(0, MAX_ACTION_ERROR_DETAIL);
+    const trimmedBody = body.trim();
+    if (trimmedBody) {
       try {
-        const parsed = JSON.parse(body) as unknown;
+        const parsed = JSON.parse(trimmedBody) as unknown;
+        isJson = true;
         if (typeof parsed === 'string') {
           detail = parsed;
         } else if (parsed !== null && typeof parsed === 'object') {
           const record = parsed as Record<string, unknown>;
           const value = record.message ?? record.error;
-          detail = typeof value === 'string' ? value : body;
+          detail = typeof value === 'string' ? value : trimmedBody;
         } else {
-          detail = body;
+          detail = trimmedBody;
         }
+        actionText = detail;
       } catch {
-        detail = body;
+        detail = trimmedBody;
+        actionText = body;
       }
     }
   } catch {
     // Fall back to the HTTP status when the response body cannot be read.
   }
 
-  return new Error(boundedErrorMessage(detail ? new Error(detail) : null, status));
+  const error = new Error(boundedErrorMessage(detail ? new Error(detail) : null, status));
+  Object.defineProperty(error, 'detail', { value: rawBody, enumerable: false, configurable: false, writable: false });
+  Object.defineProperty(error, 'actionDetail', {
+    value: { tail: actionText.slice(-MAX_ACTION_ERROR_DETAIL), isJson },
+    enumerable: false,
+    configurable: false,
+    writable: false
+  });
+  return error;
 }
 
 export async function fetchJson(input: RequestInfo | URL, init?: RequestInit, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS): Promise<unknown> {
