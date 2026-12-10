@@ -126,25 +126,154 @@ jobs:
             build/dist-inventory.json
           if-no-files-found: error
 
-  browser-deployment:
+  browser-tests:
     needs: [quality, java-handoff]
+    name: Browser tests (${{ matrix.group }})
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 95
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: chromium-desktop
+            projectFlags: '--project=chromium-light-desktop --project=chromium-dark-desktop'
+          - group: chromium-mobile-accessibility
+            projectFlags: '--project=chromium-light-mobile --project=chromium-dark-mobile --project=chromium-forced-colors'
+          - group: firefox-webkit
+            projectFlags: '--project=firefox-light-desktop --project=webkit-light-desktop'
 
     steps:
       - name: Checkout source for test scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 3
         with:
           persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 3
         with:
           node-version-file: .nvmrc
           cache: npm
 
       - name: Pin and verify Node.js/npm, then install dependencies
         shell: bash
+        timeout-minutes: 8
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          package_manager="$(node --print "require('${GITHUB_WORKSPACE}/package.json').packageManager")"
+          npm_version="${package_manager#npm@}"
+          npm_prefix="${RUNNER_TEMP}/npm-toolchain"
+          npm install --global --prefix "$npm_prefix" "npm@${npm_version}"
+          export PATH="${npm_prefix}/bin:${PATH}"
+          printf '%s\n' "${npm_prefix}/bin" >> "$GITHUB_PATH"
+          cd "$GITHUB_WORKSPACE"
+          expected_node="$(tr -d '[:space:]' < .nvmrc)"
+          actual_node="$(node --version)"
+          actual_npm="$(npm --version)"
+          printf 'Node.js: %s (expected v%s)\nnpm: %s (expected %s)\n' "$actual_node" "$expected_node" "$actual_npm" "$npm_version"
+          test "$actual_node" = "v${expected_node}"
+          test "$actual_npm" = "$npm_version"
+          npm ci
+
+      - name: Download exact tested dist and inventory
+        id: tested-dist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 3
+        with:
+          name: tested-dist
+          path: .
+
+      - name: Download tested bundle graph for browser assertions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 3
+        with:
+          name: review-impact
+          path: build
+
+      - name: Verify release gate against downloaded dist
+        run: node scripts/verify-release-gate.mjs --icon-profile free
+        timeout-minutes: 2
+
+      - name: Verify downloaded dist inventory
+        run: npm run verify:dist -- --check --json --icon-profile free
+        timeout-minutes: 2
+
+      - name: Verify pinned browser and font environment
+        run: npm run test:browser:preflight
+        timeout-minutes: 5
+
+      - name: Generate Free icon assets for Vite preview
+        run: npm run generate:icons:free
+        timeout-minutes: 2
+
+      - name: Run assigned browser projects against exact dist
+        shell: bash
+        timeout-minutes: 45
+        run: |
+          set -o pipefail
+          mkdir -p "build/playwright/${{ matrix.group }}"
+          npm run test:browser:dist -- \
+            --workers=1 \
+            --retries=2 \
+            --global-timeout=2100000 \
+            --output=build/playwright/${{ matrix.group }}/test-results \
+          ${{ matrix.projectFlags }} 2>&1 | tee "build/playwright/${{ matrix.group }}/browser-run.log"
+
+      - name: Verify tested dist inventory after browser run
+        if: ${{ always() && steps.tested-dist.outcome == 'success' }}
+        run: npm run verify:dist -- --check --json --icon-profile free
+        timeout-minutes: 3
+
+      - name: Upload group-specific Playwright reports and traces
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 10
+        with:
+          name: playwright-${{ matrix.group }}
+          path: |
+            playwright-report/
+            build/playwright/${{ matrix.group }}/
+            .playwright-artifacts/
+            **/.playwright-artifacts*/**
+          include-hidden-files: true
+          if-no-files-found: ignore
+
+  browser-deployment:
+    needs: [quality, java-handoff, browser-tests]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+
+    steps:
+      - name: Require successful prerequisites
+        env:
+          QUALITY_RESULT: ${{ needs.quality.result }}
+          JAVA_HANDOFF_RESULT: ${{ needs.java-handoff.result }}
+          BROWSER_TESTS_RESULT: ${{ needs.browser-tests.result }}
+        run: |
+          if [[ "$QUALITY_RESULT" != success || "$JAVA_HANDOFF_RESULT" != success || "$BROWSER_TESTS_RESULT" != success ]]; then
+            printf 'Refusing deployment smoke: quality=%s java-handoff=%s browser-tests=%s\n' "$QUALITY_RESULT" "$JAVA_HANDOFF_RESULT" "$BROWSER_TESTS_RESULT"
+            exit 1
+          fi
+
+      - name: Checkout source for deployment smoke scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 3
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Pin and verify Node.js/npm, then install dependencies
+        shell: bash
+        timeout-minutes: 8
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
@@ -165,51 +294,45 @@ jobs:
 
       - name: Download exact tested dist and inventory
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 5
         with:
           name: tested-dist
           path: .
 
-      - name: Download tested bundle graph for browser assertions
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: review-impact
-          path: build
-
-      - name: Verify release gate against downloaded dist
-        run: node scripts/verify-release-gate.mjs --icon-profile free
-
-      - name: Verify downloaded dist inventory
-        run: npm run verify:dist -- --check --json --icon-profile free
-
-      - name: Verify pinned browser and font environment
-        run: npm run test:browser:preflight
-
-      - name: Generate Free icon assets for Vite preview
-        run: npm run generate:icons:free
-
-      - name: Run browser visual and accessibility tests
-        run: npm run test:browser:dist
+      - name: Verify release gate and downloaded dist inventory
+        run: |
+          node scripts/verify-release-gate.mjs --icon-profile free
+          npm run verify:dist -- --check --json --icon-profile free
+        timeout-minutes: 5
 
       - name: Create deployment smoke roots from downloaded dist
         run: |
           node scripts/deploy.mjs --target ./build/deploy-preview --icon-profile free
           node scripts/deploy.mjs --target ./build/stage11-host/custom/content --icon-profile free
+        timeout-minutes: 5
 
       - name: Smoke deployed layouts
+        id: deployment-smoke
         run: npm run test:deployment:smoke
+        timeout-minutes: 20
 
-      - name: Verify exact dist continuity
-        run: npm run verify:dist -- --check --json --icon-profile free
-
-      - name: Upload Playwright artifacts
-        if: failure()
+      - name: Upload deployment smoke failure evidence
+        if: ${{ failure() && steps.deployment-smoke.outcome == 'failure' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 8
         with:
-          name: playwright-artifacts
+          name: deployment-smoke-artifacts
           path: |
-            playwright-report/
-            test-results/
+            playwright-report/deployment-smoke/
+            test-results/deployment-smoke/
+            .playwright-artifacts/
+            **/.playwright-artifacts*/**
+          include-hidden-files: true
           if-no-files-found: ignore
+
+      - name: Verify exact dist continuity after smoke
+        run: npm run verify:dist -- --check --json --icon-profile free
+        timeout-minutes: 3
 
   java-handoff:
     name: Java handoff (${{ matrix.java-branch }})
