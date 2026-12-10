@@ -1,7 +1,7 @@
 import { flush, flushMicrotasks, waitFor } from './helpers';
 import '../src/components/nodel-node-list';
 import '../src/components/nodel-text';
-import { generateHostIconDataUri } from '../src/icons/host-identicon';
+import { getJQuery } from '../src/jsviews/jsviews-runtime';
 
 function required<T>(value: T | undefined): T {
   if (value === undefined) throw new Error('Expected test fixture value');
@@ -27,7 +27,7 @@ describe('nodel-node-list', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders the local nodes list with filtering and icons', async () => {
+  it('renders flat local node links with host count, filtering, and pagination', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === '/REST') {
@@ -47,46 +47,51 @@ describe('nodel-node-list', () => {
     await customElements.whenDefined('nodel-node-list');
 
     await waitFor(
-      () => document.querySelectorAll('nodel-node-list a.nodel-list-item').length === 2,
+      () => document.querySelectorAll('nodel-node-list a.nodel-node-list-item').length === 2,
       { attempts: 20, intervalMs: 25 }
     );
 
-    const links = document.querySelectorAll('nodel-node-list a.nodel-list-item');
-    const collection = document.querySelector('nodel-node-list ul.nodel-list.nodel-node-list-items');
+    const links = document.querySelectorAll('nodel-node-list a.nodel-node-list-item');
+    const collection = document.querySelector('nodel-node-list ul.nodel-node-list-items');
     expect(links.length).toBe(2);
     expect(collection?.children).toHaveLength(2);
     expect(Array.from(collection?.children ?? []).every((child) => child.tagName === 'LI')).toBe(true);
-    expect(collection?.querySelectorAll('.nodel-list-item-affordance[data-icon="chevron-right"]')).toHaveLength(2);
-    expect(collection?.querySelectorAll('.nodel-list-item-affordance[aria-hidden="true"]')).toHaveLength(2);
+    expect(collection?.classList.contains('nodel-list')).toBe(false);
+    expect(collection?.querySelector('nodel-host-icon, .nodel-list-item-affordance')).toBeNull();
     expect(required(links[0]).getAttribute('href')).toBe('/nodes/AlphaNode/');
-    expect(required(links[0]).textContent).toContain('localhost');
-    expect(required(links[0]).querySelector('nodel-host-icon img')?.getAttribute('src')).toBe(
-      generateHostIconDataUri(window.location.host)
-    );
+    expect(required(links[0]).textContent).not.toContain('localhost');
+    expect(document.querySelector('.nodel-node-list-total')?.textContent?.trim()).toBe(`2 nodes on ${window.location.host}`);
+    expect(document.querySelector('.nodel-node-list-controls')?.contains(document.querySelector('.nodel-node-list-total'))).toBe(false);
+    expect(Array.from(links).every((link) => link.textContent?.includes(window.location.host) === false)).toBe(true);
+    const component = document.querySelector('nodel-node-list') as unknown as { state: { localHost: string } };
+    getJQuery().observable(component.state).setProperty('localHost', ' on device&amp;name');
+    expect(document.querySelector('.nodel-node-list-local-host')?.textContent).toBe(' on device&amp;name');
 
     const filter = document.querySelector('.nodel-node-list-filter') as HTMLInputElement;
     expect(filter.placeholder).toBe('Filter nodes');
     expect(document.querySelector('.nodel-node-list-show')?.getAttribute('aria-label')).toBe('Rows per page');
-    expect(document.querySelector('.nodel-node-list-total')?.textContent).toContain('2 nodes');
+    expect(document.querySelector('.nodel-node-list-total')?.textContent?.trim()).toBe('2 nodes on device&amp;name');
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     filter.value = 'beta';
     filter.dispatchEvent(new Event('input', { bubbles: true }));
     expect(document.body.textContent).not.toContain('Loading...');
-    expect(document.querySelectorAll('nodel-node-list a.nodel-list-item').length).toBe(2);
+    expect(document.querySelectorAll('nodel-node-list a.nodel-node-list-item').length).toBe(2);
     await advanceFilterDebounce();
 
-    expect(document.querySelectorAll('nodel-node-list a.nodel-list-item').length).toBe(1);
+    expect(document.querySelectorAll('nodel-node-list a.nodel-node-list-item').length).toBe(1);
     expect(document.body.textContent).not.toContain('Loading...');
     expect(document.body.textContent).toContain('Beta Node');
+    const highlighted = document.querySelector('.nodel-node-list-name strong');
+    expect(highlighted?.textContent).toBe('Beta');
 
     filter.value = 'missing';
     filter.dispatchEvent(new Event('input', { bubbles: true }));
     await advanceFilterDebounce();
 
-    expect(document.querySelectorAll('nodel-node-list a.nodel-list-item')).toHaveLength(0);
-    expect(document.querySelector('nodel-node-list .nodel-list')).toBeNull();
+    expect(document.querySelectorAll('nodel-node-list a.nodel-node-list-item')).toHaveLength(0);
+    expect(document.querySelector('nodel-node-list .nodel-node-list-items')).toBeNull();
     expect(document.querySelector('.nodel-node-list-empty')?.textContent).toBe('No nodes match this filter.');
-    expect(document.querySelector('.nodel-node-list-total')?.textContent).toContain('0 nodes');
+    expect(document.querySelector('.nodel-node-list-total')?.textContent?.trim()).toBe('0 nodes on device&amp;name');
 
     document.querySelector('nodel-node-list')?.remove();
     expect(fetchMock).toHaveBeenCalled();
@@ -106,8 +111,8 @@ describe('nodel-node-list', () => {
     await waitFor(() => document.querySelector('.nodel-node-list-empty') !== null);
 
     expect(document.querySelector('.nodel-node-list-empty')?.textContent).toBe('No nodes available.');
-    expect(document.querySelector('nodel-node-list .nodel-list')).toBeNull();
-    expect(document.querySelector('.nodel-node-list-total')?.textContent).toContain('0 nodes');
+    expect(document.querySelector('nodel-node-list .nodel-node-list-items')).toBeNull();
+    expect(document.querySelector('.nodel-node-list-total')?.textContent?.trim()).toBe(`0 nodes on ${window.location.host}`);
     expect(document.body.textContent).not.toContain('Loading...');
   });
 
@@ -124,12 +129,18 @@ describe('nodel-node-list', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     document.body.innerHTML = '<nodel-node-list scope="local" poll-interval="999999"></nodel-node-list>';
-    await waitFor(() => Boolean(document.querySelector('nodel-node-list a.nodel-list-item')));
+    await waitFor(() => Boolean(document.querySelector('nodel-node-list a.nodel-node-list-item')));
 
-    const node = document.querySelector<HTMLAnchorElement>('nodel-node-list a.nodel-list-item')!;
+    const node = document.querySelector<HTMLAnchorElement>('nodel-node-list a.nodel-node-list-item')!;
     expect(node.textContent).toContain('Node');
     expect(node.getAttribute('href')).toBeNull();
     expect(node.getAttribute('aria-disabled')).toBe('true');
+    expect(node.getAttribute('tabindex')).toBe('0');
+    expect(node.className).toContain('is-disabled');
+    expect(node.className).not.toContain('is-unreachable');
+    const name = node.querySelector('.nodel-node-list-name');
+    expect(name?.classList.contains('text-nodel-muted')).toBe(true);
+    expect(name?.classList.contains('underline')).toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
@@ -139,7 +150,7 @@ describe('nodel-node-list', () => {
       if (url === '/REST/nodeURLs') {
         return new Response(JSON.stringify([
           { address: 'http://alpha:8085/nodes/Alpha/', name: 'Alpha', host: 'alpha:8085' },
-          { address: 'http://beta:8085/nodes/Beta/', name: 'Beta', host: 'beta:8085' }
+          { address: 'http://beta:8085/nodes/Beta/', name: 'Alpha', host: 'beta:8085' }
         ]), { status: 200, headers: { 'Content-Type': 'application/json' } }) as never;
       }
 
@@ -161,21 +172,123 @@ describe('nodel-node-list', () => {
     await flush();
     await flush();
 
-    const items = document.querySelectorAll('nodel-node-list a.nodel-list-item');
+    const component = document.querySelector('nodel-node-list') as unknown as { state: { lst: Array<{ address: string; host: string }> } };
+    const betaRow = component.state.lst.find((row) => row.address === 'http://beta:8085/nodes/Beta/');
+    expect(betaRow).toBeDefined();
+    getJQuery().observable(betaRow!).setProperty('host', 'beta&amp;west:8085');
+
+    const items = document.querySelectorAll('nodel-node-list a.nodel-node-list-item');
     expect(items.length).toBe(2);
     expect(required(items[0]).getAttribute('href')).toBe('http://alpha:8085/nodes/Alpha/');
     expect(required(items[0]).className).not.toContain('is-unreachable');
+    expect(required(items[0]).className).not.toContain('is-disabled');
     expect(required(items[0]).getAttribute('data-reachability')).toBe('reachable');
-    expect(required(items[1]).className).toContain('is-unreachable');
     expect(required(items[1]).getAttribute('data-reachability')).toBe('unreachable');
-    expect(document.querySelectorAll('nodel-node-list .nodel-list > li')).toHaveLength(2);
-    expect(document.querySelectorAll('nodel-node-list .nodel-list-item-affordance[data-icon="chevron-right"]')).toHaveLength(2);
-    expect(required(items[0]).querySelector('nodel-host-icon img')?.getAttribute('src')).toContain('data:image/svg+xml;base64,');
-    expect(required(items[1]).querySelector('nodel-host-icon img')?.getAttribute('src')).toContain('data:image/svg+xml;base64,');
+    expect(required(items[1]).className).toContain('is-unreachable');
+    expect(required(items[1]).className).not.toContain('is-disabled');
+    expect(document.querySelectorAll('nodel-node-list .nodel-node-list-items > li')).toHaveLength(2);
+    expect(required(items[0]).querySelector('.nodel-node-list-name')?.textContent?.trim()).toBe('Alpha');
+    expect(required(items[1]).querySelector('.nodel-node-list-name')?.textContent?.trim()).toBe('Alpha');
+    expect(required(items[0]).querySelector('.nodel-node-list-host')?.textContent).toBe('alpha:8085');
+    expect(required(items[1]).querySelector('.nodel-node-list-host')?.textContent).toBe('beta&amp;west:8085');
+    expect(document.querySelectorAll('nodel-node-list nodel-host-icon[aria-hidden="true"] img[alt=""]')).toHaveLength(2);
+    expect(required(items[0]).querySelector('.nodel-node-list-reachability')).toBeNull();
+    const indicator = required(items[1]).querySelector('.nodel-node-list-reachability');
+    expect(indicator?.textContent).toBe('');
+    expect(indicator?.getAttribute('aria-label')).toBe('Unreachable');
+    expect(indicator?.querySelector('svg[data-icon="link-slash"]')).not.toBeNull();
+    expect(document.querySelector('.nodel-node-list-total')?.textContent?.trim()).toBe('2 nodes');
 
     document.querySelector('nodel-node-list')?.remove();
     expect(fetchMock).toHaveBeenCalled();
     expect(fetchMock).toHaveBeenCalledWith(new URL('http://alpha:8085/REST'), expect.objectContaining({ mode: 'no-cors' }));
+  });
+
+  it('reconciles duplicate identities and changed endpoints without applying superseded host results', async () => {
+    const endpoint = 'http://shared:8085/nodes/Main/';
+    const entry = (name: string, node: string, address = endpoint, host = 'shared:8085') => ({ name, node, address, host });
+    const alpha = entry('Alpha', 'A');
+    const beta = entry('Beta', 'B');
+    const stable = entry('Stable', 'C', 'http://stable:8085/nodes/Stable/', 'stable:8085');
+    const removed = entry('Removed', 'D', 'http://shared:8085/nodes/Removed/');
+    const added = entry('Added', 'E', 'http://shared:8085/nodes/Added/');
+    const pending = new Map<string, Array<{ finish(status: number): void; signal: AbortSignal }>>();
+    let nextDiscovery!: (rows: object[]) => void;
+    let searches = 0;
+    const snapshot = (rows: object[]) => new Response(JSON.stringify(rows), { headers: { 'Content-Type': 'application/json' } });
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/REST/nodeURLs') {
+        if (++searches === 1) return Promise.resolve(snapshot([alpha, beta, stable, removed]));
+        return new Promise<Response>((resolve) => { nextDiscovery = (rows) => resolve(snapshot(rows)); });
+      }
+      const host = new URL(String(input)).host;
+      const probes = pending.get(host) ?? [];
+      pending.set(host, probes);
+      return new Promise<Response>((resolve) => {
+        probes.push({ finish: (status) => resolve(new Response('', { status })), signal: init!.signal! });
+      });
+    }));
+
+    document.body.innerHTML = '<nodel-node-list scope="network" poll-interval="999999"></nodel-node-list>';
+    const list = document.querySelector('nodel-node-list')!;
+    const anchors = () => Array.from(list.querySelectorAll<HTMLAnchorElement>('.nodel-node-list-item'));
+    const models = () => [...(list as unknown as { state: { lst: object[] } }).state.lst];
+    const probes = (host: string) => pending.get(host) ?? [];
+    const status = (anchor: HTMLAnchorElement) => anchor.dataset.reachability;
+    await waitFor(() => pending.size === 2);
+    probes('stable:8085')[0]!.finish(503);
+    const initialModels = models();
+    const [alphaLink, betaLink, stableLink, removedLink] = anchors();
+    await waitFor(() => status(stableLink!) === 'unreachable');
+    stableLink!.focus();
+    const stableIcon = stableLink!.querySelector('img');
+
+    // A new source starts without data, yet refreshing the same scope keeps results mounted.
+    list.setAttribute('poll-interval', '999998');
+    await waitFor(() => searches === 2);
+    expect(anchors()).toEqual([alphaLink, betaLink, stableLink, removedLink]);
+    expect(document.activeElement).toBe(stableLink);
+    expect(list.textContent).not.toContain('Loading nodes...');
+    nextDiscovery([beta, { ...alpha, name: 'Alpha edited', host: 'SHARED:8085', node: 'Z' }, stable, added]);
+    await waitFor(() => probes('shared:8085').length === 2 && probes('stable:8085').length === 2);
+
+    expect(models().map((model) => (model as {name: string}).name)).toEqual(['Beta', 'Stable', 'Added', 'Alpha edited']);
+    const [currentBeta, currentStable, addedLink, currentAlpha] = anchors();
+    expect(anchors().map((anchor) => anchor.querySelector('.nodel-node-list-name')?.textContent)).toEqual(['Beta', 'Stable', 'Added', 'Alpha edited']);
+    expect(currentBeta).toBe(betaLink);
+    expect(currentAlpha).toBe(alphaLink);
+    expect(currentStable).toBe(stableLink);
+    expect(models()[0]).toBe(initialModels[1]);
+    expect(models()[1]).toBe(initialModels[2]);
+    expect(models()[3]).toBe(initialModels[0]);
+    expect(removedLink?.isConnected).toBe(false);
+    expect(addedLink).not.toBe(removedLink);
+    expect(document.activeElement).toBe(stableLink);
+    expect(stableLink?.querySelector('img')).toBe(stableIcon);
+    expect(currentAlpha?.textContent).toContain('Alpha edited');
+    expect(anchors().map(status)).toEqual(['unknown', 'unreachable', 'unknown', 'unknown']);
+
+    const old = probes('shared:8085')[0]!;
+    expect(old.signal.aborted).toBe(true);
+    old.finish(503);
+    await flush();
+    expect(anchors().map(status)).toEqual(['unknown', 'unreachable', 'unknown', 'unknown']);
+
+    probes('shared:8085')[1]!.finish(503);
+    await waitFor(() => status(addedLink!) === 'unreachable');
+    expect(anchors().map(status)).toEqual(['unreachable', 'unreachable', 'unreachable', 'unreachable']);
+    expect(probes('shared:8085')).toHaveLength(2);
+    expect(anchors()[0]).toBe(betaLink);
+    expect(anchors()[2]).toBe(addedLink);
+    expect(document.activeElement).toBe(stableLink);
+
+    stableLink!.focus();
+    list.setAttribute('poll-interval', '999997');
+    await waitFor(() => searches === 3);
+    nextDiscovery([beta, added]);
+    await waitFor(() => anchors().length === 2);
+    expect(stableLink?.isConnected).toBe(false);
+    expect(document.activeElement).toBe(document.body);
   });
 
   it('displays scoped IPv6 discovery entries without navigation or reachability probes', async () => {
@@ -193,12 +306,12 @@ describe('nodel-node-list', () => {
 
     document.body.innerHTML = '<nodel-node-list scope="network" poll-interval="999999"></nodel-node-list>';
     await customElements.whenDefined('nodel-node-list');
-    await waitFor(() => document.querySelectorAll('nodel-node-list a.nodel-list-item').length === 2);
+    await waitFor(() => document.querySelectorAll('nodel-node-list a.nodel-node-list-item').length === 2);
 
-    const scoped = Array.from(document.querySelectorAll<HTMLAnchorElement>('nodel-node-list a.nodel-list-item')).find((item) => item.textContent?.includes('Scoped'))!;
+    const scoped = Array.from(document.querySelectorAll<HTMLAnchorElement>('nodel-node-list a.nodel-node-list-item')).find((item) => item.textContent?.includes('Scoped'))!;
     expect(scoped.getAttribute('href')).toBeNull();
     expect(scoped.getAttribute('aria-disabled')).toBe('true');
-    expect(scoped.textContent).toContain('fe80::1%EtherNet0:8085');
+    expect(scoped.querySelector('.nodel-node-list-host')?.textContent).toContain('fe80::1%EtherNet0:8085');
     expect(fetchSpy.mock.calls.map(([input]) => String(input)).join('\n')).not.toContain('EtherNet0');
   });
 
@@ -211,10 +324,10 @@ describe('nodel-node-list', () => {
     }) as unknown as typeof fetch);
     document.body.innerHTML = '<nodel-node-list scope="network" poll-interval="999999"></nodel-node-list>';
     await customElements.whenDefined('nodel-node-list');
-    await waitFor(() => Boolean(document.querySelector('nodel-node-list a.nodel-list-item')));
+    await waitFor(() => Boolean(document.querySelector('nodel-node-list a.nodel-node-list-item')));
 
-    const scoped = document.querySelector<HTMLAnchorElement>('nodel-node-list a.nodel-list-item')!;
-    expect(scoped.textContent).toContain('fe80::1%EtherNet0:8085');
+    const scoped = document.querySelector<HTMLAnchorElement>('nodel-node-list a.nodel-node-list-item')!;
+    expect(scoped.querySelector('.nodel-node-list-host')?.textContent).toContain('fe80::1%EtherNet0:8085');
     expect(scoped.getAttribute('href')).toBeNull();
   });
 
@@ -260,7 +373,7 @@ describe('nodel-node-list', () => {
     vi.stubGlobal('fetch', fetchMock);
     document.body.innerHTML = '<nodel-node-list scope="network" poll-interval="999999" page-size="10"></nodel-node-list>';
     await customElements.whenDefined('nodel-node-list');
-    await waitFor(() => document.querySelectorAll('nodel-node-list a.nodel-list-item').length === 10);
+    await waitFor(() => document.querySelectorAll('nodel-node-list a.nodel-node-list-item').length === 10);
 
     expect(visibleProbeCompletions).toBe(10);
     expect(backgroundStartedBeforeVisibleComplete).toBe(false);
@@ -315,7 +428,7 @@ describe('nodel-node-list', () => {
     expect(document.body.textContent).toContain('new 0');
 
     expect(abortedSignals.every((signal) => signal.aborted)).toBe(true);
-    expect(document.querySelector('nodel-node-list a.nodel-list-item')?.getAttribute('data-reachability')).toBe('unknown');
+    expect(document.querySelector('nodel-node-list a.nodel-node-list-item')?.getAttribute('data-reachability')).toBe('unknown');
     expect(pending.size).toBe(4);
     expect(maxActiveProbes).toBe(4);
 
@@ -377,7 +490,7 @@ describe('nodel-node-list', () => {
 
     expect(probeCalls).toHaveLength(callsWhileHidden);
     expect(applyRows).not.toHaveBeenCalled();
-    expect(list.querySelector('a.nodel-list-item')?.getAttribute('data-reachability')).toBe('reachable');
+    expect(list.querySelector('a.nodel-node-list-item')?.getAttribute('data-reachability')).toBe('reachable');
 
     document.querySelector('nodel-page')?.removeAttribute('hidden');
     await waitFor(() => discoveries === 2);
@@ -488,6 +601,8 @@ describe('nodel-node-list', () => {
 
     list.setAttribute('scope', 'local');
     await waitFor(() => list.textContent?.includes('Current') === true);
+    expect((list as unknown as { state: { localHost: string } }).state.localHost).toBe(` on ${window.location.host}`);
+    expect(list.querySelector('.nodel-node-list-total')?.textContent?.trim()).toBe(`1 node on ${window.location.host}`);
     resolveProbe();
     await flush();
     await flush();
@@ -496,6 +611,8 @@ describe('nodel-node-list', () => {
 
     list.setAttribute('scope', 'network');
     await waitFor(() => probeSignal?.aborted === false);
+    await waitFor(() => list.querySelector('.nodel-node-list-total')?.textContent?.trim() === '1 node');
+    await waitFor(() => list.querySelector('.nodel-node-list-host')?.textContent === 'stale:8085');
     list.remove();
     expect(probeSignal?.aborted).toBe(true);
   });
@@ -636,7 +753,7 @@ describe('nodel-node-list', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('keeps the load-more action outside the grouped list surface', async () => {
+  it('loads more rows only after clicking the separate pagination action', async () => {
     const nodes = Object.fromEntries(
       Array.from({ length: 11 }, (_, index) => [`node-${index}`, { name: `Node ${index}` }])
     );
@@ -649,12 +766,15 @@ describe('nodel-node-list', () => {
 
     document.body.innerHTML = '<nodel-node-list scope="local" poll-interval="999999" page-size="10"></nodel-node-list>';
     await customElements.whenDefined('nodel-node-list');
-    await waitFor(() => document.querySelectorAll('nodel-node-list .nodel-list > li').length === 10);
+    await waitFor(() => document.querySelectorAll('nodel-node-list .nodel-node-list-items > li').length === 10);
 
-    const collection = document.querySelector('nodel-node-list .nodel-list');
+    const collection = document.querySelector('nodel-node-list .nodel-node-list-items');
     const loadMore = document.querySelector<HTMLButtonElement>('.nodel-node-list-more');
     expect(loadMore).not.toBeNull();
     expect(collection?.contains(loadMore)).toBe(false);
+    loadMore!.click();
+    await waitFor(() => document.querySelectorAll('nodel-node-list .nodel-node-list-items > li').length === 11, { attempts: 30, intervalMs: 20 });
+    expect(document.querySelector('.nodel-node-list-more')).toBeNull();
   });
 
   it('caps retained node-list rows before pagination', async () => {
@@ -670,9 +790,9 @@ describe('nodel-node-list', () => {
 
     document.body.innerHTML = '<nodel-node-list scope="local" poll-interval="999999" page-size="10"></nodel-node-list>';
     await customElements.whenDefined('nodel-node-list');
-    await waitFor(() => document.querySelectorAll('nodel-node-list .nodel-list > li').length === 10);
+    await waitFor(() => document.querySelectorAll('nodel-node-list .nodel-node-list-items > li').length === 10);
 
-    expect(document.querySelectorAll('nodel-node-list .nodel-list > li')).toHaveLength(10);
+    expect(document.querySelectorAll('nodel-node-list .nodel-node-list-items > li')).toHaveLength(10);
     expect(document.querySelector('.nodel-node-list-total')?.textContent).toContain('1000 nodes');
     expect(document.querySelector('.nodel-node-list-more')).not.toBeNull();
   });
@@ -734,7 +854,7 @@ describe('nodel-node-list', () => {
     document.querySelector('nodel-page')?.removeAttribute('hidden');
 
     await waitFor(
-      () => document.querySelectorAll('nodel-node-list a.nodel-list-item').length === 1,
+      () => document.querySelectorAll('nodel-node-list a.nodel-node-list-item').length === 1,
       { attempts: 20, intervalMs: 25 }
     );
 
