@@ -100,8 +100,8 @@ const template = `
           {{/if}}
         </div>
 
-        <div class="flex items-center justify-between gap-3">
-          <div class="min-w-0 flex-1">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="w-24 min-w-0 grow break-words">
             {^{if error}}
               <div class="nodel-add-node-error nodel-alert nodel-alert-danger nodel-alert-sm" role="alert">{^{>error}}</div>
               {^{if createdUrl}}
@@ -131,8 +131,8 @@ const template = `
               {{/if}}
             {{/if}}
           </div>
-          <div class="flex items-center gap-2">
-            <button type="button" class="nodel-add-node-cancel nodel-button">{^{if submitting}}Cancel operation{{else}}Cancel{{/if}}</button>
+          <div class="flex min-w-0 flex-wrap items-center gap-2">
+            <button type="button" class="nodel-add-node-cancel nodel-button max-w-full"><span class="min-w-0 break-words">{^{if submitting}}Cancel operation{{else}}Cancel{{/if}}</span></button>
             <button type="submit" class="nodel-button nodel-button-primary" data-link="disabled{:submitting}">Add</button>
           </div>
         </div>
