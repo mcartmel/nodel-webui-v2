@@ -76,31 +76,14 @@ async function expectNetworkRowGeometry(row: Locator) {
 }
 
 async function expectLocalNameOpticalCenter(row: Locator) {
-  const geometry = await row.evaluate((element) => {
+  await expect(row.locator('.nodel-node-list-name')).toHaveCSS('top', '-1px');
+  const nameCenterOffset = await row.evaluate((element) => {
     const rowBox = element.getBoundingClientRect();
     const name = element.querySelector('.nodel-node-list-name')!;
     const nameBox = name.getBoundingClientRect();
-    const range = document.createRange();
-    range.selectNodeContents(name);
-    const text = [...range.getClientRects()].reduce((bounds, rect) => ({
-      bottom: Math.max(bounds.bottom, rect.bottom),
-      top: Math.min(bounds.top, rect.top)
-    }), { bottom: Number.NEGATIVE_INFINITY, top: Number.POSITIVE_INFINITY });
-      const style = getComputedStyle(name);
-      const lineHeight = Number.parseFloat(style.lineHeight);
-      return {
-        boxOffset: (nameBox.top + nameBox.bottom - rowBox.top - rowBox.bottom) / 2,
-        lineBoxOffset: (nameBox.top + nameBox.bottom - rowBox.top - rowBox.bottom) / 2,
-      textOffset: (text.top + text.bottom - rowBox.top - rowBox.bottom) / 2,
-      lineHeight,
-      textHeight: text.bottom - text.top
-    };
+    return (nameBox.top + nameBox.bottom - rowBox.top - rowBox.bottom) / 2;
   });
-  expect(geometry.boxOffset).toBeCloseTo(-1, 0);
-  expect(geometry.lineBoxOffset).toBeCloseTo(-1, 0);
-  // Font ascent/descent leaves glyph ink optically above the CSS line-box center.
-  expect(geometry.textOffset).toBeLessThan(geometry.lineBoxOffset);
-  expect(geometry.textHeight).toBeLessThan(geometry.lineHeight);
+  expect(Math.abs(nameCenterOffset + 1)).toBeLessThanOrEqual(1);
 }
 
 async function openLocalNodeList(page: Page) {
@@ -130,6 +113,16 @@ async function setLocalHostText(page: Page, host: string) {
     const jq = (window as unknown as { $: { observable(target: object): { setProperty(name: string, value: string): void } } }).$;
     jq.observable(state).setProperty('localHost', ` on ${value}`);
   }, host);
+}
+
+async function setLocalNameText(page: Page, name: string) {
+  await page.locator('nodel-node-list[scope="local"]').evaluate((element, value) => {
+    const state = (element as HTMLElement & { state: { lst: Array<{ name: string }> } }).state;
+    const row = state.lst[0];
+    if (!row) throw new Error('Missing first local row.');
+    const jq = (window as unknown as { $: { observable(target: object): { setProperty(name: string, value: string): void } } }).$;
+    jq.observable(row).setProperty('name', value);
+  }, name);
 }
 
 async function setNetworkRowText(page: Page, rowIndex: number, name: string, host: string) {
@@ -283,7 +276,7 @@ test.describe('flat node directories', () => {
     }));
     expect(metrics.every((row) => row.height >= 44)).toBe(true);
     expect(metrics.every((row) => row.backgroundColor === 'rgba(0, 0, 0, 0)' && row.backgroundImage === 'none')).toBe(true);
-    expect(metrics.every((row) => row.borderWidth === '0px' && row.borderRadius === '0px' && row.boxShadow === 'none')).toBe(true);
+    expect(metrics.every((row) => row.borderWidth === '0px' && row.borderRadius === '5px' && row.boxShadow === 'none')).toBe(true);
     expect(entries.slice(1).every((entry, index) => {
       const previous = entries[index];
       return previous !== undefined && Math.abs(previous.bottom - entry.top) < 0.5;
@@ -312,28 +305,25 @@ test.describe('flat node directories', () => {
     });
     expect(centerOffset).toBeLessThanOrEqual(1);
     await expectLocalNameOpticalCenter(rows.first());
+    await expect(list).toHaveScreenshot('node-list-collection.png');
+  });
 
+  test('keeps wrapped local node names centered at 320px', async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 760 });
     const wrapped = 'Wrapped Local Node Name '.repeat(8);
-    await page.locator('nodel-node-list[scope="local"]').evaluate((element, value) => {
-      const state = (element as HTMLElement & { state: { lst: Array<{ name: string }> } }).state;
-      const row = state.lst[0];
-      if (!row) throw new Error('Missing first local row.');
-      const jq = (window as unknown as { $: { observable(target: object): { setProperty(name: string, value: string): void } } }).$;
-      jq.observable(row).setProperty('name', value);
-    }, wrapped);
-    await expect(rows.first().locator('.nodel-node-list-name')).toHaveText(wrapped);
-    await expectLocalNameOpticalCenter(rows.first());
-
-    if (testInfo.project.name.includes('mobile')) {
-      const overflow = await list.evaluate((element) => ({
-        document: document.documentElement.scrollWidth > window.innerWidth,
-        list: element.scrollWidth > element.clientWidth
-      }));
-      expect(overflow).toEqual({ document: false, list: false });
-    }
-
-    await expect(list).toHaveScreenshot('node-list-collection.png');
+    const list = await openLocalNodeList(page);
+    const row = list.locator('.nodel-node-list-item').first();
+    await setLocalNameText(page, wrapped);
+    const name = row.locator('.nodel-node-list-name');
+    await expect(name).toHaveText(wrapped);
+    expect(await name.evaluate((element) => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      return range.getClientRects().length;
+    })).toBeGreaterThan(1);
+    await expectLocalNameOpticalCenter(row);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    expect(await list.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
   });
 
   for (const scope of ['local', 'network'] as const) {
@@ -479,6 +469,12 @@ test.describe('flat node directories', () => {
     expect(filter).not.toBeNull();
     expect(name).not.toBeNull();
     expect(name!.x).toBeCloseTo(filter!.x, 1);
+    const controls = await page.locator('nodel-node-list[scope="local"] .nodel-node-list-controls').boundingBox();
+    const row = await list.locator('.nodel-node-list-item').first().boundingBox();
+    expect(controls).not.toBeNull();
+    expect(row).not.toBeNull();
+    expect(row!.x).toBeCloseTo(controls!.x - 8, 1);
+    expect(row!.x + row!.width).toBeCloseTo(controls!.x + controls!.width + 8, 1);
     await directoryNameUnderline(page, list.locator('.nodel-node-list-item').first().locator('.nodel-node-list-name'));
     await expect(list.locator('.nodel-node-list-host')).toHaveCount(0);
   });

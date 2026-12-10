@@ -23,11 +23,6 @@
     border-top: 1px solid rgb(var(--nodel-fg) / 0.15);
   }
 
-  .nodel-node-list-items {
-    width: calc(100% + 1rem);
-    margin-inline: -0.5rem;
-  }
-
   .nodel-node-list-item[href]:is(:hover, :active) {
     background: rgb(var(--nodel-fg) / 0.15);
   }
@@ -712,5 +707,11 @@
     .nodel-bindings .nodel-bindings-row {
       grid-template-columns: var(--nodel-bindings-select-column) minmax(0, 1fr);
     }
+  }
+}
+
+@layer utilities {
+  .nodel-node-list .nodel-node-list-items {
+    margin-inline: -0.5rem;
   }
 }
