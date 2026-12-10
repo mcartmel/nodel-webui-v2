@@ -144,7 +144,8 @@ const supportedTypes = new Set(['array', 'boolean', 'integer', 'null', 'number',
 const scalarTypes = new Set(['null', 'string', 'number', 'integer', 'boolean']);
 /** Java Nodel's bounded schema dialect, not generic JSON Schema. */
 const schemaDialectKeywords = new Set([
-  'type', 'title', 'desc', 'hint', 'caution', 'format', 'group', 'enum', 'properties', 'items',
+  // JSON Schema defaults are accepted as annotations only; they never seed form values.
+  'type', 'title', 'desc', 'hint', 'caution', 'format', 'group', 'enum', 'properties', 'items', 'default',
   'order', 'required', 'advanced', 'min', 'max', 'step', 'minItems', 'maxItems'
 ]);
 const valueSchemaKeywords = new Set(['type', 'enum', 'properties', 'items', 'min', 'max', 'step', 'minItems', 'maxItems']);
