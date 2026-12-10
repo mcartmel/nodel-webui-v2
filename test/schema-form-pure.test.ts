@@ -87,6 +87,26 @@ describe('schema form pure layers', () => {
     expect(createSchemaForm({ title: 'Not a type', min: 1 }).unsupported).toBe(true);
   });
 
+  it('accepts default as annotation only across nested schema positions', () => {
+    const schema = decodeSchema({
+      type: 'object',
+      default: { ignored: true },
+      properties: {
+        text: { type: 'string', default: 'ignored' },
+        nested: { type: 'object', properties: { count: { type: 'integer', default: 5 } } },
+        list: { type: 'array', items: { type: 'string', default: 'ignored' } },
+        nullable: { type: [{ type: 'string', default: 'ignored' }, { type: 'null' }] },
+        untyped: { default: [false, null] }
+      }
+    }, 'GET REST/params/schema');
+    const form = createSchemaForm(schema);
+
+    expect(form.unsupported).toBe(false);
+    expect(field(form, 'untyped').kind).toBe('json');
+    hydrateSchemaFormModel(form, {});
+    expect(serializeSchemaFormModel(form)).toEqual({});
+  });
+
   it('round-trips presence-distinct supported values and unknown nested properties', () => {
     const schema = {
       type: 'object' as const,

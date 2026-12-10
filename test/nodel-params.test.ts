@@ -119,6 +119,32 @@ describe('nodel-params', () => {
     expect(document.querySelector<HTMLInputElement>('[data-schema-field-input]')?.placeholder).toBe('9999');
   });
 
+  it('edits stored values without saving defaults for omitted parameters', async () => {
+    paramsMock.getNodeParamsSchema.mockResolvedValue({
+      type: 'object',
+      properties: {
+        name: { type: 'string', default: 'schema value' },
+        omitted: { type: 'integer', default: 42 }
+      }
+    });
+    paramsMock.getNodeParams.mockResolvedValue({ name: 'stored value' });
+
+    await mountParams();
+
+    const name = required(document.querySelector<HTMLInputElement>('input[type="text"][data-schema-field-input]') ?? undefined);
+    expect(name.value).toBe('stored value');
+    expect(name.disabled).toBe(false);
+    expect(document.body.textContent).not.toContain('This form cannot be edited');
+    await setInputValue(name, 'edited value');
+    submitForm();
+    await waitFor(() => paramsMock.saveNodeParams.mock.calls.length === 1);
+
+    expect(paramsMock.saveNodeParams).toHaveBeenCalledWith(
+      { name: 'edited value' },
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    );
+  });
+
   it('loads schema and params, hydrates values, and saves raw parameter payloads', async () => {
     paramsMock.getNodeParamsSchema.mockResolvedValue({
       type: 'object',
