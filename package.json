@@ -99,7 +99,7 @@
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",
     "@eslint/js": "^9.39.5",
-    "@lezer/markdown": "1.8.1",
+    "@lezer/markdown": "1.8.3",
     "@playwright/test": "^1.65.1",
     "@types/jquery": "^3.5.33",
     "@types/node": "^24.19.4",
