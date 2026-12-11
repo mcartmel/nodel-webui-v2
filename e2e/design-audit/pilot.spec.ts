@@ -56,17 +56,23 @@ test('pilot — node list records rendered design evidence', async ({ page }, te
   page.on('request', (request) => requests.push(request.url()));
   await routeNodeList(page);
   await page.goto('/nodes.html#Locals', { waitUntil: 'domcontentloaded' });
-  const list = page.locator('nodel-node-list[scope="local"] .nodel-list.nodel-node-list-items');
+  const list = page.locator('nodel-node-list[scope="local"] .nodel-node-list-items');
   await expect(list).toBeVisible();
-  await expect(list.locator(':scope > li > a.nodel-list-item')).toHaveCount(2);
+  await expect(list.locator(':scope > li > a.nodel-node-list-item')).toHaveCount(2);
+  await expect(list.locator(':scope > li > a.nodel-list-item, .nodel-list')).toHaveCount(0);
+  await expect(list.locator('nodel-host-icon, .nodel-node-list-host')).toHaveCount(0);
+  await expect(page.locator('nodel-node-list[scope="local"] .nodel-node-list-controls + .nodel-node-list-total')).toContainText(`on ${new URL(page.url()).host}`);
   await expect(page.locator('nodel-app')).toHaveAttribute('data-nodel-app', 'true');
   const records = await report(page, testInfo, 'node-list', {
-    caseId: 'DA-PILOT-NODE-LIST', task: 'Inspect the populated local node list in the frozen build.',
+    caseId: 'DA-PILOT-NODE-LIST', task: 'Inspect the populated flat local directory.',
     reset: 'Open /nodes.html#Locals; routes serve a deterministic local REST node map.',
     source: 'calibrated',
     expected: 'Two fixture rows render in the local list with ready application shell.'
-  });
-  expect(records.length).toBeGreaterThan(0);
+  }, ['nodel-node-list[scope="local"] .nodel-node-list-items > li > .nodel-node-list-item']);
+  const rowRecords = new Set(records
+    .filter((record) => record.selector.includes('nodel-node-list') && /li:nth-of-type\(\d+\) > a:nth-of-type\(1\)$/.test(record.selector))
+    .map((record) => record.selector));
+  expect(rowRecords.size).toBe(2);
   expect(requests.every((url) => !/https?:\/\/(?!127\.0\.0\.1:4173)/.test(url))).toBe(true);
   await testInfo.attach('node-list.png', { body: await page.screenshot({ fullPage: true }), contentType: 'image/png' });
 });

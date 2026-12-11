@@ -213,7 +213,7 @@ Prefer semantic state classes over raw visual utility classes when state or publ
 
 Semantic button sizing is touch-first: native `.nodel-button` controls use a 44px standard minimum height, and `.nodel-button-compact` is the intentional 36px dense-context exception. The `nodel-button` custom element defaults to a 56px touch minimum and exposes the same ladder explicitly with `size="sm"` at 36px, `size="md"` at 44px, and `size="lg"` at 56px. Use compact sizing only when the surrounding dense layout requires it, not as the default for touch controls.
 
-The default styling is touch-first: interactive controls communicate tappability in their resting state and use pressed states instead of depending on hover. For dense navigation, combine a visible trailing affordance with the grouped list structure so the collection has one bordered boundary and each row retains a clear touch target. Use `.nodel-card`, `nodel-text surface="card"`, `nodel-readout`, or other read-only components for non-interactive display. Avoid using inert buttons as passive status cards unless custom scripting will make them genuinely interactive.
+The default styling is touch-first: interactive controls communicate tappability in their resting state and use pressed states instead of depending on hover. For dense navigation, combine a visible trailing affordance with the grouped list structure so the collection has one bordered boundary and each row retains a clear touch target. Core local and network node directories are the intentional exception: they are flat on the page canvas with persistent underlined names, no trailing navigation chevron, and a full-width target of at least 44px. Use `.nodel-card`, `nodel-text surface="card"`, `nodel-readout`, or other read-only components for non-interactive display. Avoid using inert buttons as passive status cards unless custom scripting will make them genuinely interactive.
 
 One-off Tailwind utilities are appropriate for layout and component-specific structure, such as `flex`, `grid`, `gap-3`, `w-full`, `min-w-0`, `text-nodel-muted`, `bg-nodel-surface`, or responsive column classes.
 
@@ -1466,8 +1466,12 @@ Behavior:
 - Network scope reads `/REST/nodeURLs`.
 - Filters are live and case-insensitive.
 - Query-prefilled filters are URL-decoded once; later manual edits are not overwritten by polling or unrelated attribute changes.
-- Node icons use the familiar Nodel host identicon generated from `identicon.js` and `xxhashjs`.
-- Unreachable network hosts are dimmed.
+- Both scopes show the count below the filter and page-size controls. The default local scope shows names only in its rows and includes the page host (including a non-default port) in the count. Network count text remains “N nodes”.
+- Network rows use the familiar host identicon as decoration on the left of stacked node-name and host text at every width. Long unspaced text can wrap without horizontal overflow. The identicon does not repeat the host in the accessible name.
+- The directory is flat on the page canvas, not the shared bordered `.nodel-list` surface. The full-width row target is at least 44px with vertically centered content; a single divider appears only between rows. On fine hover-capable desktop pointers, navigable names have no underline at rest and underline when any part of their row is hovered or the row receives keyboard `:focus-visible`. Touch and no-hover devices retain the resting underline. Network host/address text is never underlined, and keyboard focus keeps its visible row outline.
+- After a failed probe, the network row shows a broken-link glyph with an “Unreachable” tooltip and text alternative, including in forced colours. The decorative identicon is dimmed, while the safe URL remains clickable and text keeps readable contrast (the anchor itself is never faded). Unknown and reachable rows are unchanged. No status word is shown in the row. A non-navigable row has a muted, non-underlined name and a disabled cursor, with no link hover or pressed fill.
+- Both flat directory row targets have 8px inline breathing room around their content and use the shared 5px `rounded-control` radius for hover, focus and responding feedback. Dividers between rows remain straight; responsive long names and host labels wrap without horizontal overflow.
+- Background polls and host probes update retained rows without replacing their links, and do not clear a known probe state while a recheck is pending. Rows intentionally removed from the visible results do not retain focus or pass it to another node.
 
 ## Add Node
 

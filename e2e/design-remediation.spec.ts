@@ -217,10 +217,24 @@ async function installKeyboardNode(page: Page, failures: { bindings?: boolean; s
   return { counts, releaseAction, releaseArm, releaseParams, releaseBindings, releaseFileSave, releaseDelete };
 }
 
-async function openLocalNodeList(page: Page) {
-  await page.route('**/REST', (route) => route.fulfill({ json: { nodes: { Demo: { name: 'Demo' } } } }));
-  await page.goto('/nodes.html#Locals', { waitUntil: 'domcontentloaded' });
-  const row = page.locator('.nodel-list > li > .nodel-list-item').first();
+async function openGroupedListRow(page: Page) {
+  await page.route('**/nodel.html', async (route) => {
+    const response = await route.fetch();
+    const body = (await response.text()).replace('<head>', '<head><base href="/">');
+    await route.fulfill({ response, body });
+  });
+  await page.addInitScript(() => {
+    if (window.location.pathname === '/nodel.html') {
+      window.history.replaceState({}, '', '/nodes/GroupedListReview/');
+    }
+  });
+  await page.route('**/REST/', (route) => route.fulfill({ json: { name: 'Grouped List Review' } }));
+  await page.route('**/REST/files', (route) => route.fulfill({ json: [
+    { path: 'content/control.html' }, { path: 'content/overview.xml' }, { path: 'script.py' }
+  ] }));
+  await page.goto('/nodel.html', { waitUntil: 'domcontentloaded' });
+  await page.locator('[data-node-menu-open]').click();
+  const row = page.locator('[data-node-menu-reference-list] > li > a.nodel-list-item').first();
   await expect(row).toBeVisible();
   return row;
 }
@@ -327,7 +341,7 @@ test.describe('Unit A focus and contrast regressions', () => {
     expect(outline.color).toBe(outline.expectedColor);
     expect(outline.width).toBe('3px');
 
-    const row = await openLocalNodeList(page);
+    const row = await openGroupedListRow(page);
     const rowStart = await insertStartBefore(page, row, 'forced-list-row');
     await focusByTab(page, rowStart, row);
     outline = await focusOutline(row);
@@ -337,7 +351,7 @@ test.describe('Unit A focus and contrast regressions', () => {
 
   test('grouped list row keeps its inset ring during hover and active pointer state', async ({ page }, testInfo) => {
     test.skip(!isDesktopTheme(testInfo), 'Grouped-list inset shadow check runs in light and dark desktop Chromium.');
-    const row = await openLocalNodeList(page);
+    const row = await openGroupedListRow(page);
     const start = await insertStartBefore(page, row, 'list-hover');
     await focusByTab(page, start, row);
     const focusedShadow = await focusRing(row);

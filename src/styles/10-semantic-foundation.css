@@ -204,6 +204,11 @@
       bottom: auto;
       margin-bottom: 0;
     }
+
+    /* Single full-span directory rows have no adjacent columns to gutter. */
+    [data-row]:has(> :only-child[data-span='12'] > [data-column] > :is(nodel-node-list, nodel-add-node)) {
+      gap: 0;
+    }
   }
 
   @media (max-width: 399px) {
