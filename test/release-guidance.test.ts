@@ -428,10 +428,10 @@ describe('V1 migration and release guidance', () => {
       runtime: { name: 'node', version: '24.15.0', onFail: 'error' },
       packageManager: { name: 'npm', version: '11.12.1', onFail: 'error' }
     });
-    expect(packageJson.devDependencies['@types/node']).toBe('^24.19.2');
+    expect(packageJson.devDependencies['@types/node']).toBe('^24.19.4');
     expect(packageLock.packages[''].engines).toEqual(packageJson.engines);
-    expect(packageLock.packages[''].devDependencies['@types/node']).toBe('^24.19.2');
-    expect(packageLock.packages['node_modules/@types/node'].version).toBe('24.19.2');
+    expect(packageLock.packages[''].devDependencies['@types/node']).toBe('^24.19.4');
+    expect(packageLock.packages['node_modules/@types/node'].version).toBe('24.19.4');
     expect(npmrc).toBe('engine-strict=true');
 
     for (const [workflow, expectedNpmCiSteps] of [[buildWorkflow, 3], [releaseWorkflow, 2]] as const) {

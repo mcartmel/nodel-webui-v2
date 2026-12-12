@@ -293,8 +293,11 @@ test.describe('Unit A focus and contrast regressions', () => {
       const preset = await selectedPalettePreset(page);
       await expectContrastMode(page, true, true);
       await focusByTab(page, await insertStartBefore(page, preset, 'forced-palette'), preset);
-      const outline = await focusOutline(preset);
-      expect(outline).toMatchObject({ style: 'solid', width: '3px', color: outline.expectedColor });
+      const { expectedColor } = await focusOutline(preset);
+      // Wait for the authored 200ms outline-colour transition to settle.
+      await expect(preset).toHaveCSS('outline-color', expectedColor);
+      await expect(preset).toHaveCSS('outline-style', 'solid');
+      await expect(preset).toHaveCSS('outline-width', '3px');
     });
 
     await openCatalogue(page, 'Segmented Choices');
