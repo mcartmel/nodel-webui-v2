@@ -90,7 +90,7 @@
     "chart.js": "^4.6.2",
     "codemirror": "^6.0.2",
     "identicon.js": "^2.3.3",
-    "jquery": "^3.7.1",
+    "jquery": "^3.8.0",
     "jsviews": "^1.2.0",
     "pagedown": "^1.1.0",
     "qrcode": "^1.5.4",
@@ -99,7 +99,7 @@
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",
     "@eslint/js": "^9.39.5",
-    "@lezer/markdown": "1.8.1",
+    "@lezer/markdown": "1.8.3",
     "@playwright/test": "^1.65.1",
     "@types/jquery": "^3.5.33",
     "@types/node": "^24.19.4",
