@@ -120,6 +120,7 @@ export function renderBackground(app: HTMLElement, resolved: ReturnType<typeof r
   }
   app.dataset.backgroundActive = 'true';
   const values = [
+    // Resolve at the app through CSS, independently of the document body canvas.
     settings.color === 'theme' ? 'rgb(var(--nodel-bg))' : settings.color,
     cssBackgroundUrl(settings.image),
     patternAsset(settings.pattern) ?? 'none',

@@ -66,6 +66,56 @@ async function waitForPopulatedActivity(page: Page) {
   await expect(page.locator('nodel-log .nodel-log-row')).toHaveCount(4);
 }
 
+async function settleMobileActivityCaptureAtTop(page: Page) {
+  const layout = await page.evaluate(async () => {
+    const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    const scrollRoot = document.scrollingElement;
+    if (!scrollRoot) return null;
+
+    window.scrollTo(0, 0);
+    await document.fonts.ready;
+    await frame();
+    await frame();
+
+    const sample = () => {
+      const toolbar = document.querySelector<HTMLElement>('nodel-toolbar[data-nodel-sticky-toolbar]');
+      const activePage = document.querySelector<HTMLElement>('nodel-page[data-active-page="true"]');
+      if (!toolbar || !activePage) return null;
+      const toolbarRect = toolbar.getBoundingClientRect();
+      const pageRect = activePage.getBoundingClientRect();
+      return {
+        scrollY: window.scrollY,
+        scrollTop: scrollRoot.scrollTop,
+        toolbarTop: Math.round(toolbarRect.top * 100) / 100,
+        toolbarBottom: Math.round(toolbarRect.bottom * 100) / 100,
+        toolbarCssTop: Number.parseFloat(getComputedStyle(toolbar).top),
+        activePageTop: Math.round(pageRect.top * 100) / 100,
+        activePageHeight: Math.round(pageRect.height * 100) / 100,
+        documentHeight: scrollRoot.scrollHeight
+      };
+    };
+
+    let previous = JSON.stringify(sample());
+    let stableFrames = 0;
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      await frame();
+      const current = sample();
+      if (!current) return null;
+      const serialized = JSON.stringify(current);
+      stableFrames = serialized === previous ? stableFrames + 1 : 0;
+      if (stableFrames >= 2) return current;
+      previous = serialized;
+    }
+    return null;
+  });
+
+  expect(layout, 'mobile Activity capture layout should settle across consecutive animation frames').not.toBeNull();
+  expect(layout!.scrollY).toBe(0);
+  expect(layout!.scrollTop).toBe(0);
+  expect(layout!.toolbarTop).toBeCloseTo(layout!.toolbarCssTop, 1);
+  expect(layout!.activePageTop).toBeGreaterThanOrEqual(layout!.toolbarBottom - 1);
+}
+
 test.describe('theme acceptance captures', () => {
   test.use({ timezoneId: 'UTC' });
 
@@ -87,6 +137,9 @@ test.describe('theme acceptance captures', () => {
     await expect(page.locator('nodel-actsig details.nodel-actsig-section:not([open])')).toHaveCount(1);
     await page.evaluate(async () => { await document.fonts?.ready; });
     await page.mouse.move(0, 0);
+    if (testInfo.project.name.includes('mobile')) {
+      await settleMobileActivityCaptureAtTop(page);
+    }
     await expect.soft(page).toHaveScreenshot('activity-populated.png', { fullPage: true, maxDiffPixels: 150 });
 
     await page.locator('[data-nav-page-id="Config"]').click();

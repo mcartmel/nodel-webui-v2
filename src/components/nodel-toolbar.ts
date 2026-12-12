@@ -36,6 +36,9 @@ export class NodelToolbar extends HTMLElement {
   private hostIconNode: HTMLElement | null = null;
   private titleNode: HTMLElement | null = null;
   private actionsNode: HTMLElement | null = null;
+  private stickyMedia: MediaQueryList | null = null;
+  private stickyResizeObserver: ResizeObserver | null = null;
+  private ownedScrollPadding = '';
 
   connectedCallback() {
     this.appNode = this.closest('nodel-app');
@@ -50,6 +53,7 @@ export class NodelToolbar extends HTMLElement {
     document.addEventListener('keydown', this.handleDocumentKeydown);
     window.addEventListener('resize', this.positionOpenGroupMenu);
     window.addEventListener('scroll', this.positionOpenGroupMenu, true);
+    this.connectStickyToolbar();
     this.syncNavigationFromApp();
   }
 
@@ -63,9 +67,83 @@ export class NodelToolbar extends HTMLElement {
     document.removeEventListener('keydown', this.handleDocumentKeydown);
     window.removeEventListener('resize', this.positionOpenGroupMenu);
     window.removeEventListener('scroll', this.positionOpenGroupMenu, true);
+    this.disconnectStickyToolbar();
     this.appNode = null;
     this.appSignalTitle = null;
   }
+
+  private connectStickyToolbar() {
+    if (!this.hasAttribute('data-nodel-sticky-toolbar') || typeof window.matchMedia !== 'function') {
+      return;
+    }
+
+    this.stickyMedia = window.matchMedia('(max-width: 639px), (max-height: 480px) and (orientation: landscape)');
+    this.stickyMedia.addEventListener('change', this.updateStickyToolbarHeight);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.stickyResizeObserver = new ResizeObserver(this.updateStickyToolbarHeight);
+      this.stickyResizeObserver.observe(this, { box: 'border-box' });
+    }
+    document.addEventListener('focusin', this.keepFocusedContentVisible, true);
+    this.updateStickyToolbarHeight();
+  }
+
+  private disconnectStickyToolbar() {
+    this.stickyMedia?.removeEventListener('change', this.updateStickyToolbarHeight);
+    this.stickyResizeObserver?.disconnect();
+    document.removeEventListener('focusin', this.keepFocusedContentVisible, true);
+    this.stickyMedia = null;
+    this.stickyResizeObserver = null;
+    this.releaseStickyToolbarHeight();
+  }
+
+  private updateStickyToolbarHeight = () => {
+    if (!this.stickyMedia?.matches || !this.isConnected) {
+      this.releaseStickyToolbarHeight();
+      return;
+    }
+
+    this.ownedScrollPadding = `calc(${this.getBoundingClientRect().height}px + var(--nodel-sticky-safe-area-top, env(safe-area-inset-top, 0px)))`;
+    document.documentElement.style.setProperty('--nodel-sticky-toolbar-height', this.ownedScrollPadding);
+  };
+
+  private releaseStickyToolbarHeight() {
+    if (!this.ownedScrollPadding) {
+      return;
+    }
+    const rootStyle = document.documentElement.style;
+    if (rootStyle.getPropertyValue('--nodel-sticky-toolbar-height') === this.ownedScrollPadding) {
+      rootStyle.removeProperty('--nodel-sticky-toolbar-height');
+    }
+    this.ownedScrollPadding = '';
+  }
+
+  private keepFocusedContentVisible = (event: FocusEvent) => {
+    const target = event.target;
+    if (!(target instanceof Element) || this.contains(target)) {
+      return;
+    }
+    for (let ancestor: Element | null = target; ancestor; ancestor = ancestor.parentElement) {
+      if (getComputedStyle(ancestor).position === 'fixed') {
+        return;
+      }
+    }
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const activeElement = document.activeElement;
+        if (!this.isConnected || !this.stickyMedia?.matches || !target.isConnected || !(activeElement === target || target.contains(activeElement))) {
+          return;
+        }
+        const toolbarBottom = this.getBoundingClientRect().bottom;
+        const targetRect = target.getBoundingClientRect();
+        if (targetRect.top < toolbarBottom && targetRect.bottom > 0) {
+          const scrollRoot = document.scrollingElement;
+          if (scrollRoot) {
+            scrollRoot.scrollTop -= Math.ceil(toolbarBottom - targetRect.top);
+          }
+        }
+      });
+    });
+  };
 
   attributeChangedCallback() {
     if (this.isConnected) {

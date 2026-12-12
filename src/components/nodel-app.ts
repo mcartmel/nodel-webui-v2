@@ -54,11 +54,16 @@ function setRootTheme(theme: string) {
 }
 
 interface RestartRefreshElement extends Element {
-  refreshAfterRestart?: (context?: NodeRestartRefreshContext) => void | boolean | NodeRestartRefreshResult | Promise<void | boolean | NodeRestartRefreshResult>;
+  refreshAfterRestart?: (context?: NodeRestartRefreshContext, restart?: NodeRestartDetail) => void | boolean | NodeRestartRefreshResult | Promise<void | boolean | NodeRestartRefreshResult>;
 }
 
 interface ActivatablePage extends HTMLElement {
   activate?: () => void | Promise<void>;
+}
+
+interface ParamsRestartStatusElement extends HTMLElement {
+  cancelPendingReload?: () => void;
+  consumeRestartStatusAnnouncement?: (restart?: NodeRestartDetail) => boolean;
 }
 
 type ToastCustomEvent = CustomEvent<NodelToastDetail>;
@@ -334,16 +339,18 @@ export class NodelApp extends HTMLElement implements NodelNavigationHost {
   };
 
   private handleParamsSaved = () => {
-    this.showToast({ message: 'Parameters saved', tone: 'success' });
+    this.showToast({ message: 'Parameters saved', tone: 'success', announce: false });
   };
 
   private handleBindingsSaved = () => {
-    this.showToast({ message: 'Bindings saved', tone: 'success' });
+    this.querySelectorAll<ParamsRestartStatusElement>('nodel-params').forEach((params) => params.cancelPendingReload?.());
+    this.showToast({ message: 'Bindings saved', tone: 'success', announce: false });
   };
 
   private handleEditorFileSaved = (event: Event) => {
     const path = eventDetailValue(event, 'path');
     if (path === 'script.py') {
+      this.querySelectorAll<ParamsRestartStatusElement>('nodel-params').forEach((params) => params.cancelPendingReload?.());
       this.showScriptReloadPending();
       return;
     }
@@ -401,7 +408,7 @@ export class NodelApp extends HTMLElement implements NodelNavigationHost {
       bubbles: true,
       detail
     }));
-    void this.restartRefresh?.startManual(this.restartTargets()).then((summary) => this.completeRestartRefresh(summary));
+    void this.restartRefresh?.startManual(this.restartTargets(detail)).then((summary) => this.completeRestartRefresh(summary, detail));
   };
 
   private handleNodeRestartEvent = (event: NodeRestartEvent) => {
@@ -464,7 +471,7 @@ export class NodelApp extends HTMLElement implements NodelNavigationHost {
     });
   };
 
-  private restartTargets(): RestartRefreshTarget[] {
+  private restartTargets(restart?: NodeRestartDetail): RestartRefreshTarget[] {
     return Array.from(this.querySelectorAll<RestartRefreshElement>(
       'nodel-description,nodel-actsig,nodel-params,nodel-bindings,nodel-editor'
     ))
@@ -472,15 +479,21 @@ export class NodelApp extends HTMLElement implements NodelNavigationHost {
         label: restartRefreshLabel(element),
         refresh: (context?: NodeRestartRefreshContext) => {
           const refresh = element.refreshAfterRestart;
-          return refresh ? refresh.call(element, context) : undefined;
+          return element.localName === 'nodel-params' && restart
+            ? refresh?.call(element, context, restart)
+            : refresh?.call(element, context);
         }
       }));
   }
 
-  private completeRestartRefresh(summary: RestartRefreshSummary | null) {
-    if (!summary || (summary.expectation && !completeNodeRestartExpectation(summary.expectation.id, summary.result))) {
-      return;
-    }
+  private completeRestartRefresh(summary: RestartRefreshSummary | null, restart?: NodeRestartDetail) {
+    if (!summary) return;
+    let paramsAnnounced = false;
+    this.querySelectorAll<ParamsRestartStatusElement>('nodel-params').forEach((params) => {
+      paramsAnnounced = (params.consumeRestartStatusAnnouncement?.(restart) ?? false) || paramsAnnounced;
+    });
+    if (summary.expectation && !completeNodeRestartExpectation(summary.expectation.id, summary.result)) return;
+    const warning = summary.failed || summary.conflict || summary.dirtyPreserved || summary.diagnosticIssues;
     this.showToast({
       id: 'node-restart-refresh',
       message: summary.failed
@@ -493,8 +506,9 @@ export class NodelApp extends HTMLElement implements NodelNavigationHost {
               ? 'Node reloaded. View is up to date; diagnostics need refresh.'
               : 'Node reloaded. View is up to date.',
       detail: summary.failed ? summary.failureDetail : [summary.dirtyPreserved ? summary.result.detail : '', summary.diagnosticDetail].filter(Boolean).join(' '),
-      tone: summary.failed || summary.conflict || summary.dirtyPreserved || summary.diagnosticIssues ? 'warning' : 'success',
-      durationMs: summary.failed || summary.conflict || summary.diagnosticIssues ? 7000 : summary.dirtyPreserved ? 6000 : 3500
+      tone: warning ? 'warning' : 'success',
+      durationMs: summary.failed || summary.conflict || summary.diagnosticIssues ? 7000 : summary.dirtyPreserved ? 6000 : 3500,
+      announce: !paramsAnnounced || warning
     });
   }
 

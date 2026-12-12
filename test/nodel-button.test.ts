@@ -266,10 +266,35 @@ describe('nodel-button', () => {
 
     const button = document.querySelector('nodel-button button') as HTMLButtonElement;
     button.click();
+    expect(button.disabled).toBe(false);
+    expect(button.getAttribute('aria-disabled')).toBe('true');
     button.click();
 
     expect(actionMock.callNodeAction).toHaveBeenCalledTimes(1);
     resolveAction();
+    await flush();
+  });
+
+  it('finishes an already-started momentary release while a mixed click phase is busy', async () => {
+    let resolveArm: () => void = () => undefined;
+    actionMock.callNodeAction.mockImplementation((name) => name === 'Arm'
+      ? new Promise<void>((resolve) => { resolveArm = resolve; })
+      : Promise.resolve());
+    document.body.innerHTML = '<nodel-button actions="Arm:click; VolumeUp:press; VolumeStop:release">Volume</nodel-button>';
+    await customElements.whenDefined('nodel-button');
+    await flush();
+
+    const button = document.querySelector('nodel-button button') as HTMLButtonElement;
+    button.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+    await flush();
+    button.click();
+    expect(button.disabled).toBe(false);
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    button.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true, cancelable: true }));
+    await flush();
+
+    expect(actionMock.callNodeAction.mock.calls.map(([name]) => name)).toEqual(['VolumeUp', 'Arm', 'VolumeStop']);
+    resolveArm();
     await flush();
   });
 

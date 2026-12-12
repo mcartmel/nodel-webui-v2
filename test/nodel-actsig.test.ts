@@ -508,12 +508,18 @@ describe('nodel-actsig', () => {
     await waitFor(() => actionButton.getAttribute('aria-busy') === 'true');
 
     expect(actionButton.textContent?.trim()).toBe('Call');
-    expect(actionButton.disabled).toBe(true);
+    expect(actionButton.disabled).toBe(false);
+    expect(actionButton.getAttribute('aria-disabled')).toBe('true');
+    expect(actionForm.querySelector('fieldset')?.disabled).toBe(true);
+    submitForm(actionForm);
+    expect(actsigMock.callNodeAction).toHaveBeenCalledTimes(1);
     expect(actionForm.querySelector<SVGElement>('.nodel-actsig-form-icon svg')?.dataset.icon).toBe('spinner');
     expect(actionForm.querySelector<SVGElement>('.nodel-actsig-form-icon svg')?.classList.contains('animate-spin')).toBe(true);
 
     resolveAction();
     await waitFor(() => actionButton.getAttribute('aria-busy') === 'false');
+    expect(actionButton.getAttribute('aria-disabled')).not.toBe('true');
+    expect(actionForm.querySelector('fieldset')?.disabled).toBe(false);
     expect(actionForm.querySelector<SVGElement>('.nodel-actsig-form-icon svg')?.dataset.icon).toBe('person-running');
 
     await setCheckboxValue(document.querySelector<HTMLInputElement>('[data-actsig-override]')!, true);
@@ -527,12 +533,47 @@ describe('nodel-actsig', () => {
     await waitFor(() => signalButton.getAttribute('aria-busy') === 'true');
 
     expect(signalButton.textContent?.trim()).toBe('Emit');
-    expect(signalButton.disabled).toBe(true);
+    expect(signalButton.disabled).toBe(false);
+    expect(signalButton.getAttribute('aria-disabled')).toBe('true');
+    expect(signalForm.querySelector('fieldset')?.disabled).toBe(true);
+    submitForm(signalForm);
+    expect(actsigMock.emitNodeSignal).toHaveBeenCalledTimes(1);
     expect(signalForm.querySelector<SVGElement>('.nodel-actsig-form-icon svg')?.dataset.icon).toBe('spinner');
 
     resolveSignal();
     await waitFor(() => signalButton.getAttribute('aria-busy') === 'false');
+    expect(signalButton.getAttribute('aria-disabled')).not.toBe('true');
+    expect(signalForm.querySelector('fieldset')?.disabled).toBe(false);
     expect(signalForm.querySelector<SVGElement>('.nodel-actsig-form-icon svg')?.dataset.icon).toBe('traffic-light');
+  });
+
+  it('shows an announced concise action error with escaped collapsed details and clears after success', async () => {
+    const raw = '<img src=x onerror=boom>\nTraceback (most recent call last):\n  File "recipe.py", line 9\nValueError: bad value';
+    const transportError = Object.assign(new Error('legacy bounded traceback message'), { detail: raw });
+    actsigMock.getNodeActions.mockResolvedValue({ Run: { name: 'Run', title: 'Run', schema: null } });
+    actsigMock.callNodeAction.mockRejectedValueOnce(transportError).mockResolvedValueOnce({});
+    const component = await mountActSig();
+    const form = formByTitle('Run')!;
+    const feedback = form.querySelector<HTMLElement>('[data-actsig-feedback]')!;
+    const submit = form.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    expect(feedback.getAttribute('aria-live')).toBe('assertive');
+    expect(feedback.textContent?.trim()).toBe('');
+    expect(submit.getAttribute('aria-describedby')).toBe(feedback.id);
+
+    const errors: string[] = [];
+    component.addEventListener('nodel-actsig-error', (event) => errors.push((event as CustomEvent<{ error: string }>).detail.error));
+    submitForm(form);
+    await waitFor(() => feedback.textContent?.includes('bad value'));
+    expect(feedback.querySelector('.nodel-alert')?.textContent).toContain('bad value');
+    const details = feedback.querySelector<HTMLDetailsElement>('details')!;
+    expect(details.open).toBe(false);
+    expect(details.querySelector('pre')?.textContent).toBe(raw);
+    expect(feedback.querySelector('img')).toBeNull();
+    expect(component.innerHTML).toContain('&lt;img src=x onerror=boom&gt;');
+    expect(errors).toEqual(['legacy bounded traceback message']);
+
+    submitForm(form);
+    await waitFor(() => actsigMock.callNodeAction.mock.calls.length === 2 && feedback.textContent?.trim() === '');
   });
 
   it('pulses only the matching action or signal form for local activity', async () => {
@@ -1194,7 +1235,7 @@ describe('nodel-actsig', () => {
     const rootGroup = form.querySelector<HTMLDetailsElement>('details.nodel-schema-root-object')!;
     expect(rootGroup).not.toBeNull();
     expect(rootGroup.open).toBe(false);
-    expect(rootGroup.querySelector('summary')?.textContent?.trim()).toBe('');
+    expect(rootGroup.querySelector('summary')?.textContent?.trim()).toBe('Arguments');
     expect(form.textContent).not.toContain('Details');
     expect(form.textContent).not.toContain('arg');
 

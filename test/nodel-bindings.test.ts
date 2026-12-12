@@ -1,6 +1,6 @@
 import { flush, flushMicrotasks, waitFor } from './helpers';
 import { deferred } from './lifecycle-helpers';
-import type { NodeRestartRefreshResult } from '../src/data/node-restart-source';
+import { nodeRestartCoordinator, type NodeRestartRefreshResult } from '../src/data/node-restart-source';
 import type {
   NodelActionDefinition,
   NodelActivityLogEntry,
@@ -35,6 +35,7 @@ const bindingsMock = vi.hoisted(() => ({
   getLocalRest: vi.fn<(options?: RequestInit) => Promise<NodelLocalRestResponse>>(),
   getNodeRemoteBindings: vi.fn<(options?: RequestInit) => Promise<NodelRemoteBindings>>(),
   getNodeRemoteSchema: vi.fn<(options?: RequestInit) => Promise<NodelJsonSchema>>(),
+  getNodeRestartStatus: vi.fn(async () => ({ timestamp: '2026-01-01T00:00:00Z' })),
   getRemoteNodeActions: vi.fn<(nodeUrl: string, options?: RequestInit) => Promise<Record<string, NodelActionDefinition>>>(),
   getRemoteNodeSignals: vi.fn<(nodeUrl: string, options?: RequestInit) => Promise<Record<string, NodelSignalDefinition>>>(),
   getNodeUrlsForNode: vi.fn<(name: string, options?: RequestInit) => Promise<NodelNodeUrlEntry[]>>(),
@@ -143,6 +144,7 @@ vi.mock('../src/api/nodel-host-client', () => ({
   getLocalRest: bindingsMock.getLocalRest,
   getNodeRemoteBindings: bindingsMock.getNodeRemoteBindings,
   getNodeRemoteSchema: bindingsMock.getNodeRemoteSchema,
+  getNodeRestartStatus: bindingsMock.getNodeRestartStatus,
   getRemoteNodeActions: bindingsMock.getRemoteNodeActions,
   getRemoteNodeSignals: bindingsMock.getRemoteNodeSignals,
   saveNodeRemoteBindings: bindingsMock.saveNodeRemoteBindings,
@@ -312,6 +314,26 @@ describe('nodel-bindings', () => {
     await flush();
     expect(selectUnset.disabled).toBe(true);
     expect(rows('actions')).toHaveLength(0);
+  });
+
+  it('clears the focused persistent outcome text at four seconds without replacing the status target', async () => {
+    bindingsMock.getNodeRemoteSchema.mockResolvedValue(bindingSchema);
+    bindingsMock.getNodeRemoteBindings.mockResolvedValue({ actions: { setLevel: { node: 'Lighting', action: 'Dim' } }, events: {} });
+    await mountBindings();
+    await setInputValue(rowInputs(rowAt('actions', 0, 'set level')).target, 'SetDim');
+    vi.useFakeTimers();
+    submitForm();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const outcome = queryRequired<HTMLElement>('[data-bindings-outcome]');
+    expect(outcome.textContent).toContain('Saved');
+    outcome.focus();
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(outcome.textContent).toContain('Saved');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(outcome.textContent?.trim()).toBe('');
+    expect(document.activeElement).toBe(outcome);
+    expect(outcome.isConnected).toBe(true);
   });
 
   it('saves complete, partial, and empty rows while preserving unknown binding metadata', async () => {
@@ -550,6 +572,41 @@ describe('nodel-bindings', () => {
     await waitFor(() => document.body.textContent?.includes('Save failed'));
 
     expect(bindingsMock.saveNodeRemoteBindings).toHaveBeenCalled();
+  });
+
+  it.each(['error', 'disconnect'] as const)('releases the binding POST lease on %s', async (end) => {
+    const originalPath = window.location.href;
+    window.history.replaceState(undefined, '', '/nodes/TestBindings/nodel.html');
+    const owner = nodeRestartCoordinator.acquirePageOwner();
+    const watcher = nodeRestartCoordinator.subscribe(() => {});
+    const response = deferred<unknown>();
+    try {
+      bindingsMock.getNodeRemoteSchema.mockResolvedValue(bindingSchema);
+      bindingsMock.getNodeRemoteBindings.mockResolvedValue({ actions: { setLevel: { node: 'Lighting', action: 'Dim' } } });
+      bindingsMock.saveNodeRemoteBindings.mockReturnValueOnce(response.promise);
+      const element = await mountBindings();
+      const available = nodeRestartCoordinator.beginParamsRestartWatch();
+      expect(available).not.toBeNull();
+      available?.cancel();
+      submitForm();
+      expect(bindingsMock.saveNodeRemoteBindings).toHaveBeenCalledTimes(1);
+      expect(nodeRestartCoordinator.beginParamsRestartWatch()).toBeNull();
+
+      if (end === 'error') {
+        response.reject(new Error('Save failed'));
+        await waitFor(() => element.textContent?.includes('Save failed'));
+      } else {
+        element.remove();
+        expect(bindingsMock.saveNodeRemoteBindings.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+        // The mock intentionally ignores abort and has not settled yet.
+      }
+      expect(nodeRestartCoordinator.beginParamsRestartWatch()).not.toBeNull();
+    } finally {
+      response.resolve({});
+      watcher.dispose();
+      owner.release();
+      window.history.replaceState(undefined, '', originalPath);
+    }
   });
 
   it('reports a failed restart refresh while preserving the bindings error', async () => {

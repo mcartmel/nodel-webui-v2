@@ -81,19 +81,20 @@
     transform: translateX(1.5rem);
   }
 
-  nodel-toggle[data-state='partially-on'] .nodel-toggle-track,
-  nodel-toggle[data-state='partially-off'] .nodel-toggle-track {
+  nodel-toggle:is([data-state='partially-on'], [data-state='partially-off']) .nodel-toggle-track {
     @apply border-nodel-warning/70 bg-nodel-warningFill/80;
     background: rgb(var(--nodel-warning-fill) / 0.8);
   }
 
-  nodel-toggle[data-state='partially-on'] .nodel-toggle-thumb {
+  nodel-toggle:is([data-state='partially-on'], [data-state='partially-off']) .nodel-toggle-thumb {
     @apply bg-nodel-surfaceRaised text-nodel-warning;
+  }
+
+  nodel-toggle[data-state='partially-on'] .nodel-toggle-thumb {
     transform: translateX(1.125rem);
   }
 
   nodel-toggle[data-state='partially-off'] .nodel-toggle-thumb {
-    @apply bg-nodel-surfaceRaised text-nodel-warning;
     transform: translateX(0.375rem);
   }
 
@@ -130,8 +131,7 @@
     @apply bg-nodel-surfaceRaised;
   }
 
-  nodel-toggle[data-state='partially-on'] .nodel-toggle-state-content,
-  nodel-toggle[data-state='partially-off'] .nodel-toggle-state-content {
+  nodel-toggle:is([data-state='partially-on'], [data-state='partially-off']) .nodel-toggle-state-content {
     @apply text-nodel-warning;
   }
 
@@ -212,16 +212,14 @@
     @apply min-w-0 flex-none;
   }
 
-  .nodel-segmented > nodel-button[active] .nodel-button-touch,
-  .nodel-segmented > nodel-button[data-active='true'] .nodel-button-touch {
+  .nodel-segmented > nodel-button:is([active], [data-active='true']) .nodel-button-touch {
     @apply shadow-nodel-control;
     border-color: rgb(var(--nodel-button-tone-rgb) / 0.8);
     background: rgb(var(--nodel-button-tone-rgb) / 0.15);
     color: rgb(var(--nodel-button-tone-rgb));
   }
 
-  .nodel-segmented > nodel-button[active] .nodel-button-touch:hover:not(:disabled):not(.is-disabled),
-  .nodel-segmented > nodel-button[data-active='true'] .nodel-button-touch:hover:not(:disabled):not(.is-disabled) {
+  .nodel-segmented > nodel-button:is([active], [data-active='true']) .nodel-button-touch:hover:not(:disabled):not(.is-disabled) {
     border-color: rgb(var(--nodel-button-tone-rgb) / 0.9);
     background: rgb(var(--nodel-button-tone-rgb) / 0.2);
     color: rgb(var(--nodel-button-tone-rgb));
@@ -272,8 +270,15 @@
     @apply opacity-disabled;
   }
 
+  .nodel-select-trigger,
+  .nodel-stepper-shell,
+  .nodel-pad-shell,
+  .nodel-readout-shell,
+  .nodel-palette-shell {
+    @apply flex h-full min-h-14 w-full min-w-0 rounded-control border text-nodel-fg;
+  }
+
   .nodel-select-trigger {
-    @apply flex h-full min-h-14 w-full min-w-0 rounded-control border border-nodel-border bg-nodel-surface text-nodel-fg;
     background: var(--nodel-control-background, rgb(var(--nodel-surface)));
     border-color: var(--nodel-control-border, rgb(var(--nodel-border)));
     box-shadow: var(--nodel-shadow-control, none);
@@ -283,28 +288,18 @@
   .nodel-pad-shell,
   .nodel-readout-shell,
   .nodel-palette-shell {
-    @apply flex h-full min-h-14 w-full min-w-0 rounded-control border border-nodel-border bg-nodel-surface text-nodel-fg;
     background: transparent;
     border-color: transparent;
     box-shadow: none;
   }
 
-  nodel-select[data-tone='soft'] .nodel-select-trigger {
-    border-color: rgb(var(--nodel-touch-tone-rgb) / 0.28);
-    background: rgb(var(--nodel-touch-tone-rgb) / 0.09);
-  }
-
-  nodel-select[data-tone='outline'] .nodel-select-trigger {
-    border-width: 2px;
-    border-color: rgb(var(--nodel-touch-tone-rgb) / 0.58);
-    background: rgb(var(--nodel-touch-tone-rgb) / 0.04);
-  }
-
+  nodel-select[data-tone='soft'] .nodel-select-trigger,
   :where(nodel-stepper, nodel-pad, nodel-palette)[data-tone='soft'] :where(.nodel-stepper-button, .nodel-pad-button, .nodel-palette-custom-button, .nodel-palette-custom-input) {
     border-color: rgb(var(--nodel-touch-tone-rgb) / 0.28);
     background: rgb(var(--nodel-touch-tone-rgb) / 0.09);
   }
 
+  nodel-select[data-tone='outline'] .nodel-select-trigger,
   :where(nodel-stepper, nodel-pad, nodel-palette)[data-tone='outline'] :where(.nodel-stepper-button, .nodel-pad-button, .nodel-palette-custom-button, .nodel-palette-custom-input) {
     border-width: 2px;
     border-color: rgb(var(--nodel-touch-tone-rgb) / 0.58);
@@ -389,7 +384,7 @@
   }
 
   .nodel-select-panel nodel-button .nodel-button-touch {
-    @apply h-auto min-h-10 justify-start px-3 py-2 text-sm leading-5;
+    @apply h-auto min-h-11 justify-start px-3 py-2 text-sm leading-5;
   }
 
   .nodel-options-status {

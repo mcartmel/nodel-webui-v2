@@ -102,6 +102,48 @@ function rowByTitle(bindings: ReturnType<Page['locator']>, title: string) {
 }
 
 test.describe('bindings workbench regressions', () => {
+  test('tints only changed rows and keeps selection visually distinct', async ({ page }) => {
+    const bindings = await openConfig(page);
+    const start = rowByTitle(bindings, 'Start binding');
+    const quiet = rowByTitle(bindings, 'Quiet binding');
+    const quietSelection = quiet.getByRole('checkbox', { name: /Select Quiet binding/ });
+    const startSelection = start.getByRole('checkbox', { name: /Select Start binding/ });
+    const changed = start.getByText('Changed', { exact: true });
+    const forcedColors = await page.evaluate(() => matchMedia('(forced-colors: active)').matches);
+    await expect(start).not.toHaveClass(/is-changed/);
+    await start.locator('[data-bindings-node]').fill('EditedNode');
+    await expect(start).toHaveClass(/is-changed/);
+    await expect(changed).toBeVisible();
+    await expect(startSelection).not.toBeChecked();
+    await expect(start.getByRole('cell', { name: 'Saved binding status' })).toHaveText('Wired');
+    const changedTint = await start.evaluate((element) => getComputedStyle(element).backgroundColor);
+    const quietTint = await quiet.evaluate((element) => getComputedStyle(element).backgroundColor);
+    // Forced colours can flatten both backgrounds; text and the native checkbox convey independent states.
+    if (!forcedColors) expect(changedTint).not.toBe(quietTint);
+
+    await quietSelection.check();
+    await expect(quietSelection).toBeChecked();
+    await expect(quiet).toHaveClass(/is-selected/);
+    await expect(quiet).not.toHaveClass(/is-changed/);
+    await expect(quiet.getByText('Changed', { exact: true })).toHaveCount(0);
+    await expect(quiet.getByRole('cell', { name: 'Saved binding status' })).toHaveText('Unset');
+    expect(await quiet.evaluate((element) => getComputedStyle(element).backgroundColor)).toBe(quietTint);
+    if (!forcedColors) {
+      const selectedBorder = await quiet.evaluate((element) => getComputedStyle(element).borderColor);
+      expect(selectedBorder).not.toBe(await start.evaluate((element) => getComputedStyle(element).borderColor));
+    }
+
+    await bindings.getByRole('button', { name: 'Revert changes' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: /revert/i }).click();
+    await expect(start).not.toHaveClass(/is-changed/);
+    await expect(changed).toHaveCount(0);
+    await expect(start.locator('[data-bindings-node]')).toHaveValue('Demo');
+    expect(await start.evaluate((element) => getComputedStyle(element).backgroundColor)).toBe(quietTint);
+    await quietSelection.check();
+    await expect(quietSelection).toBeChecked();
+    await expect(quiet).toHaveClass(/is-selected/);
+  });
+
   test('selection shortcuts replace scope and filter changes prune without selecting new matches', async ({ page }) => {
     const bindings = await openConfig(page);
     const start = rowByTitle(bindings, 'Start binding');

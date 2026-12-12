@@ -1,4 +1,5 @@
 import { closeSync, openSync, readFileSync, readSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -37,6 +38,27 @@ function assertPolicy() {
   if (playwrightVersion !== policy.playwrightVersion) {
     throw new Error(`Playwright ${playwrightVersion} does not match browser image policy ${policy.playwrightVersion}`);
   }
+}
+
+function applyDesignAuditRunEnvironment(args, environment = process.env) {
+  const configIndex = args.findIndex((argument, index) => argument === '--config'
+    ? args[index + 1]?.endsWith('playwright.design-audit.config.ts')
+    : argument.startsWith('--config=') && argument.slice('--config='.length).endsWith('playwright.design-audit.config.ts'));
+  if (configIndex < 0) return;
+  if (args.includes('--list')) {
+    environment.NODEL_DESIGN_AUDIT_LIST_ONLY = '1';
+    delete environment.NODEL_DESIGN_AUDIT_OUTPUT;
+    return;
+  }
+  environment.NODEL_DESIGN_AUDIT_LIST_ONLY = '0';
+  let outputPath = null;
+  for (let index = 0; index < args.length; index += 1) {
+    if (args[index] === '--output') outputPath = args[index + 1] ?? null;
+    else if (args[index]?.startsWith('--output=')) outputPath = args[index].slice('--output='.length) || null;
+  }
+  if (!outputPath) throw new Error('Design audit requires an explicit --output path.');
+  environment.NODEL_DESIGN_AUDIT_OUTPUT = outputPath;
+  environment.NODEL_DESIGN_AUDIT_RUN_TOKEN = randomUUID();
 }
 
 function readExecutableFormat(path) {
@@ -130,6 +152,7 @@ async function main() {
   if (process.env.NODEL_PLAYWRIGHT_CONTAINER === '1') {
     await preflight();
     if (args.length === 1 && args[0] === '--preflight-only') return;
+    applyDesignAuditRunEnvironment(args);
     run(process.execPath, [resolve(root, 'node_modules/playwright/cli.js'), 'test', ...args]);
     return;
   }

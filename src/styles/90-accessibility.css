@@ -22,7 +22,7 @@
     .nodel-readout-visual,
     .nodel-palette-custom-button,
     .nodel-palette-custom-input,
-    .nodel-theme-switch,
+    .nodel-theme-switch::before,
     .nodel-collapse-summary,
     .nodel-status-shell {
       border-color: rgb(var(--nodel-fg) / 0.78) !important;
@@ -46,14 +46,6 @@
     .nodel-choice:focus-visible {
       outline: 3px solid rgb(var(--nodel-focus)) !important;
       outline-offset: 2px !important;
-    }
-
-    .nodel-collapse-summary:focus-visible {
-      outline-offset: -3px !important;
-    }
-
-    .nodel-list > li > .nodel-list-item:focus-visible {
-      outline-offset: -3px !important;
     }
 
     nodel-readout[data-visual='ring'][data-ring-layout='edge'] .nodel-readout-edge-track {
@@ -100,7 +92,7 @@
     .nodel-readout-visual,
     .nodel-palette-custom-button,
     .nodel-palette-custom-input,
-    .nodel-theme-switch,
+    .nodel-theme-switch::before,
     .nodel-collapse-summary,
     .nodel-status-shell {
       background: Canvas !important;
@@ -109,47 +101,19 @@
       color: CanvasText !important;
     }
 
-    .nodel-button.nodel-button-primary,
-    .nodel-button.nodel-button-success,
-    .nodel-button.nodel-button-info,
-    .nodel-button.nodel-button-warning,
-    .nodel-button.nodel-button-danger,
+    .nodel-button:is(.nodel-button-primary, .nodel-button-success, .nodel-button-info, .nodel-button-warning, .nodel-button-danger),
     .nodel-menu-item.nodel-menu-item-active,
     .nodel-button.is-active,
-    .nodel-segmented > nodel-button[active] .nodel-button-touch,
-    .nodel-segmented > nodel-button[data-active='true'] .nodel-button-touch {
+    .nodel-segmented > nodel-button:is([active], [data-active='true']) .nodel-button-touch {
       background: Highlight !important;
       border-color: Highlight !important;
       color: HighlightText !important;
       forced-color-adjust: none;
     }
 
-    .nodel-button:focus-visible,
-    .nodel-field:focus-visible,
-    .nodel-list-item:focus-visible,
-    .nodel-menu-item:focus-visible,
-    .nodel-select-trigger:focus-visible,
-    .nodel-toggle:focus-visible,
-    .nodel-fader-track:focus-visible,
-    .nodel-stepper-button:focus-visible,
-    .nodel-pad-button:focus-visible,
-    .nodel-palette-custom-button:focus-visible,
-    .nodel-palette-custom-input:focus-visible,
-    .nodel-theme-switch:focus-visible,
-    .nodel-collapse-summary:focus-visible,
-    .nodel-catalogue-reference-table-scroll:focus-visible,
-    .nodel-link:focus-visible,
-    .nodel-choice:focus-visible {
+    :where(button, a[href], input, select, textarea, summary, [tabindex]:not([tabindex='-1'])):focus-visible:is(:focus-visible) {
       outline: 3px solid Highlight !important;
       outline-offset: 2px !important;
-    }
-
-    .nodel-collapse-summary:focus-visible {
-      outline-offset: -3px !important;
-    }
-
-    .nodel-list > li > .nodel-list-item:focus-visible {
-      outline-offset: -3px !important;
     }
 
     .nodel-list > li + li {
@@ -176,6 +140,62 @@
       stroke: Highlight !important;
       stroke-width: 10 !important;
       forced-color-adjust: none;
+    }
+  }
+
+  @media (prefers-contrast: more), (forced-colors: active) {
+    .nodel-collapse-summary:focus-visible,
+    .nodel-list > li > .nodel-list-item:focus-visible {
+      outline-offset: -3px !important;
+    }
+  }
+
+  /* Keep a single keyboard ring, even where hover or press sets a shadow. */
+  .nodel-button:focus-visible,
+  .nodel-button-touch:focus-visible,
+  .nodel-pad-button:focus-visible,
+  .nodel-stepper-button:focus-visible,
+  .nodel-select-trigger:focus-visible,
+  .nodel-toggle:focus-visible,
+  .nodel-fader-nudge:focus-visible,
+  .nodel-fader-track:focus-visible,
+  .nodel-palette-custom-button:focus-visible,
+  .nodel-palette-custom-input:focus-visible,
+  .nodel-toast-close:focus-visible,
+  .nodel-description-toggle:focus-visible,
+  .nodel-menu-item:focus-visible,
+  .nodel-list-item:focus-visible,
+  .nodel-field:focus-visible,
+  nodel-segmented > nodel-button:is([active], [data-active='true']) .nodel-button-touch:focus-visible,
+  :is(.nodel-button, .nodel-pad-button, .nodel-fader-nudge):focus-visible:active:not(:disabled):not(.is-disabled),
+  :is(.nodel-stepper-button, .nodel-palette-custom-button, .nodel-toggle):focus-visible:active:not(:disabled),
+  .nodel-list-item:focus-visible:is(:hover, :active):not(:disabled):not(.is-disabled):not([aria-disabled='true']),
+  nodel-segmented > nodel-button:is([active], [data-active='true']) .nodel-button-touch:focus-visible:is(:hover, :active) {
+    box-shadow: 0 0 0 2px rgb(var(--nodel-focus));
+  }
+
+  .nodel-list > li > .nodel-list-item:focus-visible:is(:hover, :active):not(:disabled):not(.is-disabled):not([aria-disabled='true']) {
+    box-shadow: inset 0 0 0 2px rgb(var(--nodel-focus));
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      transition-duration: 0ms !important;
+      transition-delay: 0ms !important;
+      scroll-behavior: auto !important;
+    }
+
+    .is-pulsing,
+    .nodel-log-row.is-pulsing .nodel-log-icon,
+    .nodel-actsig-form.is-pulsing .nodel-actsig-form-icon:not(:has([data-icon='spinner'])) {
+      animation: none !important;
+    }
+
+    .nodel-log-row.is-pulsing .nodel-log-icon,
+    .nodel-actsig-form.is-pulsing .nodel-actsig-form-icon:not(:has([data-icon='spinner'])) {
+      filter: none !important;
     }
   }
 }

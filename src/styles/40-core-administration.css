@@ -15,8 +15,36 @@
     @apply h-[30px] w-[30px];
   }
 
-  .nodel-node-list-item.is-unreachable {
-    @apply opacity-faint;
+  .nodel-node-list {
+    overflow-wrap: anywhere;
+  }
+
+  .nodel-node-list-items > li + li {
+    border-top: 1px solid rgb(var(--nodel-fg) / 0.15);
+  }
+
+  .nodel-node-list-item[href]:is(:hover, :active) {
+    background: rgb(var(--nodel-fg) / 0.15);
+  }
+
+  .nodel-node-list-name {
+    position: relative;
+    top: -1px;
+  }
+
+  .nodel-node-list-more {
+    margin-block-start: 1rem;
+  }
+
+  .nodel-node-list-item.is-unreachable nodel-host-icon {
+    opacity: 0.35;
+    filter: grayscale(1);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .nodel-node-list-item:not(:hover, :focus-visible) .nodel-node-list-name {
+      text-decoration-line: none;
+    }
   }
 
   .nodel-host-log-frame {
@@ -117,10 +145,6 @@
     translate: 0 1px;
   }
 
-  .nodel-diagnostic-category-option input {
-    @apply nodel-choice;
-  }
-
   .nodel-diagnostic-chart-card {
     @apply min-w-0 rounded-card border border-nodel-border bg-nodel-surface p-3 shadow-nodel-panel;
     background: var(--nodel-card-background, rgb(var(--nodel-surface)));
@@ -158,7 +182,8 @@
   }
 
   .nodel-node-menu-header {
-    @apply absolute right-4 top-4 z-10 flex min-w-0 items-center justify-end;
+    /* Reserve a row for Close so it cannot cover the scrollport. */
+    @apply flex min-w-0 shrink-0 items-center justify-end px-4 pb-1 pt-4;
   }
 
   .nodel-node-menu-close {
@@ -205,10 +230,6 @@
     }
   }
 
-  .nodel-node-icon {
-    @apply h-5 w-5;
-  }
-
   .nodel-template-autocomplete {
     @apply absolute left-0 right-0 top-full z-20 mt-1 max-h-72 overflow-auto;
   }
@@ -221,10 +242,6 @@
     margin: 0;
     padding: 0;
     list-style: none;
-  }
-
-  .nodel-node-list-total {
-    @apply m-0;
   }
 
   nodel-console[data-state='loading'] .nodel-console,
@@ -545,6 +562,11 @@
     @apply overflow-hidden rounded-control;
   }
 
+  nodel-params .nodel-params-panel .nodel-schema-nested details.nodel-schema-nested[data-schema-leaf],
+  .nodel-actsig-form > fieldset > .nodel-schema-form > .nodel-schema-field > .nodel-schema-root-object {
+    border-color: transparent;
+  }
+
   .nodel-schema-nested-summary {
     @apply px-3 py-2 font-medium;
     cursor: pointer;
@@ -576,6 +598,15 @@
   .nodel-schema-array-entry {
     @apply bg-nodel-bg/35;
     background: var(--nodel-subtle-background, rgb(var(--nodel-bg) / 0.35));
+  }
+
+  .nodel-bindings-row.is-changed {
+    background: var(--nodel-control-hover-background);
+    border-color: rgb(var(--nodel-accent) / 0.45);
+  }
+
+  .nodel-bindings-row.is-selected {
+    border-color: rgb(var(--nodel-accent));
   }
 
   :is(nodel-console, nodel-actsig, nodel-log, nodel-params, nodel-bindings, nodel-editor),
@@ -676,5 +707,11 @@
     .nodel-bindings .nodel-bindings-row {
       grid-template-columns: var(--nodel-bindings-select-column) minmax(0, 1fr);
     }
+  }
+}
+
+@layer utilities {
+  .nodel-node-list .nodel-node-list-items {
+    margin-inline: -0.5rem;
   }
 }

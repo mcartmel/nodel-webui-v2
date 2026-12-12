@@ -428,17 +428,17 @@ describe('V1 migration and release guidance', () => {
       runtime: { name: 'node', version: '24.15.0', onFail: 'error' },
       packageManager: { name: 'npm', version: '11.12.1', onFail: 'error' }
     });
-    expect(packageJson.devDependencies['@types/node']).toBe('^24.19.2');
+    expect(packageJson.devDependencies['@types/node']).toBe('^24.19.4');
     expect(packageLock.packages[''].engines).toEqual(packageJson.engines);
-    expect(packageLock.packages[''].devDependencies['@types/node']).toBe('^24.19.2');
-    expect(packageLock.packages['node_modules/@types/node'].version).toBe('24.19.2');
+    expect(packageLock.packages[''].devDependencies['@types/node']).toBe('^24.19.4');
+    expect(packageLock.packages['node_modules/@types/node'].version).toBe('24.19.4');
     expect(npmrc).toBe('engine-strict=true');
 
-    for (const workflow of [buildWorkflow, releaseWorkflow]) {
+    for (const [workflow, expectedNpmCiSteps] of [[buildWorkflow, 3], [releaseWorkflow, 2]] as const) {
       expect(workflow).not.toContain('node-version: 20.12.0');
       expect(workflow.match(/node-version-file: \.nvmrc/g)?.length ?? 0).toBeGreaterThan(0);
       const npmCiSteps = workflow.match(/- name: Pin and verify Node\.js\/npm, then install dependencies[\s\S]*?\n {10}npm ci/g) ?? [];
-      expect(npmCiSteps).toHaveLength(2);
+      expect(npmCiSteps).toHaveLength(expectedNpmCiSteps);
       for (const step of npmCiSteps) {
         expect(step).toContain('working-directory: ${{ runner.temp }}');
         expect(step).toContain('npm install --global --prefix "$npm_prefix" "npm@${npm_version}"');
@@ -452,8 +452,8 @@ describe('V1 migration and release guidance', () => {
         expect(step.indexOf('export PATH=')).toBeLessThan(step.indexOf('actual_npm="$(npm --version)"'));
         expect(step.indexOf('actual_npm="$(npm --version)"')).toBeLessThan(step.indexOf('npm ci'));
       }
-      expect(workflow.match(/npm ci/g)).toHaveLength(2);
-      expect(workflow.match(/npm install --global --prefix/g)).toHaveLength(2);
+      expect(workflow.match(/npm ci/g)).toHaveLength(expectedNpmCiSteps);
+      expect(workflow.match(/npm install --global --prefix/g)).toHaveLength(expectedNpmCiSteps);
     }
     expect(buildWorkflow).toContain('node-version-file: webui/.nvmrc');
     expect(releaseWorkflow).toContain('node-version-file: webui/.nvmrc');

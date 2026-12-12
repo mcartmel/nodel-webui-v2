@@ -251,10 +251,12 @@ describe('control action semantics', () => {
 
     nativeButton.click();
     await waitFor(() => actionMock.callNodeAction.mock.calls.length === 1);
-    expect(nativeButton.disabled).toBe(true);
+    expect(nativeButton.disabled).toBe(false);
+    expect(nativeButton.getAttribute('aria-disabled')).toBe('true');
 
     button.remove();
     expect(nativeButton.disabled).toBe(false);
+    expect(nativeButton.hasAttribute('aria-disabled')).toBe(false);
     document.body.append(button);
     await flush();
     nativeButton.click();
@@ -263,6 +265,7 @@ describe('control action semantics', () => {
     resolveOld();
     await flush();
     expect(nativeButton.disabled).toBe(false);
+    expect(nativeButton.hasAttribute('aria-disabled')).toBe(false);
   });
 
   it('blocks queued button momentary release work from an old generation', async () => {

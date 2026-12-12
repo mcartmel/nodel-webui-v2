@@ -2,7 +2,7 @@ import type { NodelActionDefinition, NodelActivityLogEntry, NodelSignalDefinitio
 import { findSchemaField, type SchemaField } from '../schema/schema-model';
 import { hydrateSchemaFormModel, resetSchemaFormDirty, serializeSchemaFormModel } from '../schema/schema-values';
 import { updateSchemaFormValidation } from '../schema/schema-validation';
-import { apiErrorMessage, isAbortError } from '../utils/errors';
+import { apiErrorMessage, isAbortError, summarizeActionError } from '../utils/errors';
 import { hasOwn } from '../utils/records';
 import { areActSigDefinitionSetsEqual, createActSigSections, createActSigViewModel, findActSigFormById, findActSigSectionById, findActSigSectionForForm, formsInSection, materializeActSigForm, normalizeActSigDefinitionSet, syncActSigSignalControls, type ActSigDefinitionSet, type ActSigFormModel, type ActSigSectionModel, type ActSigViewModel, type NormalizedActSigDefinitionSet } from './actsig-model';
 
@@ -197,17 +197,19 @@ export class ActSigController {
     if (!form.requestEligible || !form.schemaForm || form.busy || (form.pointType === 'event' && !this.state.overrideSignals)) return { type: 'invalid' };
     if (updateSchemaFormValidation(form.schemaForm).length) return { type: 'invalid' };
     const payload = serializeSchemaFormModel(form.schemaForm);
-    this.mutation.setForm(form, { busy: true, error: '' });
+    this.mutation.setForm(form, { busy: true });
     try {
       if (form.pointType === 'action') await this.api.callAction(form.name, payload, { signal: context.signal });
       else await this.api.emitSignal(form.name, payload, { signal: context.signal });
       if (!context.isCurrent()) return { type: 'stale' };
+      this.mutation.setForm(form, { error: '', errorSummary: '', technicalError: '' });
       resetSchemaFormDirty(form.schemaForm);
       return { type: 'submitted', detail: { type: form.pointType, name: form.name, payload } };
     } catch (error) {
       if (!context.isCurrent()) return { type: 'stale' };
       const message = apiErrorMessage(error, `Failed to ${form.pointType === 'action' ? 'call action' : 'emit signal'}`);
-      this.mutation.setForm(form, { error: message });
+      const { summary, technical } = summarizeActionError(error);
+      this.mutation.setForm(form, { error: message, errorSummary: summary, technicalError: technical });
       return { type: 'error', detail: { type: form.pointType, name: form.name, error: message } };
     } finally {
       if (context.isCurrent()) this.mutation.setForm(form, { busy: false });

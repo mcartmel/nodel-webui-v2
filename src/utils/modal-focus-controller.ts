@@ -4,6 +4,7 @@ export interface ModalFocusControllerOptions {
   onCancel?: () => void;
   trigger?: Element | null;
   inertRoot?: ParentNode;
+  preventScroll?: boolean;
 }
 
 interface InertState {
@@ -18,6 +19,7 @@ interface ModalLayer {
   trigger: Element | null;
   onCancel?: () => void;
   inertRoot: ParentNode;
+  preventScroll: boolean;
   keydown: (event: KeyboardEvent) => void;
   observer: MutationObserver | null;
 }
@@ -102,7 +104,7 @@ function focusIntoLayer(layer: ModalLayer) {
   if (layer.container.contains(document.activeElement)) {
     return;
   }
-  (focusableElements(layer.dialog)[0] ?? layer.dialog).focus();
+  (focusableElements(layer.dialog)[0] ?? layer.dialog).focus({ preventScroll: layer.preventScroll });
 }
 
 function recomputeInertness(options: { applyBackground?: boolean } = {}) {
@@ -158,25 +160,25 @@ function handleTab(layer: ModalLayer, event: KeyboardEvent) {
   const focusables = focusableElements(layer.dialog);
   if (focusables.length === 0) {
     event.preventDefault();
-    layer.dialog.focus();
+    layer.dialog.focus({ preventScroll: layer.preventScroll });
     return;
   }
 
   const first = focusables[0];
   const last = focusables[focusables.length - 1];
   if (!first || !last) {
-    layer.dialog.focus();
+    layer.dialog.focus({ preventScroll: layer.preventScroll });
     return;
   }
   if (event.shiftKey && document.activeElement === first) {
     event.preventDefault();
-    last.focus();
+    last.focus({ preventScroll: layer.preventScroll });
   } else if (!event.shiftKey && document.activeElement === last) {
     event.preventDefault();
-    first.focus();
+    first.focus({ preventScroll: layer.preventScroll });
   } else if (!layer.dialog.contains(document.activeElement)) {
     event.preventDefault();
-    first.focus();
+    first.focus({ preventScroll: layer.preventScroll });
   }
 }
 
@@ -194,6 +196,7 @@ export class ModalFocusController {
         delete existingLayer.onCancel;
       }
       existingLayer.inertRoot = options.inertRoot ?? document.body;
+      existingLayer.preventScroll = options.preventScroll ?? false;
 
       // A host may replace its dialog during a render. Keep this layer at its
       // current depth so an underlying render cannot promote itself over a
@@ -221,6 +224,7 @@ export class ModalFocusController {
       trigger: options.trigger ?? document.activeElement,
       ...(options.onCancel ? { onCancel: options.onCancel } : {}),
       inertRoot: options.inertRoot ?? document.body,
+      preventScroll: options.preventScroll ?? false,
       observer: null,
       keydown: (event) => {
         if (!isTopLayer(layer)) {
@@ -277,7 +281,7 @@ export class ModalFocusController {
             || layer.container.contains(activeElement)
           )
         ) {
-          layer.trigger.focus();
+          layer.trigger.focus({ preventScroll: layer.preventScroll });
         }
       };
       queueMicrotask(restoreTrigger);
@@ -300,7 +304,7 @@ export class ModalFocusController {
     const target = preferred ?? focusableElements(layer.dialog)[0] ?? layer.dialog;
     queueMicrotask(() => {
       if (this.layer === layer && isTopLayer(layer) && target.isConnected) {
-        target.focus();
+        target.focus({ preventScroll: layer.preventScroll });
       }
     });
   }

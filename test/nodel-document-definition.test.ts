@@ -390,7 +390,11 @@ describe('nodel document definition', () => {
     expect(catalogueComponents).toEqual(toUniqueSorted([...customComponents, 'nodel-link']));
 
     expect(allDocumentedComponents.filter((name) => !stylesSource.includes(`${name},`) && !stylesSource.includes(`${name} {`))).toEqual([]);
-    expect(allDocumentedComponents.filter((name) => !stylesSource.includes(`${name}:not(:defined)`))).toEqual([]);
+    const hiddenBeforeUpgrade = stylesSource.match(/:is\(([\s\w,-]+)\):not\(:defined\)\s*\{\s*visibility:\s*hidden;\s*\}/)?.[1]
+      ?.split(',').map((name) => name.trim()) ?? [];
+    const separatelyHidden = (stylesSource.match(/nodel-[\w-]+:not\(:defined\)/g) ?? [])
+      .map((selector) => selector.replace(':not(:defined)', ''));
+    expect(toUniqueSorted([...hiddenBeforeUpgrade, ...separatelyHidden])).toEqual(allDocumentedComponents);
   });
 
   it('keeps the loader contract bounded, normalised, and scan-driven', async () => {

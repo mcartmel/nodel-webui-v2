@@ -129,7 +129,7 @@ export class NodelButton extends HTMLElement {
     const layout = normalizeLayout(this.getAttribute('layout'));
     const size = normalizeSize(this.getAttribute('size'));
     const active = this.hasAttribute('active');
-    const disabled = this.hasAttribute('disabled') || this.busy;
+    const disabled = this.hasAttribute('disabled');
     const variantClass = variantClasses[variant] ? ` ${variantClasses[variant]}` : '';
     const toneClass = toneClasses[tone] ? ` ${toneClasses[tone]}` : '';
     const stateClass = active ? ' is-active' : '';
@@ -143,6 +143,7 @@ export class NodelButton extends HTMLElement {
     this.buttonNode!.className = `nodel-button nodel-button-touch${variantClass}${toneClass}${stateClass}${busyClass}`;
     this.buttonNode!.disabled = disabled;
     this.syncNativeButtonMetadata();
+    if (this.busy && !disabled) this.buttonNode!.setAttribute('aria-disabled', 'true');
 
     const nativeRole = this.getAttribute('data-nodel-native-role');
     if (active && nativeRole !== 'option' && nativeRole !== 'radio') {
@@ -415,7 +416,7 @@ export class NodelButton extends HTMLElement {
     }
 
     const bindings = this.actionBindings();
-    if (this.hasAttribute('disabled') || bindings.length === 0) {
+    if (this.hasAttribute('disabled') || this.busy || bindings.length === 0) {
       return;
     }
 
@@ -446,7 +447,7 @@ export class NodelButton extends HTMLElement {
 
   private async startMomentary(event?: Event) {
     const bindings = this.actionBindings();
-    if (!this.isMomentary(bindings) || this.momentaryActive || this.momentaryStarting || this.hasAttribute('disabled')) {
+    if (!this.isMomentary(bindings) || this.momentaryActive || this.momentaryStarting || this.hasAttribute('disabled') || this.busy) {
       return;
     }
     if (!hasActionPhase(bindings, 'click')) {
@@ -544,7 +545,7 @@ export class NodelButton extends HTMLElement {
   }
 
   private handlePointerDown = (event: PointerEvent) => {
-    if (event.target === this.buttonNode || this.buttonNode?.contains(event.target as Node)) {
+    if (!this.busy && (event.target === this.buttonNode || this.buttonNode?.contains(event.target as Node))) {
       void this.startMomentary(event);
     }
   };
@@ -553,7 +554,7 @@ export class NodelButton extends HTMLElement {
   private handleWindowBlur = () => this.finishMomentary();
 
   private handleKeyDown = (event: KeyboardEvent) => {
-    if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) {
+    if (!this.busy && (event.key === ' ' || event.key === 'Enter') && !event.repeat) {
       void this.startMomentary(event);
     }
   };

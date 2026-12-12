@@ -13,8 +13,8 @@
     },
     {
       "name": "actions/dependency-review-action",
-      "version": "v5.0.0",
-      "sha": "a1d282b36b6f3519aa1f3fc636f609c47dddb294"
+      "version": "v5.0.1",
+      "sha": "bbc44d14a204704ccc493733616cd1e93a0321ec"
     },
     {
       "name": "actions/download-artifact",
@@ -23,8 +23,8 @@
     },
     {
       "name": "actions/setup-node",
-      "version": "v7.1.0",
-      "sha": "949feb2413d6458794dcd2491c4babbbce0c15c1"
+      "version": "v7.2.0",
+      "sha": "8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"
     },
     {
       "name": "actions/upload-artifact",

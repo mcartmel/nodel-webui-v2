@@ -86,7 +86,7 @@ test.describe('catalogue Quickstart', () => {
     await expect.poll(() => page.evaluate((forcedColours) => {
       const styles = getComputedStyle(document.documentElement);
       return { scheme: styles.colorScheme, bg: styles.getPropertyValue('--nodel-bg').trim(), body: getComputedStyle(document.body).backgroundColor, forcedColours };
-    }, testInfo.project.name === 'chromium-forced-colors')).toMatchObject({ scheme: /dark/, bg: '23 23 23', body: testInfo.project.name === 'chromium-forced-colors' ? 'rgb(255, 255, 255)' : 'rgb(23, 23, 23)' });
+    }, testInfo.project.name === 'chromium-forced-colors')).toMatchObject({ scheme: /dark/, bg: '23 23 23', body: testInfo.project.name === 'chromium-forced-colors' ? 'rgb(255, 255, 255)' : 'rgb(9, 9, 9)' });
   });
 
   test('paints an explicit light app ahead of a contradictory dark root', async ({ page }, testInfo) => {

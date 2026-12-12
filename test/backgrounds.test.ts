@@ -139,6 +139,14 @@ describe('background model', () => {
     }
   });
 
+  it('keeps the theme backdrop mapped to the live app token rather than the body canvas', () => {
+    const app = document.createElement('nodel-app');
+    app.setAttribute('background-color', 'theme');
+    app.style.setProperty('--nodel-body-background', '#123456');
+    renderBackground(app, resolveBackgroundSettings(app));
+    expect(app.style.getPropertyValue('--nodel-background-color')).toBe('rgb(var(--nodel-bg))');
+  });
+
   it('activates intentional valid resets and preserves valid inherited values', () => {
     const app = document.createElement('nodel-app');
     app.setAttribute('background-color', '#123456');

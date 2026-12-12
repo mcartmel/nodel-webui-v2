@@ -13,6 +13,7 @@ import { ComponentLifecycle, type ConnectionScope } from '../utils/component-lif
 import { renderComponentError } from '../utils/render-component-error';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { apiErrorMessage } from '../utils/errors';
+import { captureFocusRestoration } from '../utils/focus-restoration';
 import { NODEL_TOAST, type NodelToastDetail } from './nodel-toast-host';
 import {
   handleSchemaFormClick,
@@ -51,7 +52,7 @@ const actSigFormTemplate = `
       <div class="flex shrink-0 items-center gap-2">
         <span class="nodel-actsig-form-icon" data-link="data-actsig-point-type{:pointType}" aria-hidden="true">{^{if busy}}${busyIconMarkup}{{else pointType === 'action'}}${actionIconMarkup}{{else}}${eventIconMarkup}{{/if}}</span>
         <button type="button" class="nodel-button nodel-actsig-copy nodel-button-compact" data-link="data-actsig-copy-id{:id} title{:copyTitle} aria-label{:copyLabel}">${copyIconMarkup}</button>
-        <button type="submit" class="nodel-button nodel-button-compact" data-link="disabled{:busy || !requestEligible || !materialized || !schemaForm || (pointType === 'event' && !~root.overrideSignals)} aria-busy{:busy} title{:name}">
+        <button type="submit" class="nodel-button nodel-button-compact" data-link="disabled{:!requestEligible || !materialized || !schemaForm || (pointType === 'event' && !~root.overrideSignals)} aria-describedby{:id + '-feedback'} aria-disabled{:busy ? 'true' : null} aria-busy{:busy} title{:name}">
           {^{>pointType === 'action' ? 'Call' : 'Emit'}}
         </button>
       </div>
@@ -62,10 +63,13 @@ const actSigFormTemplate = `
       {{else}}
         <div class="nodel-alert nodel-alert-sm">Preparing form...</div>
       {{/if}}
-      {^{if error}}
-        <div class="nodel-alert nodel-alert-danger nodel-alert-sm mt-3">{^{>error}}</div>
-      {{/if}}
     </fieldset>
+    <div data-actsig-feedback role="region" aria-live="assertive" aria-atomic="true" class="mt-3" data-link="id{:id + '-feedback'}">
+      {^{if errorSummary}}
+        <div class="nodel-alert nodel-alert-danger nodel-alert-sm">{^{>errorSummary}}</div>
+        {^{if technicalError}}<details class="mt-2 text-sm"><summary>Technical details</summary><pre class="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-words">{^{>technicalError}}</pre></details>{{/if}}
+      {{/if}}
+    </div>
   </form>
 `;
 
@@ -568,6 +572,7 @@ export class NodelActSig extends HTMLElement {
     if (!scope) {
       return;
     }
+    const restoreFocus = captureFocusRestoration(target, target.ownerDocument.activeElement);
     const result = await this.controller.submit(form, { signal: scope.signal, isCurrent: () => scope.isCurrent() });
     if (result.type === 'invalid' && form.schemaForm) {
       synchronizeSchemaForm(form.schemaForm);
@@ -576,6 +581,10 @@ export class NodelActSig extends HTMLElement {
       this.dispatchEvent(new CustomEvent('nodel-actsig-submitted', { bubbles: true, detail: result.detail }));
     } else if (result.type === 'error') {
       this.dispatchEvent(new CustomEvent('nodel-actsig-error', { bubbles: true, detail: result.detail }));
+    }
+    if (result.type !== 'invalid' && result.type !== 'stale'
+      && scope.isCurrent() && this.contains(target) && this.findFormById(form.id) === form) {
+      restoreFocus?.();
     }
   }
 

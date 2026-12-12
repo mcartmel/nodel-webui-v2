@@ -1,33 +1,44 @@
+import { faLinkSlash } from '@fortawesome/free-solid-svg-icons';
 import { checkHostReachable, getLocalRest, searchNodeUrls } from '../api/nodel-host-client';
 import type { NodelLocalNodeEntry, NodelNodeUrlEntry } from '../api/nodel-types';
 import { registerNodelPollSource, type NodelSourceState, type NodelSourceSubscription } from '../data/nodel-data-runtime';
+import { renderFontAwesomeIcon } from '../icons/fontawesome';
 import { bootstrapJsViews, getJQuery } from '../jsviews/jsviews-runtime';
 import { JsViewsLinkController } from '../jsviews/jsviews-link-controller';
 import { ComponentLifecycle, type ConnectionScope } from '../utils/component-lifecycle';
 import { isAbortError } from '../utils/errors';
 import { renderComponentError } from '../utils/render-component-error';
 import { getHostFromAddress, getSimpleName, isUsableNodeName } from '../utils/node-name';
-import { renderFontAwesomeIcon, uiIcons } from '../icons/fontawesome';
-import { canonicalRemoteNodeHref, localNodePath, remoteNodeDisplayHost, safeNavigationHref, safeRemoteNodeUrl } from '../utils/urls';
+import { canonicalRemoteNodeHref, localNodePath, remoteNodeDisplayHost, safeHostRestUrl, safeNavigationHref, safeRemoteNodeUrl } from '../utils/urls';
 import './nodel-host-icon';
 
 type NodeListScope = 'local' | 'network';
 type NodeReachability = 'unknown' | 'reachable' | 'unreachable';
 
-interface NodeListStateItem {
+interface DiscoveryRow {
+  key: string;
   name: string;
   address: string;
   host: string;
-  iconHost: string;
+  probeHost: string;
   navigable: boolean;
-  fetchable: boolean;
-  reachable: boolean;
-  reachability: NodeReachability;
   sortKey: string;
+}
+
+interface DiscoverySnapshot {
+  rows: DiscoveryRow[];
+  filterRevision: number;
+}
+
+interface NodeListStateItem extends DiscoveryRow {
+  rowClass: string;
+  nameClass: string;
+  reachability: NodeReachability;
 }
 
 interface NodeListState {
   scope: NodeListScope;
+  localHost: string;
   flt: string;
   end: number;
   total: number;
@@ -43,7 +54,21 @@ const networkRefreshIntervalMs = 10_000;
 const searchDebounceMs = 200;
 const reachabilityConcurrency = 4;
 const maxRetainedNodeRows = 1000;
-const rowAffordanceMarkup = renderFontAwesomeIcon(uiIcons.chevronRight, 'nodel-list-item-affordance');
+const nodeRowClass = 'nodel-node-list-item nodel-link no-underline flex min-h-11 min-w-0 w-full items-center gap-3 rounded-control px-2 py-2';
+const unreachableIcon = renderFontAwesomeIcon(faLinkSlash, 'h-4 w-4');
+
+function nodeRowClassName(navigable: boolean, reachability: NodeReachability) {
+  return `${nodeRowClass}${navigable ? '' : ' is-disabled text-nodel-muted cursor-not-allowed'}${reachability === 'unreachable' ? ' is-unreachable' : ''}`;
+}
+
+function nodeNameClassName(navigable: boolean, reachability: NodeReachability) {
+  return `nodel-node-list-name text-sm font-medium${!navigable || reachability === 'unreachable' ? ' text-nodel-muted' : ' text-nodel-fg'}${navigable ? ' underline underline-offset-4' : ''}`;
+}
+
+function sameDiscoveryFields(a: DiscoveryRow, b: DiscoveryRow) {
+  return a.name === b.name && a.address === b.address && a.host === b.host
+    && a.probeHost === b.probeHost && a.navigable === b.navigable && a.sortKey === b.sortKey;
+}
 
 interface ReachabilityJob {
   host: string;
@@ -109,8 +134,8 @@ const template = `
         <option value="100">100</option>
         <option value="99999">All</option>
       </select>
-      <p class="nodel-node-list-total text-sm text-nodel-muted">{^{:total === 1 ? '1 node' : total + ' nodes'}}</p>
     </form>
+    <p class="nodel-node-list-total min-w-0 max-w-full text-sm text-nodel-muted"><span>{^{:total === 1 ? '1 node' : total + ' nodes'}}</span><span class="nodel-node-list-local-host" data-link="text{:localHost}"></span></p>
 
     {^{if loading}}
       <div class="nodel-alert nodel-alert-md">Loading nodes...</div>
@@ -118,18 +143,18 @@ const template = `
       {^{if error}}
         <div class="nodel-alert nodel-alert-danger nodel-alert-md" role="alert" data-link="text{:error}"></div>
       {{else}}
-        <div class="nodel-node-list-results space-y-3">
-          {^{if lst.length}}
-            <ul class="nodel-node-list-items nodel-list">
+        <div class="nodel-node-list-results">
+          {^{if total}}
+            <ul class="nodel-node-list-items m-0 min-w-0 p-0">
               {^{for lst}}
-                <li>
-                  <a class="nodel-node-list-item nodel-list-item flex items-center gap-3 px-3 py-2 transition" data-link="href{:navigable ? address : null} aria-disabled{:navigable ? null : 'true'} tabindex{:navigable ? null : '0'} data-reachability{:reachability} class{:!navigable ? 'nodel-node-list-item nodel-list-item is-disabled flex items-center gap-3 px-3 py-2 transition' : reachability === 'unreachable' ? 'nodel-node-list-item nodel-list-item is-unreachable flex items-center gap-3 px-3 py-2 transition' : 'nodel-node-list-item nodel-list-item flex items-center gap-3 px-3 py-2 transition' }">
-                    <nodel-host-icon class="nodel-node-icon shrink-0" data-link="host{:host} icon-host{:iconHost} alt{:host}"></nodel-host-icon>
-                    <span class="flex min-w-0 flex-1 flex-col">
-                      <span class="truncate text-sm font-medium">{^{:~highlight(name, ~root.flt)}}</span>
-                      <span class="truncate text-xs text-nodel-muted">{^{:host}}</span>
+                <li class="min-w-0 w-full">
+                  <a class="${nodeRowClass}" data-link="class{:rowClass} href{:navigable ? address : null} aria-disabled{:navigable ? null : 'true'} tabindex{:navigable ? null : '0'} data-reachability{:reachability}">
+                    {^{if ~root.scope === 'network'}}<nodel-host-icon class="h-8 w-8" alt="" aria-hidden="true" data-link="host{:host}"></nodel-host-icon>{{/if}}
+                    <span class="nodel-node-list-label min-w-0 flex-1">
+                      <span class="nodel-node-list-name block" data-link="class{:nameClass}">{^{:~highlight(name, ~root.flt)}}</span>
+                      {^{if ~root.scope === 'network'}}<span class="nodel-node-list-host block text-xs text-nodel-muted" data-link="text{:host}"></span>{{/if}}
                     </span>
-                    ${rowAffordanceMarkup}
+                    {^{if reachability === 'unreachable'}}<span class="nodel-node-list-reachability shrink-0 text-nodel-muted" role="img" aria-label="Unreachable" title="Unreachable">${unreachableIcon}</span>{{/if}}
                   </a>
                 </li>
               {{/for}}
@@ -172,17 +197,18 @@ export class NodelNodeList extends HTMLElement {
   private lifecycle = Promise.resolve();
   private linked = false;
   private linkController = new JsViewsLinkController(this);
-  private acceptedSnapshotUpdatedAt: number | null = null;
-  private lastSourceUpdatedAt: number | null = null;
+  private acceptedSnapshot: DiscoverySnapshot | null = null;
   private lastSourceActive: boolean | null = null;
   private reachabilityGeneration = 0;
   private reachabilityScheduler = new ReachabilityScheduler();
   private currentReachabilityGeneration: number | null = null;
-  private discoveryRows: readonly NodeListStateItem[] = [];
-  private displayRows: readonly NodeListStateItem[] = [];
-  private source: NodelSourceSubscription<NodeListStateItem[]> | null = null;
+  private filterRevision = 0;
+  private discoveryFilterRevision: number | null = null;
+  private rows: NodeListStateItem[] = [];
+  private source: NodelSourceSubscription<DiscoverySnapshot> | null = null;
   private state: NodeListState = {
     scope: 'local',
+    localHost: window.location.host,
     flt: '',
     end: 20,
     total: 0,
@@ -208,6 +234,9 @@ export class NodelNodeList extends HTMLElement {
     this.disposeSource();
     this.connectionLifecycle.disconnect();
     this.linked = false;
+    this.rows = [];
+    this.discoveryFilterRevision = null;
+    Object.assign(this.state, { lst: [], total: 0, loading: true, moreAvailable: false, error: '' });
   }
 
   attributeChangedCallback() {
@@ -259,8 +288,11 @@ export class NodelNodeList extends HTMLElement {
     if (!scope.isCurrent() || token !== this.initializeToken) {
       return;
     }
-    this.state.scope = normalizeScope(this.getAttribute('scope'));
-    this.state.end = this.pageSize;
+    if (!this.linked) {
+      this.state.scope = normalizeScope(this.getAttribute('scope'));
+      this.state.localHost = this.state.scope === 'local' ? ` on ${window.location.host}` : '';
+      this.state.end = this.pageSize;
+    }
     this.applyQueryFilter();
     if (!this.linked) {
       this.innerHTML = `<div class="nodel-node-list-shell"></div>`;
@@ -297,8 +329,14 @@ export class NodelNodeList extends HTMLElement {
 
   private syncStateFromAttributes() {
     const $ = getJQuery();
-    $.observable(this.state).setProperty('scope', normalizeScope(this.getAttribute('scope')));
-    $.observable(this.state).setProperty('end', this.pageSize);
+    const scope = normalizeScope(this.getAttribute('scope'));
+    const state = $.observable(this.state);
+    if (scope !== this.state.scope) {
+      this.clearDiscovery();
+      state.setProperty('scope', scope);
+      state.setProperty('localHost', scope === 'local' ? ` on ${window.location.host}` : '');
+    }
+    this.setPageSize(this.pageSize);
   }
 
   private applyQueryFilter() {
@@ -311,28 +349,40 @@ export class NodelNodeList extends HTMLElement {
       return;
     }
     const value = new URLSearchParams(window.location.search).get(queryParam) ?? '';
-    this.state.flt = value;
     if (this.linked) {
-      getJQuery().observable(this.state).setProperty('flt', value);
+      this.setFilter(value);
+    } else {
+      this.state.flt = value;
     }
   }
 
-  private handleFilterInput = (event: Event) => {
-    const value = (event.currentTarget as HTMLInputElement).value;
-    this.state.flt = value;
+  private setFilter(value: string) {
+    this.filterRevision += 1;
     this.cancelReachability();
+    getJQuery().observable(this.state).setProperty('flt', value);
+  }
+
+  private handleFilterInput = (event: Event) => {
+    this.setFilter((event.currentTarget as HTMLInputElement).value);
     this.scheduleRefresh();
   };
 
+  private setPageSize(size: number) {
+    getJQuery().observable(this.state).setProperty('end', size);
+    if (this.discoveryFilterRevision === this.filterRevision) {
+      this.applyRows();
+    }
+  }
+
   private handleShowChange = (event: Event) => {
     const value = Number((event.currentTarget as HTMLSelectElement).value);
-    this.state.end = pageSizes.includes(value) ? value : 20;
+    this.setPageSize(pageSizes.includes(value) ? value : 20);
     this.restartReachability();
     void this.source?.refresh();
   };
 
   private handleMoreClick = () => {
-    this.state.end = nextPageSize(this.state.end);
+    this.setPageSize(nextPageSize(this.state.end));
     this.restartReachability();
     this.scheduleRefresh();
   };
@@ -363,20 +413,25 @@ export class NodelNodeList extends HTMLElement {
   private rebuildSource() {
     this.disposeSource();
 
-    const source = registerNodelPollSource<NodeListStateItem[]>({
+    const scope = this.state.scope;
+    const source = registerNodelPollSource<DiscoverySnapshot>({
       key: `nodel-node-list-${NodelNodeList.nextSourceId += 1}`,
       intervalMs: this.pollInterval,
       visibleOnly: true,
       fetcher: async (signal) => {
-        return this.state.scope === 'network' ? this.loadNetworkRows(signal) : this.loadLocalRows(signal);
+        const filter = this.state.flt;
+        const revision = this.filterRevision;
+        const rows = await (scope === 'network' ? this.loadNetworkRows(filter, signal) : this.loadLocalRows(filter, signal));
+        if (signal.aborted || scope !== this.state.scope || revision !== this.filterRevision) {
+          throw new DOMException('The discovery snapshot was superseded', 'AbortError');
+        }
+        return { rows, filterRevision: revision };
       }
     });
 
-    this.source = source.subscribe(this, (state: NodelSourceState<NodeListStateItem[]>) => {
+    this.source = source.subscribe(this, (state: NodelSourceState<DiscoverySnapshot>) => {
       // A source becoming inactive invalidates component-owned asynchronous work immediately.
       const becameActive = state.active && this.lastSourceActive === false;
-      const freshnessChanged = state.updatedAt !== this.lastSourceUpdatedAt || state.active !== this.lastSourceActive;
-      this.lastSourceUpdatedAt = state.updatedAt;
       this.lastSourceActive = state.active;
 
       if (!state.active) {
@@ -386,19 +441,23 @@ export class NodelNodeList extends HTMLElement {
 
       if (state.error) {
         this.cancelReachability();
-        this.setLoading(false);
         this.setError(state.error);
-        this.applyRows([]);
+        this.clearDiscovery();
+        this.setLoading(false);
         return;
       }
 
-      this.setError('');
-      this.setLoading(state.loading);
-      if (state.updatedAt !== this.acceptedSnapshotUpdatedAt) {
-        this.acceptedSnapshotUpdatedAt = state.updatedAt;
-        this.acceptDiscoveryRows(state.data ?? []);
-      } else if (freshnessChanged && becameActive && this.acceptedSnapshotUpdatedAt !== null) {
+      // The runtime freezes each emitted snapshot. Reference equality avoids conflating
+      // distinct results that happen to share the same millisecond timestamp.
+      if (state.data && state.data !== this.acceptedSnapshot && state.data.filterRevision === this.filterRevision) {
+        this.acceptedSnapshot = state.data;
+        this.acceptDiscoveryRows(state.data.rows);
+        this.setError('');
+        this.setLoading(false);
+      } else if (becameActive && this.acceptedSnapshot) {
         this.restartReachability();
+      } else if (state.loading && this.discoveryFilterRevision === null && !this.state.error) {
+        this.setLoading(true);
       }
     });
   }
@@ -407,9 +466,8 @@ export class NodelNodeList extends HTMLElement {
     this.cancelReachability();
     this.source?.dispose();
     this.source = null;
-    this.lastSourceUpdatedAt = null;
     this.lastSourceActive = null;
-    this.acceptedSnapshotUpdatedAt = null;
+    this.acceptedSnapshot = null;
   }
 
   private setLoading(loading: boolean) {
@@ -422,52 +480,102 @@ export class NodelNodeList extends HTMLElement {
     $.observable(this.state).setProperty('error', error);
   }
 
-  private applyRows(rows: readonly NodeListStateItem[] = this.displayRows) {
-    const $ = getJQuery();
-    // JsViews annotates bound view models, so expose copies rather than our frozen snapshot rows.
-    const visibleRows = rows.slice(0, this.state.end).map((row) => ({ ...row }));
-    $.observable(this.state).setProperty('total', rows.length);
-    $.observable(this.state.lst).refresh(visibleRows);
-    $.observable(this.state).setProperty('moreAvailable', rows.length > this.state.end);
+  private clearDiscovery() {
+    this.discoveryFilterRevision = null;
+    this.rows = [];
+    this.applyRows();
   }
 
-  private async loadLocalRows(signal: AbortSignal): Promise<NodeListStateItem[]> {
+  private applyRows() {
+    const $ = getJQuery();
+    const current = this.state.lst;
+    const desired = this.rows.slice(0, this.state.end);
+    const retained = new Set(desired);
+    const observable = $.observable(current);
+    const collection = this.querySelector('.nodel-node-list-items');
+    const rowItem = this.ownerDocument.activeElement?.closest('.nodel-node-list-item')?.parentElement;
+    const focused = collection && rowItem?.parentElement === collection
+      ? current[Array.from(collection.children).indexOf(rowItem)] : undefined;
+    const pivot = focused ? desired.indexOf(focused) : -1;
+
+    for (let index = current.length - 1; index >= 0; index -= 1) {
+      if (!retained.has(current[index]!)) observable.remove(index);
+    }
+    for (let index = 0; index < (pivot < 0 ? desired.length : pivot); index += 1) {
+      const row = desired[index]!;
+      const existing = current.indexOf(row, index);
+      if (existing < 0) observable.insert(index, row);
+      else if (existing !== index) observable.move(existing, index);
+    }
+    if (pivot >= 0) {
+      // JsViews moves existing DOM but the browser can blur a detached focused node.
+      // Place the rows around the focused anchor instead of moving the anchor itself.
+      for (let index = desired.length - 1; index > pivot; index -= 1) {
+        const row = desired[index]!;
+        const after = current.length - (desired.length - 1 - index);
+        const existing = current.indexOf(row);
+        if (existing < 0) observable.insert(after, row);
+        else if (existing !== after - 1) observable.move(existing, after - 1);
+      }
+    }
+    const state = $.observable(this.state);
+    state.setProperty('total', this.rows.length);
+    state.setProperty('moreAvailable', this.rows.length > this.state.end);
+  }
+
+  private async loadLocalRows(filter: string, signal: AbortSignal): Promise<DiscoveryRow[]> {
     const rest = await getLocalRest({ signal });
-    const entries = Object.values(rest.nodes ?? {});
-    const filtered = entries.filter((entry) => this.matchesFilter(entry.name));
-    const host = 'localhost';
-    const iconHost = window.location.host;
+    const filtered = Object.entries(rest.nodes ?? {}).filter(([, entry]) => (
+      entry.name.toLocaleLowerCase().includes(filter.toLocaleLowerCase())
+    ));
 
     return filtered
-      .map((entry) => this.toLocalRow(entry, host, iconHost))
+      .map(([key, entry]) => this.toLocalRow(key, entry))
       .sort((a, b) => a.sortKey.localeCompare(b.sortKey, undefined, { sensitivity: 'base' }))
       .slice(0, maxRetainedNodeRows);
   }
 
-  private async loadNetworkRows(signal: AbortSignal): Promise<NodeListStateItem[]> {
-    const filter = this.state.flt;
+  private async loadNetworkRows(filter: string, signal: AbortSignal): Promise<DiscoveryRow[]> {
     const entries = await searchNodeUrls(filter, { signal });
-    if (signal.aborted || this.state.scope !== 'network' || this.state.flt !== filter) {
-      throw new DOMException('The network discovery snapshot was superseded', 'AbortError');
-    }
     return entries
       .map((entry) => this.toNetworkRow(entry))
       .sort((a, b) => a.sortKey.localeCompare(b.sortKey, undefined, { sensitivity: 'base' }))
       .slice(0, maxRetainedNodeRows);
   }
 
-  private hostsForRows(rows: readonly NodeListStateItem[]) {
-    return Array.from(new Set(rows.filter((row) => row.fetchable).map((row) => row.host).filter(Boolean)));
-  }
-
-  private freezeRows(rows: readonly NodeListStateItem[]) {
-    return Object.freeze(rows.map((row) => Object.freeze({ ...row })));
-  }
-
-  private acceptDiscoveryRows(rows: readonly NodeListStateItem[]) {
+  private acceptDiscoveryRows(rows: readonly DiscoveryRow[]) {
     this.cancelReachability();
-    this.discoveryRows = rows;
-    this.displayRows = this.freezeRows(rows);
+    this.discoveryFilterRevision = this.filterRevision;
+    const byKey = new Map<string, NodeListStateItem[]>();
+    for (const row of this.rows) {
+      const matches = byKey.get(row.key);
+      if (matches) matches.push(row);
+      else byKey.set(row.key, [row]);
+    }
+    // Discovery can return multiple rows for one endpoint. Reserve the unchanged
+    // occurrences before matching edited occurrences in their prior relative order.
+    const reuse = rows.map((row) => {
+      const matches = byKey.get(row.key);
+      const index = matches?.findIndex((match) => sameDiscoveryFields(match, row)) ?? -1;
+      return index < 0 ? undefined : matches?.splice(index, 1)[0];
+    });
+    this.rows = rows.map((row, index) => {
+      const previous = reuse[index] ?? byKey.get(row.key)?.shift();
+      const reachability = this.state.scope === 'local' ? 'reachable'
+        : previous?.probeHost === row.probeHost ? previous.reachability : 'unknown';
+      const next = {
+        ...row,
+        reachability,
+        rowClass: nodeRowClassName(row.navigable, reachability),
+        nameClass: nodeNameClassName(row.navigable, reachability)
+      };
+      if (!previous) return next;
+      const view = getJQuery().observable(previous);
+      for (const key of Object.keys(next) as (keyof NodeListStateItem)[]) {
+        if (previous[key] !== next[key]) view.setProperty(key, next[key]);
+      }
+      return previous;
+    });
     this.applyRows();
     if (this.state.scope === 'network') {
       this.startReachability();
@@ -475,12 +583,10 @@ export class NodelNodeList extends HTMLElement {
   }
 
   private restartReachability() {
-    if (!this.lastSourceActive || this.state.scope !== 'network' || this.discoveryRows.length === 0) {
+    if (!this.lastSourceActive || this.state.scope !== 'network' || this.discoveryFilterRevision !== this.filterRevision) {
       return;
     }
     this.cancelReachability();
-    this.displayRows = this.freezeRows(this.discoveryRows);
-    this.applyRows();
     this.startReachability();
   }
 
@@ -497,19 +603,18 @@ export class NodelNodeList extends HTMLElement {
       return;
     }
     const generation = ++this.reachabilityGeneration;
-    const filter = this.state.flt;
-    const nodeListScope = this.state.scope;
+    const filterRevision = this.filterRevision;
     const controller = new AbortController();
     this.currentReachabilityGeneration = generation;
     const isCurrent = () => this.currentReachabilityGeneration === generation
       && !controller.signal.aborted
       && scope.isCurrent()
       && this.isConnected
-      && this.state.scope === nodeListScope
-      && this.state.flt === filter;
-    const visibleHosts = this.hostsForRows(this.displayRows.slice(0, this.state.end));
-    const remainingHosts = this.hostsForRows(this.displayRows).filter((host) => !visibleHosts.includes(host));
-    this.reachabilityScheduler.submit([...visibleHosts, ...remainingHosts].map((host) => ({
+      && this.state.scope === 'network'
+      && this.filterRevision === filterRevision;
+    // Rows are already sorted, so unique hosts of the visible slice appear first.
+    const hosts = new Set(this.rows.map((row) => row.probeHost).filter(Boolean));
+    this.reachabilityScheduler.submit(Array.from(hosts, (host) => ({
       host,
       controller,
       isCurrent,
@@ -522,41 +627,33 @@ export class NodelNodeList extends HTMLElement {
       return;
     }
     const reachability = reachable ? 'reachable' : 'unreachable';
-    const rows = this.displayRows.map((row) => row.host === host
-      ? Object.freeze({ ...row, reachable, reachability })
-      : row);
-    this.displayRows = Object.freeze(rows);
-    this.applyRows();
-  }
-
-  private matchesFilter(value: string) {
-    if (!this.state.flt) {
-      return true;
+    for (const row of this.rows) {
+      if (row.probeHost !== host || row.reachability === reachability) continue;
+      const view = getJQuery().observable(row);
+      view.setProperty('rowClass', nodeRowClassName(row.navigable, reachability));
+      view.setProperty('nameClass', nodeNameClassName(row.navigable, reachability));
+      view.setProperty('reachability', reachability);
     }
-
-    return value.toLocaleLowerCase().includes(this.state.flt.toLocaleLowerCase());
   }
 
-  private toLocalRow(entry: NodelLocalNodeEntry, host: string, iconHost: string): NodeListStateItem {
+  private toLocalRow(key: string, entry: NodelLocalNodeEntry): DiscoveryRow {
     const name = entry.name || entry.node || '';
     const nodeName = getSimpleName(name);
     const address = safeNavigationHref(entry.address ?? '')
       ?? (isUsableNodeName(name) ? safeNavigationHref(localNodePath(name)) : null);
 
     return {
+      key,
       name,
       address: address ?? '',
-      host,
-      iconHost,
+      host: '',
+      probeHost: '',
       navigable: address !== null,
-      fetchable: address !== null,
-      reachable: true,
-      reachability: 'reachable',
       sortKey: nodeName,
     };
   }
 
-  private toNetworkRow(entry: NodelNodeUrlEntry): NodeListStateItem {
+  private toNetworkRow(entry: NodelNodeUrlEntry): DiscoveryRow {
     const url = safeRemoteNodeUrl(entry.address);
     const address = url?.href ?? canonicalRemoteNodeHref(entry.address);
     if (!address) {
@@ -566,14 +663,12 @@ export class NodelNodeList extends HTMLElement {
     const name = entry.name || entry.node || getSimpleName(address);
 
     return {
+      key: address,
       name,
       address,
       host,
-      iconHost: host,
+      probeHost: url ? safeHostRestUrl(host)?.host ?? '' : '',
       navigable: url !== null,
-      fetchable: url !== null,
-      reachable: false,
-      reachability: 'unknown',
       sortKey: entry.node || getSimpleName(name),
     };
   }

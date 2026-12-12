@@ -1,4 +1,5 @@
 import { getNodeRestartStatus } from '../api/nodel-host-client';
+import { runWithDeadline } from '../api/request';
 import { getNodePathName } from '../utils/node-name';
 import { isAbortError } from '../utils/errors';
 
@@ -15,6 +16,13 @@ export interface NodeRestartWatcher {
 
 export interface NodeRestartPageOwner {
   release(): void;
+}
+
+/** Internal lease for one successful Params write, independent of script expectations. */
+export interface ParamsRestartWatch {
+  commit(): Promise<void>;
+  matches(detail: NodeRestartDetail): boolean;
+  cancel(): void;
 }
 
 export type NodeRestartExpectationState =
@@ -108,6 +116,18 @@ interface InternalExpectation {
   deadlineTimer: number | null;
 }
 
+interface InternalParamsWatch {
+  endpoint: string;
+  baselineTimestamp: string;
+  committed: boolean;
+  detail: NodeRestartDetail | null;
+  timer: number;
+}
+
+function restartEndpoint() {
+  return new URL('REST/hasRestarted', document.baseURI).href;
+}
+
 export class NodeRestartExpectationCoordinator {
   private disposed = false;
   private timer: number | null = null;
@@ -115,6 +135,9 @@ export class NodeRestartExpectationCoordinator {
   private pollGeneration = 0;
   private pollInFlight = false;
   private lastTimestamp: string | null = null;
+  private lastTimestampEndpoint: string | null = null;
+  private paramsWatch: InternalParamsWatch | null = null;
+  private readonly bindingWrites = new Map<string, number>();
   private nextId = 0;
   private nextGeneration = 0;
   private prepareGeneration = 0;
@@ -171,6 +194,67 @@ export class NodeRestartExpectationCoordinator {
     return this.preparing || this.prepared ? 'preparing' : this.current?.state ?? 'idle';
   }
 
+  beginParamsRestartWatch(signal?: AbortSignal): ParamsRestartWatch | null {
+    const competingWrite = this.paramsWatch !== null;
+    this.cancelParamsRestartWatch();
+    const endpoint = restartEndpoint();
+    // With no baseline or overlapping restart-capable writes, keep plain “Saved”.
+    if (competingWrite || this.bindingWrites.has(endpoint) || this.disposed || !this.pageOwnerCount || this.hasExpectedReload()
+      || !this.lastTimestamp || this.lastTimestampEndpoint !== endpoint) return null;
+    const watch: InternalParamsWatch = {
+      endpoint,
+      baselineTimestamp: this.lastTimestamp,
+      committed: false,
+      detail: null,
+      timer: window.setTimeout(() => this.cancelParamsRestartWatch(watch), NODE_RESTART_EXPECTATION_TIMEOUT_MS)
+    };
+    this.paramsWatch = watch;
+    return {
+      commit: async () => {
+        if (this.paramsWatch !== watch || watch.endpoint !== restartEndpoint()) return;
+        // Only claim an observed transition AFTER success, not what caused it.
+        // A restart already visible here is ambiguous: leave Saved alone and
+        // let the regular poll deliver its independent refresh notification.
+        const status = await runWithDeadline((sampleSignal) => getNodeRestartStatus(
+          { timestamp: null, timeout: 0 }, { cache: 'no-store', redirect: 'error', signal: sampleSignal }
+        ), signal, 1000).catch(() => null);
+        if (this.paramsWatch !== watch || watch.endpoint !== restartEndpoint()
+          || status?.timestamp !== watch.baselineTimestamp) return;
+        watch.committed = true;
+        // An earlier poll might still be holding an old response. Invalidate
+        // its generation before starting the first eligible observing request.
+        this.abortPoll();
+        this.ensurePolling();
+      },
+      matches: (detail) => this.paramsWatch === watch && watch.endpoint === restartEndpoint() && watch.detail === detail,
+      cancel: () => this.cancelParamsRestartWatch(watch)
+    };
+  }
+
+  private cancelParamsRestartWatch(watch = this.paramsWatch) {
+    if (!watch || this.paramsWatch !== watch) return;
+    this.paramsWatch = null;
+    window.clearTimeout(watch.timer);
+  }
+
+  beginBindingsWrite(signal?: AbortSignal | null): () => void {
+    if (this.disposed || signal?.aborted) return () => undefined;
+    const endpoint = restartEndpoint();
+    if (this.paramsWatch?.endpoint === endpoint) this.cancelParamsRestartWatch();
+    this.bindingWrites.set(endpoint, (this.bindingWrites.get(endpoint) ?? 0) + 1);
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      signal?.removeEventListener('abort', release);
+      const count = this.bindingWrites.get(endpoint) ?? 0;
+      if (count > 1) this.bindingWrites.set(endpoint, count - 1);
+      else this.bindingWrites.delete(endpoint);
+    };
+    signal?.addEventListener('abort', release, { once: true });
+    return release;
+  }
+
   async prepare(init?: RequestInit): Promise<PreparedNodeRestartExpectation> {
     if (this.disposed) {
       throw new NodeRestartExpectationObsoleteError();
@@ -179,6 +263,7 @@ export class NodeRestartExpectationCoordinator {
     if (this.preparing || this.prepared || this.current?.state === 'pending' || this.current?.state === 'refreshing') {
       throw new NodeRestartScriptWriteBlockedError();
     }
+    this.cancelParamsRestartWatch();
     const prepareGeneration = ++this.prepareGeneration;
 
     const oldExpectation = this.current?.state === 'unconfirmed' ? this.current : null;
@@ -254,6 +339,7 @@ export class NodeRestartExpectationCoordinator {
     this.preparing = null;
     this.prepared = expectation;
     this.lastTimestamp = expectation.baselineTimestamp;
+    this.lastTimestampEndpoint = restartEndpoint();
     this.clearTimer();
     this.ensurePolling();
     return {
@@ -391,6 +477,8 @@ export class NodeRestartExpectationCoordinator {
       return;
     }
     this.disposed = true;
+    this.cancelParamsRestartWatch();
+    this.bindingWrites.clear();
     this.pageOwnerCount = 0;
     this.prepareGeneration += 1;
     this.preparationAbortController?.abort();
@@ -408,6 +496,7 @@ export class NodeRestartExpectationCoordinator {
   }
 
   private clearPageState() {
+    this.cancelParamsRestartWatch();
     this.prepareGeneration += 1;
     this.preparationAbortController?.abort();
     this.preparationAbortController = null;
@@ -428,6 +517,7 @@ export class NodeRestartExpectationCoordinator {
       this.emit({ type: 'expected-superseded', expectation: this.snapshot(current) });
     }
     this.lastTimestamp = null;
+    this.lastTimestampEndpoint = null;
     this.abortPoll();
     this.resetExpectedFailureRetryDelay();
   }
@@ -512,9 +602,10 @@ export class NodeRestartExpectationCoordinator {
     });
   }
 
-  private recordTimestamp(timestamp: string) {
-    const previousTimestamp = this.lastTimestamp;
+  private recordTimestamp(timestamp: string, endpoint: string) {
+    const previousTimestamp = this.lastTimestampEndpoint === endpoint ? this.lastTimestamp : null;
     this.lastTimestamp = timestamp;
+    this.lastTimestampEndpoint = endpoint;
 
     const tracked = [
       this.current?.state === 'pending' || this.current?.state === 'unconfirmed' ? this.current : null,
@@ -540,7 +631,15 @@ export class NodeRestartExpectationCoordinator {
 
   private emitExternalRestart(previousTimestamp: string | null, timestamp: string) {
     this.lastTimestamp = timestamp;
-    this.emit({ type: 'restart', detail: { previousTimestamp, timestamp } });
+    const detail = { previousTimestamp, timestamp };
+    const watch = this.paramsWatch;
+    if (watch?.committed && !watch.detail && watch.endpoint === restartEndpoint() && watch.baselineTimestamp === previousTimestamp
+      && Date.parse(timestamp) > Date.parse(watch.baselineTimestamp)) {
+      watch.detail = detail;
+    } else {
+      this.cancelParamsRestartWatch();
+    }
+    this.emit({ type: 'restart', detail });
   }
 
   private ensurePolling() {
@@ -642,13 +741,14 @@ export class NodeRestartExpectationCoordinator {
     }
 
     const generation = ++this.pollGeneration;
+    const endpoint = restartEndpoint();
     const controller = new AbortController();
     this.abortController = controller;
     this.pollInFlight = true;
     const tracked = this.current?.state === 'pending' || this.current?.state === 'unconfirmed'
       ? this.current
       : this.prepared;
-    const timestamp = tracked ? tracked.baselineTimestamp : this.lastTimestamp;
+    const timestamp = tracked ? tracked.baselineTimestamp : this.lastTimestampEndpoint === endpoint ? this.lastTimestamp : null;
     const expected = Boolean(tracked);
     let pollFailed = false;
     let pollFailureDelayMs = this.expectedFailureRetryDelayMs;
@@ -657,12 +757,12 @@ export class NodeRestartExpectationCoordinator {
       const status = await getNodeRestartStatus({
         timestamp,
         timeout: expected ? NODE_RESTART_LONG_POLL_TIMEOUT_MS : timestamp ? NODE_RESTART_LONG_POLL_TIMEOUT_MS : 0
-      }, { signal: controller.signal });
-      if (this.disposed || generation !== this.pollGeneration || controller.signal.aborted) {
+      }, { signal: controller.signal, ...(this.paramsWatch?.committed ? { cache: 'no-store', redirect: 'error' } as const : {}) });
+      if (this.disposed || generation !== this.pollGeneration || controller.signal.aborted || endpoint !== restartEndpoint()) {
         return;
       }
       if (typeof status.timestamp === 'string') {
-        this.recordTimestamp(status.timestamp);
+        this.recordTimestamp(status.timestamp, endpoint);
       }
       this.resetExpectedFailureRetryDelay();
     } catch (error) {
@@ -693,6 +793,14 @@ export class NodeRestartExpectationCoordinator {
 }
 
 export const nodeRestartCoordinator = new NodeRestartExpectationCoordinator();
+
+export function beginParamsRestartWatch(signal?: AbortSignal) {
+  return nodeRestartCoordinator.beginParamsRestartWatch(signal);
+}
+
+export function beginBindingsWrite(signal?: AbortSignal | null) {
+  return nodeRestartCoordinator.beginBindingsWrite(signal);
+}
 
 export function subscribeNodeRestart(listener: NodeRestartEventListener): NodeRestartWatcher {
   return nodeRestartCoordinator.subscribe(listener);

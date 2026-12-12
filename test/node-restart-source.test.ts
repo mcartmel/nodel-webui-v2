@@ -1,4 +1,5 @@
 import { flushMicrotasks } from './helpers';
+import type { NodeRestartDetail } from '../src/data/node-restart-source';
 
 const restartMock = vi.hoisted(() => ({
   getNodeRestartStatus: vi.fn()
@@ -85,6 +86,97 @@ describe('node-restart-source', () => {
     expect(restartMock.getNodeRestartStatus).not.toHaveBeenCalled();
 
     watcher.dispose();
+  });
+
+  it('matches only a fresh poll ordered after the successful save and its old-generation sample', async () => {
+    const before = '2026-01-01T00:00:00Z';
+    const after = '2026-01-01T00:00:01Z';
+    const heldPoll = deferred<{ timestamp: string }>();
+    const sample = deferred<{ timestamp: string }>();
+    const freshPoll = deferred<{ timestamp: string }>();
+    restartMock.getNodeRestartStatus.mockResolvedValueOnce({ timestamp: before })
+      .mockReturnValueOnce(heldPoll.promise).mockReturnValueOnce(sample.promise).mockReturnValueOnce(freshPoll.promise);
+    const { NodeRestartExpectationCoordinator } = await loadSource();
+    const coordinator = new NodeRestartExpectationCoordinator();
+    coordinator.acquirePageOwner();
+    const observations: NodeRestartDetail[] = [];
+    coordinator.subscribe((event) => { if (event.type === 'restart') observations.push(event.detail); });
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(5000);
+    const watch = coordinator.beginParamsRestartWatch()!;
+    expect(restartMock.getNodeRestartStatus).toHaveBeenCalledTimes(2); // No pre-write wait or sample.
+    const committed = watch.commit(); // Save succeeded.
+    expect(restartMock.getNodeRestartStatus).toHaveBeenLastCalledWith({ timestamp: null, timeout: 0 }, expect.objectContaining({ cache: 'no-store' }));
+    sample.resolve({ timestamp: before });
+    await committed;
+    expect(restartMock.getNodeRestartStatus).toHaveBeenLastCalledWith({ timestamp: before, timeout: 5000 }, expect.objectContaining({ cache: 'no-store' }));
+    heldPoll.resolve({ timestamp: after }); // Even a transport that ignores abort cannot confirm.
+    await flushMicrotasks();
+    expect(observations).toEqual([]);
+    freshPoll.resolve({ timestamp: after });
+    await flushMicrotasks();
+    expect(observations[0]).toEqual({ previousTimestamp: before, timestamp: after });
+    expect(watch.matches(observations[0]!)).toBe(true);
+    expect(watch.matches({ ...observations[0]! })).toBe(false);
+    restartMock.getNodeRestartStatus.mockResolvedValue({ timestamp: 'later' });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(watch.matches(observations[0]!)).toBe(false);
+    expect(watch.matches(observations[1]!)).toBe(false);
+    coordinator.dispose();
+  });
+
+  it('cannot commit a Params watch superseded by a script reservation or a competing Params host', async () => {
+    restartMock.getNodeRestartStatus.mockResolvedValue({ timestamp: '2026-01-01T00:00:00Z' });
+    const { NodeRestartExpectationCoordinator } = await loadSource();
+    const coordinator = new NodeRestartExpectationCoordinator();
+    coordinator.acquirePageOwner();
+    let observed: NodeRestartDetail | undefined;
+    coordinator.subscribe((event) => { if (event.type === 'restart') observed = event.detail; });
+    await flushMicrotasks();
+    const otherHost = coordinator.beginParamsRestartWatch()!;
+    expect(coordinator.beginParamsRestartWatch()).toBeNull();
+    await otherHost.commit();
+    const beforeScript = coordinator.beginParamsRestartWatch()!;
+    coordinator.cancel(await coordinator.prepare());
+    await beforeScript.commit();
+    restartMock.getNodeRestartStatus.mockResolvedValue({ timestamp: '2026-01-01T00:00:01Z' });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(observed).toBeDefined();
+    expect(otherHost.matches(observed!)).toBe(false);
+    expect(beforeScript.matches(observed!)).toBe(false);
+    coordinator.dispose();
+  });
+
+  it('blocks Params watches until every same-node binding write releases, including on abort', async () => {
+    const before = '2026-01-01T00:00:00Z';
+    restartMock.getNodeRestartStatus.mockResolvedValue({ timestamp: before });
+    const { NodeRestartExpectationCoordinator } = await loadSource();
+    const coordinator = new NodeRestartExpectationCoordinator();
+    coordinator.acquirePageOwner();
+    coordinator.subscribe(() => {});
+    await flushMicrotasks();
+    const earlier = coordinator.beginParamsRestartWatch()!;
+    const release = coordinator.beginBindingsWrite();
+    const controller = new AbortController();
+    const releaseAborted = coordinator.beginBindingsWrite(controller.signal);
+    await earlier.commit();
+    expect(restartMock.getNodeRestartStatus).toHaveBeenCalledTimes(1);
+    expect(coordinator.beginParamsRestartWatch()).toBeNull();
+    controller.abort();
+    releaseAborted();
+    expect(coordinator.beginParamsRestartWatch()).toBeNull();
+
+    window.history.replaceState(undefined, '', '/nodes/Other/nodel.html');
+    await vi.advanceTimersByTimeAsync(5000);
+    const other = coordinator.beginParamsRestartWatch();
+    expect(other).not.toBeNull();
+    other?.cancel();
+    window.history.replaceState(undefined, '', '/nodes/TestNode/nodel.html');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(coordinator.beginParamsRestartWatch()).toBeNull();
+    release();
+    expect(coordinator.beginParamsRestartWatch()).not.toBeNull();
+    coordinator.dispose();
   });
 
   it('prepares, commits, and cancels a generation without losing a change before commit', async () => {
