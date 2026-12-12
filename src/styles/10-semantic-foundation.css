@@ -228,7 +228,7 @@
     }
 
     .nodel-toolbar-nav-list {
-      @apply flex-wrap overflow-visible pb-0;
+      @apply flex-wrap justify-end overflow-visible pb-0;
     }
 
     .nodel-toolbar-actions {
