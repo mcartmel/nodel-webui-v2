@@ -7,13 +7,24 @@ import type * as Model from '../src/experiments/konva-canvas/remembered-map-mode
 import type * as Store from '../src/experiments/konva-canvas/remembered-map-store';
 import type * as Writer from '../src/experiments/konva-canvas/remembered-map-writer';
 import type * as ViewState from '../src/experiments/konva-canvas/remembered-view-state';
+import type * as Footprint from '../src/experiments/konva-canvas/card-footprint';
 import type * as Lanes from '../src/experiments/konva-canvas/lane-reservations';
+import type * as Routing from '../src/experiments/konva-canvas/retained-routing';
 import type * as MoveScene from '../src/experiments/konva-canvas/main';
+import type * as LocalGraphModule from '../src/experiments/konva-canvas/local-graph';
+import type * as Projection from '../src/experiments/konva-canvas/remembered-projection';
 import type * as PortableCodec from '../src/experiments/konva-canvas/portable-layout-codec';
 
 let vite: ViteDevServer;
 let http: Server;
 let origin: string;
+const retained = process.env.VITE_KONVA_ROUTING !== '0';
+
+async function awaitRetainedReady(page: Page, wires: number) {
+  if (!retained) return;
+  await expect(page.locator('.canvas-stage')).toHaveAttribute('data-route-ready', 'true');
+  await expect(page.locator('.canvas-stage')).toHaveAttribute('data-route-status', new RegExp(`"pending":0,.*"mounted":${wires},`));
+}
 
 declare global {
   interface Window {
@@ -25,7 +36,55 @@ declare global {
     };
     rollbackIdbAudit: string[];
     listActualRollbackDatabases(): Promise<IDBDatabaseInfo[]>;
+    layoutDialogAudit: string[];
+    layoutFocusAudit: string[];
+    heldLayoutTransaction?: { started: boolean; finished: string; release(): void };
   }
+}
+
+async function auditLayoutInteraction(page: Page) {
+  await page.evaluate(() => {
+    const dialogs = window.layoutDialogAudit = [] as string[];
+    const focus = window.layoutFocusAudit = [] as string[];
+    const { showModal, close } = HTMLDialogElement.prototype;
+    HTMLDialogElement.prototype.showModal = function (this: HTMLDialogElement) { dialogs.push('showModal'); showModal.call(this); };
+    HTMLDialogElement.prototype.close = function (this: HTMLDialogElement, value?: string) { dialogs.push('close'); close.call(this, value); };
+    new MutationObserver(records => {
+      for (const record of records) if (record.target instanceof HTMLDialogElement) dialogs.push('open attribute changed');
+    }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['open'] });
+    for (const event of ['focusin', 'focusout']) document.addEventListener(event, e => {
+      if (e.target instanceof HTMLElement) focus.push(`${event}:${e.target.getAttribute('aria-label') ?? e.target.className ?? e.target.tagName}`);
+    });
+  });
+}
+
+// Keep the real readwrite transaction open with successive requests: the
+// adapter must not observe completion (or publish a scene) before release.
+async function holdLayoutTransaction(page: Page) {
+  await page.evaluate(async () => {
+    const module = '/src/experiments/konva-canvas/remembered-map-adapter.ts';
+    const { REMEMBERED_DB_NAME, REMEMBERED_DB_ROWS } = await import(module) as typeof Adapter;
+    let hold = true;
+    const gate = window.heldLayoutTransaction = { started: false as boolean, finished: '', release: () => { hold = false; } };
+    const transaction = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (this: IDBDatabase, names, mode, options) {
+      const tx = transaction.call(this, names, mode, options);
+      if (this.name === REMEMBERED_DB_NAME && mode === 'readwrite' && !gate.started) {
+        gate.started = true;
+        tx.addEventListener('complete', () => { gate.finished = 'complete'; });
+        tx.addEventListener('abort', () => { gate.finished = 'abort'; });
+        const store = tx.objectStore(REMEMBERED_DB_ROWS);
+        const keepAlive = () => { if (hold) store.get(['layout-test-keepalive']).onsuccess = keepAlive; };
+        keepAlive();
+      }
+      return tx;
+    };
+  });
+  return {
+    started: () => page.evaluate(() => window.heldLayoutTransaction?.started),
+    finished: () => page.evaluate(() => window.heldLayoutTransaction?.finished),
+    release: () => page.evaluate(() => window.heldLayoutTransaction?.release())
+  };
 }
 
 test.beforeAll(async () => {
@@ -63,9 +122,9 @@ async function seedLegacyPin(page: Page, logicalKey: string, x: number, y: numbe
   }, { storageKey: LEGACY_KEY, logicalKey, x, y });
 }
 
-async function seedTopology(page: Page) {
+async function seedTopology(page: Page, pinned = true) {
   await navigate(page);
-  const saved = await page.evaluate(async ({ pathname, owner, old, next }) => {
+  const saved = await page.evaluate(async ({ pathname, owner, old, next, pinned }) => {
     const store = window.rememberedFixture.store(pathname);
     const { revision } = await store.read();
     const rows = [{ key: owner, name: 'Owner' }, { key: old, name: 'Old Peer' }, { key: next, name: 'New Peer' }];
@@ -76,14 +135,14 @@ async function seedTopology(page: Page) {
     return store.commit(revision!, {
       cards: new Map(rows.map(row => [row.key, { ...row, lastSeenAt: 1_700_000_000_000 }])),
       assignments: new Map(assignments.map(row => [JSON.stringify(['binding', owner, row.kind, `simple:${row.alias.toLowerCase()}`]), row])),
-      positions: new Map(rows.map((row, i) => [row.key, { x: 30 + i * 365, y: 78, pinned: true }])),
+      positions: new Map(rows.map((row, i) => [row.key, { x: 30 + i * 365, y: 78, pinned }])),
       camera: { cx: 490, cy: 280, scale: 0.85 }
     });
-  }, { pathname: TOPOLOGY, owner: OWNER, old: OLD, next: NEW });
+  }, { pathname: TOPOLOGY, owner: OWNER, old: OLD, next: NEW, pinned });
   expect(saved.status).toBe('committed');
 }
 
-async function wireFixture(page: Page, options: { failInventory?: boolean; empty?: boolean; failedOwner?: boolean; mode?: 'retarget' | 'original' }) {
+async function wireFixture(page: Page, options: { failInventory?: boolean; empty?: boolean; failedOwner?: boolean; mode?: 'retarget' | 'original'; holdOwner?: boolean }) {
   let unlock!: () => void;
   const hold = new Promise<void>(resolve => { unlock = resolve; });
   const requests: string[] = [];
@@ -91,7 +150,7 @@ async function wireFixture(page: Page, options: { failInventory?: boolean; empty
     const { pathname } = new URL(route.request().url());
     const method = route.request().method();
     requests.push(`${method} ${pathname}`);
-    await hold;
+    if (!options.holdOwner || pathname === '/nodes/Owner/REST/remote') await hold;
     if (pathname === '/REST') {
       await route.fulfill({ status: options.failInventory ? 503 : 200,
         json: { nodes: options.empty || options.failInventory ? {} : options.failedOwner ? { Owner: {}, Stranger: {} } : { Owner: {}, 'New Peer': {} } } });
@@ -108,6 +167,309 @@ async function wireFixture(page: Page, options: { failInventory?: boolean; empty
   return { requests, unlock };
 }
 
+function powerSocketPoint(page: Page) {
+  return page.evaluate(() => {
+    type Drawable = NativeShape & { getAbsolutePosition(): { x: number; y: number }; getContent(): HTMLElement };
+    const stage = (window as unknown as { Konva: { stages: Drawable[] } }).Konva.stages[0]!;
+    const card = stage.find('.topology-card').find(card => card.find('Text').some(text => text.text() === 'Owner'))!;
+    const socket = card.find('Circle').find(shape => /Power/u.test(String(shape.getAttr('accessibleDescription')))) as Drawable;
+    const canvas = stage.getContent().getBoundingClientRect();
+    const pixel = socket.getAbsolutePosition();
+    return { x: canvas.left + pixel.x - 2, y: canvas.top + pixel.y };
+  });
+}
+
+function hasTraceInk(page: Page) {
+  return page.evaluate(() => {
+    type TraceLayer = NativeShape & { getNativeCanvasElement(): HTMLCanvasElement };
+    const stage = (window as unknown as { Konva: { stages: NativeShape[] } }).Konva.stages[0]!;
+    const canvas = (stage.find('.trace-ink')[0] as TraceLayer).getNativeCanvasElement();
+    return new Uint32Array(canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data.buffer).some(pixel => pixel !== 0);
+  });
+}
+
+test('a cached Power socket press cannot trace its replacement after live retargeting', async ({ page }) => {
+  await seedTopology(page);
+  const fixture = await wireFixture(page, { mode: 'retarget' });
+  try {
+    await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on`);
+    await expect(page.locator('[data-fixture-summary]')).toContainText('2 last-known wires');
+    const cached = (await scene(page)).wires.find(wire => wire.kind === 'action')!;
+    expect(cached.historical).toBe(true);
+    const point = await powerSocketPoint(page);
+    await page.mouse.move(point.x, point.y);
+    await page.mouse.down();
+    fixture.unlock();
+    await expect(page.locator('[data-fixture-summary]')).toContainText('1 live wires · 0 last-known wires');
+    expect((await scene(page)).wires).toEqual([{ ...cached, historical: false }]);
+    await page.mouse.up();
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    expect(await hasTraceInk(page)).toBe(false);
+    const replacement = await powerSocketPoint(page);
+    await page.mouse.click(replacement.x, replacement.y);
+    await expect.poll(() => hasTraceInk(page)).toBe(true);
+  } finally { fixture.unlock(); }
+});
+
+async function cachedPowerWirePoint(page: Page) {
+  const owner = await physicalCardPoint(page, 'Owner');
+  const peer = await physicalCardPoint(page, 'Old Peer');
+  return page.evaluate(({ owner, peer }) => {
+      type HitStage = NativeShape & { getContent(): HTMLElement; getIntersection(point: { x: number; y: number }): NativeShape | null };
+      const stage = (window as unknown as { Konva: { stages: HitStage[] } }).Konva.stages[0]!;
+      const rect = stage.getContent().getBoundingClientRect();
+      const middle = (owner.x + peer.x) / 2;
+      for (let x = middle - 40; x <= middle + 40; x += 8) {
+        for (let y = owner.y - 22; y < owner.y + 112; y += 2) {
+          if ([-2, 0, 2].every(offset => stage.getIntersection({ x: x - rect.left, y: y - rect.top + offset })?.getAttr('bindingAlias') === 'Power') &&
+              stage.getContent().contains(document.elementFromPoint(x, y))) return { x, y };
+        }
+      }
+      throw new Error('No visible cached Power wire');
+  }, { owner, peer });
+}
+
+test('connection inspector shows last-known evidence and rejects a cached wire release after retargeting', async ({ page }) => {
+  await seedTopology(page);
+  const fixture = await wireFixture(page, { mode: 'retarget', holdOwner: true });
+  try {
+    await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on`);
+    await expect(page.locator('[data-fixture-summary]')).toContainText('2 last-known wires');
+    const panel = page.getByRole('dialog', { name: /^Connection details/ });
+    const owner = await physicalCardPoint(page, 'Owner');
+    const wire = await cachedPowerWirePoint(page);
+    await page.mouse.click(wire.x, wire.y);
+    await expect(panel).toContainText('Exact binding');
+    await expect(panel).toContainText('Last-known, unconfirmed');
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Escape');
+    await expect.poll(() => hasTraceInk(page)).toBe(false);
+
+    await page.mouse.click(owner.x, owner.y);
+    await expect(panel.locator('.canvas-binding-node-name')).toHaveText('Owner');
+    await expect(panel.locator('[data-binding-id]')).toHaveCount(2);
+    await page.mouse.move(wire.x, wire.y);
+    await page.mouse.down();
+    fixture.unlock();
+    await expect(page.locator('[data-fixture-summary]')).toContainText('1 live wires · 0 last-known wires');
+    await page.mouse.up();
+    await expect(panel.locator('.canvas-binding-node-name')).toHaveText('Owner');
+    await expect(panel.locator('[data-binding-id]')).toHaveCount(1);
+    await expect(panel).not.toContainText('Exact binding');
+    await expect(panel).not.toContainText('Old Peer');
+    await expect(panel).toContainText('New Peer');
+    expect(await hasTraceInk(page)).toBe(false);
+  } finally { fixture.unlock(); }
+});
+
+for (const mode of ['retarget', 'original'] as const) test(`exact remembered trace ${mode === 'retarget' ? 'clears on retarget' : 'survives evidence promotion'}`, async ({ page }) => {
+  await seedTopology(page);
+  const fixture = await wireFixture(page, { mode, holdOwner: true });
+  try {
+    await page.goto(`${origin}${TOPOLOGY}?source=local&previewMs=0`);
+    const summary = page.locator('[data-fixture-summary]');
+    await expect(summary).toContainText('2 last-known wires');
+    const wire = await cachedPowerWirePoint(page);
+    const panel = page.getByRole('dialog', { name: /^Connection details/ });
+    await page.mouse.click(wire.x, wire.y);
+    await expect(panel).toContainText('Last-known, unconfirmed');
+    await expect.poll(() => hasTraceInk(page)).toBe(true);
+    fixture.unlock();
+    await expect(summary).toContainText(`${mode === 'original' ? 2 : 1} live wires · 0 last-known wires`);
+    if (mode === 'original') {
+      await expect(panel).toContainText('Alias: Power · Owner: Owner · Current');
+      await expect.poll(() => hasTraceInk(page)).toBe(true);
+    } else {
+      await expect(panel).toBeHidden();
+      await expect.poll(() => hasTraceInk(page)).toBe(false);
+    }
+  } finally { fixture.unlock(); }
+});
+
+test('clearing the remembered map dismisses its disconnected card inspector', async ({ page }) => {
+  await navigate(page);
+  await page.evaluate(async pathname => {
+    const store = window.rememberedFixture.store(pathname);
+    const { revision } = await store.read();
+    const key = 'simple:isolated';
+    await store.commit(revision!, { cards: new Map([[key, { key, name: 'Isolated', lastSeenAt: 1_700_000_000_000 }]]) });
+  }, TOPOLOGY);
+  (await wireFixture(page, { failInventory: true })).unlock();
+  await page.goto(`${origin}${TOPOLOGY}?source=local&previewMs=0`);
+  await expect(page.locator('[data-fixture-summary]')).toContainText('1 last-known cards');
+  const point = await physicalCardPoint(page, 'Isolated');
+  await page.mouse.click(point.x, point.y);
+  const inspector = page.getByRole('dialog', { name: 'Connection details Isolated' });
+  await expect(inspector).toBeVisible();
+  await page.getByRole('button', { name: 'Clear device map' }).click();
+  await page.getByRole('dialog').filter({ hasText: 'saved cards, wires, layout' }).getByRole('button', { name: 'Clear device map' }).click();
+  await expect(page.locator('[data-fixture-summary]')).toContainText('0 last-known cards');
+  await expect(inspector).toBeHidden();
+});
+
+test('clearing the remembered map keeps mounted live promotions beyond the eight-card cut', async ({ page }) => {
+  await navigate(page);
+  const liveNames = Array.from({ length: 10 }, (_, i) => `Current${i}`);
+  await page.evaluate(async ({ pathname, names }) => {
+    const store = window.rememberedFixture.store(pathname);
+    const { revision } = await store.read();
+    const cards = names.map(name => ({ key: `simple:${name.toLowerCase()}`, name, lastSeenAt: 1_700_000_000_000 }));
+    await store.commit(revision!, {
+      cards: new Map(cards.map(row => [row.key, row])),
+      positions: new Map(cards.map(({ key }, i) => [key, { x: 45 + i % 4 * 330, y: 65 + Math.floor(i / 4) * 150, pinned: true }]))
+    });
+  }, { pathname: TOPOLOGY, names: [...liveNames, 'Discarded'] });
+  (await wireFixture(page, { failInventory: true })).unlock();
+  await page.goto(`${origin}${TOPOLOGY}?source=local&previewMs=0`);
+  const summary = page.locator('[data-fixture-summary]');
+  await expect(summary).toContainText('11 last-known cards');
+  const before = (await scene(page)).cards;
+  await page.evaluate(async liveNames => {
+    const projectionPath = '/src/experiments/konva-canvas/remembered-projection.ts';
+    const graphPath = '/src/experiments/konva-canvas/local-graph.ts';
+    const { RememberedProjection } = await import(projectionPath) as typeof Projection;
+    const { buildLocalGraph } = await import(graphPath) as typeof LocalGraphModule;
+    const clearHistory = RememberedProjection.prototype.clearHistory;
+    RememberedProjection.prototype.clearHistory = function () {
+      // Queue live observations at the clear boundary, after the cards are
+      // mounted but before any of their display patches have been published.
+      this.attach(buildLocalGraph({ locals: liveNames.map(name => ({ name, readState: 'not-requested' })) }), [], Date.now());
+      return clearHistory.call(this);
+    };
+  }, liveNames);
+  await page.getByRole('button', { name: 'Clear device map' }).click();
+  await page.getByRole('dialog').filter({ hasText: 'saved cards, wires, layout' }).getByRole('button', { name: 'Clear device map' }).click();
+  await expect(summary).toContainText('10 live cards · 0 last-known cards');
+  const positions = (rows: typeof before) => rows.map(({ id, x, y }) => ({ id, x, y })).sort((a, b) => a.id.localeCompare(b.id));
+  expect(positions((await scene(page)).cards)).toEqual(positions(before.filter(card => !card.text.includes('Discarded'))));
+});
+
+test('a delayed socket-only patch clears its trace and restores Selected wire visibility', async ({ page }) => {
+  test.skip(process.env.VITE_KONVA_READABLE === '0', 'Requires Selected wire visibility');
+  await seedTopology(page);
+  const fixture = await wireFixture(page, { mode: 'retarget', holdOwner: true });
+  try {
+    await page.goto(`${origin}${TOPOLOGY}?source=local&previewMs=0`);
+    const summary = page.locator('[data-fixture-summary]');
+    await expect(summary).toContainText('2 last-known wires');
+    await page.getByRole('button', { name: 'View', exact: true }).click();
+    await page.locator('[data-wire-visibility-choice][value="selected"]').check();
+    await page.keyboard.press('Escape');
+    const owner = await physicalCardPoint(page, 'Owner');
+    await page.mouse.click(owner.x, owner.y);
+    await page.getByRole('dialog', { name: 'Connection details Owner' }).getByRole('button', { name: 'Close' }).click();
+    const socket = await page.evaluate(() => {
+      type Drawable = NativeShape & { getAbsolutePosition(): { x: number; y: number }; getContent(): HTMLElement };
+      const stage = (window as unknown as { Konva: { stages: Drawable[] } }).Konva.stages[0]!;
+      const card = stage.find('.topology-card').find(card => card.find('Text').some(label => label.text() === 'Old Peer'))!;
+      const socket = card.find('Circle').find(shape => /\bOn\b/u.test(String(shape.getAttr('accessibleDescription')))) as Drawable;
+      const rect = stage.getContent().getBoundingClientRect();
+      const { x, y } = socket.getAbsolutePosition();
+      return { x: rect.left + x, y: rect.top + y };
+    });
+    await page.mouse.click(socket.x, socket.y);
+    await expect.poll(() => hasTraceInk(page)).toBe(true);
+    await page.evaluate(async () => {
+      const module = '/src/experiments/konva-canvas/remembered-projection.ts';
+      const { RememberedProjection } = await import(module) as typeof Projection;
+      const take = RememberedProjection.prototype.take;
+      RememberedProjection.prototype.take = function (height, place, _cards, wires, includeFar) {
+        // Simulate an exhausted card budget: publish the removed wire first.
+        const cut = take.call(this, height, place, 0, wires, includeFar);
+        if (cut.wires.some(({ edge }) => !edge)) RememberedProjection.prototype.take = take;
+        return cut;
+      };
+    });
+    fixture.unlock();
+    await expect(summary).toContainText('1 live wires · 0 last-known wires');
+    await expect.poll(() => hasTraceInk(page)).toBe(false);
+    await expect.poll(() => page.evaluate(() => {
+      const stage = (window as unknown as { Konva: { stages: NativeShape[] } }).Konva.stages[0]!;
+      return stage.find('.topology-wire').filter(wire => wire.getAttr('visible') !== false).length;
+    })).toBe(1);
+  } finally { fixture.unlock(); }
+});
+
+for (const drag of [false, true]) test(`unrelated live enrichment preserves ${drag ? 'Pan drag handoff' : 'a physical socket tap'}`, async ({ page }) => {
+  await seedTopology(page);
+  let allowLate!: () => void;
+  const late = new Promise<void>(resolve => { allowLate = resolve; });
+  await page.route(/\/(?:REST(?:\/|$)|nodes\/)/u, async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/REST') await route.fulfill({ json: { nodes: { Owner: {}, 'Old Peer': {}, 'New Peer': {}, Stranger: {} } } });
+    else if (path === '/REST/nodeURLs') await route.fulfill({ json: [] });
+    else if (path === '/nodes/Stranger/REST/remote') { await late; await route.fulfill({ json: {} }); }
+    else if (path === '/nodes/Owner/REST/remote') await route.fulfill({ json: { actions: { Power: { node: 'Old Peer', action: 'On' } } } });
+    else await route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on&previewMs=0`);
+    await expect.poll(async () => (await scene(page)).wires.some(wire => !wire.historical && wire.kind === 'action')).toBe(true);
+    const point = await powerSocketPoint(page);
+    const before = (await scene(page)).cards.find(card => card.text.includes('Owner'))!;
+    await page.mouse.move(point.x, point.y);
+    await page.mouse.down();
+    allowLate();
+    await expect(page.locator('[data-fixture-summary]')).toContainText('scheduler settled');
+    if (drag) await page.mouse.move(point.x + 35, point.y + 17, { steps: 4 });
+    await page.mouse.up();
+    if (drag) await expect.poll(async () => (await scene(page)).cards.find(card => card.id === before.id)?.x).toBeGreaterThan(before.x);
+    else await expect.poll(() => hasTraceInk(page)).toBe(true);
+  } finally { allowLate(); }
+});
+
+test('keyboard card focus and Escape immediately update selected-only wire hit ownership', async ({ page }) => {
+  test.skip(process.env.VITE_KONVA_READABLE === '0', 'Selected-only requires the readable topology');
+  await seedTopology(page);
+  (await wireFixture(page, { failInventory: true })).unlock();
+  await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on`);
+  await expect(page.locator('[data-fixture-summary]')).toContainText('2 last-known wires');
+  await page.getByRole('button', { name: 'View', exact: true }).click();
+  await page.locator('[data-wire-visibility-choice][value="selected"]').check();
+  await page.getByRole('button', { name: 'View', exact: true }).press('Escape');
+  const listening = () => page.evaluate(() => {
+    type Shape = NativeShape & { listening(): boolean };
+    const stage = (window as unknown as { Konva: { stages: Shape[] } }).Konva.stages[0]!;
+    return (stage.find('.topology-wire') as Shape[]).filter(wire => wire.listening()).length;
+  });
+  expect(await listening()).toBe(0);
+  const surface = page.locator('.canvas-stage');
+  await surface.focus();
+  await expect.poll(async () => {
+    if (await listening()) return true;
+    await surface.press('ArrowRight');
+    return false;
+  }).toBe(true);
+  await surface.press('Escape');
+  expect(await listening()).toBe(0);
+});
+
+test('a traced historical wire is repainted without dashes when the same binding becomes current', async ({ page }) => {
+  await seedTopology(page);
+  const fixture = await wireFixture(page, { mode: 'original' });
+  try {
+    await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on`);
+    await expect(page.locator('[data-fixture-summary]')).toContainText('2 last-known wires');
+    const wire = (await scene(page)).wires.find(({ kind }) => kind === 'action')!;
+    await page.evaluate(id => {
+      type TraceLayer = NativeShape & { getNativeCanvasElement(): HTMLCanvasElement };
+      const stage = (window as unknown as { Konva: { stages: NativeShape[] } }).Konva.stages[0]!;
+      const canvas = (stage.find('.trace-ink')[0] as TraceLayer).getNativeCanvasElement();
+      const ctx = canvas.getContext('2d')!;
+      const setDash = ctx.setLineDash.bind(ctx), clear = ctx.clearRect.bind(ctx);
+      ctx.clearRect = (...args) => { canvas.dataset.dashed = 'false'; clear(...args); };
+      ctx.setLineDash = segments => { const dash = [...segments]; if (dash.length) canvas.dataset.dashed = 'true'; setDash(dash); };
+      canvas.dataset.tracedWire = id;
+    }, wire.id);
+    await selectNative(page, '.topology-wire', wire.id);
+    const canvas = page.locator('canvas[data-traced-wire]');
+    await expect(canvas).toHaveAttribute('data-dashed', 'true');
+    fixture.unlock();
+    await expect.poll(async () => (await scene(page)).wires.find(({ id }) => id === wire.id)?.historical).toBe(false);
+    await expect(canvas).toHaveAttribute('data-dashed', 'false');
+  } finally { fixture.unlock(); }
+});
+
 interface NativeShape {
   id(): string;
   x(): number;
@@ -122,9 +484,141 @@ interface NativeShape {
   fire(name: string, event: { evt: { button: number } }, bubble: boolean): void;
 }
 
+async function cardFootprint(page: Page, name: string) {
+  return page.evaluate(name => {
+    const stage = (window as unknown as { Konva?: { stages: NativeShape[] } }).Konva?.stages[0];
+    const card = stage?.find('.topology-card').find(shape => shape.find('Text').some(label => label.text() === name));
+    if (!card) return null;
+    const body = card.find('Rect')[0]!;
+    const sockets = card.find('Circle').filter(shape => typeof shape.getAttr('portId') === 'string');
+    return { x: card.x(), y: card.y(), height: body.height(), left: sockets.filter(shape => shape.x() === 0).length,
+      right: sockets.filter(shape => shape.x() === body.width()).length };
+  }, name);
+}
+
+for (const scenario of ['partial', 'asymmetric', 'compact', 'pending pin'] as const) {
+  test(`P1 ${scenario}: cached sockets reconcile to current bindings without moving retained cards`, async ({ page }, info) => {
+    test.skip(process.env.VITE_KONVA_READABLE === '0', 'Requires the P1 sizing rollout');
+    await navigate(page);
+    const at = Date.now();
+    const initial = await page.evaluate(async ({ path, at, scenario }) => {
+      const store = window.rememberedFixture.store(path);
+      const { revision } = await store.read();
+      const names = ['Hub', 'Source', 'Blocker'];
+      const cards = names.map(name => ({ key: `simple:${name.toLowerCase()}`, name, lastSeenAt: at }));
+      const outbound = scenario === 'asymmetric' ? 10 : 1;
+      const rows: Model.RememberedAssignment[] = Array.from({ length: outbound }, (_, i) => ({
+        kind: 'action', ownerKey: 'simple:hub', alias: `Call ${i}`, targetKey: 'simple:source', endpoint: 'Shared'
+      }));
+      if (scenario === 'asymmetric') rows.push({ kind: 'action', ownerKey: 'simple:source', alias: 'Send 0', targetKey: 'simple:hub', endpoint: 'Receive 0' });
+      const positions = [{ x: 0, y: 0, pinned: true }, { x: 390, y: 0, pinned: scenario !== 'compact' },
+        { x: 0, y: scenario === 'partial' ? 110 + 26 * 4 + 28 : scenario === 'pending pin' ? 164 : 560, pinned: true }];
+      return store.commit(revision!, { cards: new Map(cards.filter(card => scenario !== 'pending pin' || card.name !== 'Blocker').map(card => [card.key, card])),
+        assignments: new Map(rows.map(row => [JSON.stringify(['binding', row.ownerKey, row.kind, `simple:${row.alias.toLowerCase().replaceAll(' ', '')}`]), row])),
+        positions: new Map(cards.map((card, i) => [card.key, positions[i]!])), camera: { cx: 300, cy: 250, scale: 0.8 } });
+    }, { path: TOPOLOGY, at, scenario });
+    expect(initial.status).toBe('committed');
+    let unlock!: () => void;
+    const held = new Promise<void>(resolve => { unlock = resolve; });
+    const outbound = Object.fromEntries(Array.from({ length: scenario === 'asymmetric' ? 10 : 8 }, (_, i) =>
+      [`Call ${i}`, { node: 'Source', action: 'Shared' }]));
+    const inbound = Object.fromEntries(Array.from({ length: scenario === 'asymmetric' ? 10 : 8 }, (_, i) =>
+      [`Send ${i}`, { node: 'Hub', action: `Receive ${i}` }]));
+    await page.route(/\/(?:REST(?:\/|$)|nodes\/)/u, async route => {
+      const { pathname } = new URL(route.request().url());
+      await held;
+      if (pathname === '/REST') return route.fulfill({ json: { nodes: scenario === 'pending pin' ? { Hub: {}, Source: {} } : { Hub: {}, Source: {}, Blocker: {} } } });
+      if (pathname === '/REST/nodeURLs' || pathname === '/REST/nodeURLsForNode') return route.fulfill({ json: [] });
+      if (pathname === '/nodes/Hub/REST/remote') return route.fulfill({ json: { actions: outbound } });
+      if (pathname === '/nodes/Source/REST/remote') return route.fulfill({ json: { actions: inbound } });
+      if (pathname === '/nodes/Blocker/REST/remote' && scenario !== 'pending pin') return route.fulfill({ json: {} });
+      throw new Error(`Unexpected fixture request ${route.request().method()} ${pathname}`);
+    });
+    await page.goto(`${origin}${TOPOLOGY}?source=local&previewMs=0`);
+    const details = page.getByRole('dialog', { name: 'Connection details Hub' });
+    const openDetails = async () => {
+      const p = await physicalCardPoint(page, 'Hub');
+      await page.mouse.click(p.x, p.y);
+      await page.locator('.canvas-stage').press('p');
+      await expect(details).toBeVisible();
+    };
+    try {
+      await expect(page.locator('[data-topology-scrim]')).toBeHidden();
+      await expect.poll(async () => {
+        const hub = await cardFootprint(page, 'Hub');
+        return hub && { ...hub, hasAsymmetricWindows: hub.right >= hub.left + 7 };
+      }).toMatchObject(scenario === 'asymmetric' ? { x: 0, y: 0, left: 1, hasAsymmetricWindows: true } : { x: 0, y: 0, left: 0, right: 1 });
+      const before = (await cardFootprint(page, 'Hub'))!;
+      if (scenario === 'compact') {
+        await openDetails();
+        await details.getByRole('button', { name: 'Compact ports' }).click();
+        await details.getByRole('button', { name: 'Close' }).click();
+      }
+      unlock();
+      await expect(page.locator('[data-fixture-summary]')).toContainText(`${scenario === 'asymmetric' ? 20 : 16} live wires · 0 last-known wires`);
+      const rows = scenario === 'partial' ? 4 : scenario === 'asymmetric' ? before.right : 1;
+      await expect.poll(() => cardFootprint(page, 'Hub')).toEqual({ x: 0, y: 0, left: scenario === 'compact' ? 0 : rows,
+        right: rows, height: scenario === 'asymmetric' ? before.height : 110 + 26 * rows });
+      await expect.poll(async () => (await cardFootprint(page, 'Source'))?.left).toBe(1);
+      await page.screenshot({ path: info.outputPath(`${scenario}-settled.png`), animations: 'disabled' });
+      if (scenario === 'partial') {
+        const p = await physicalCardPoint(page, 'Blocker');
+        await page.mouse.move(p.x, p.y); await page.mouse.down();
+        await page.mouse.move(p.x - 280, p.y, { steps: 8 });
+        expect(await cardFootprint(page, 'Hub')).toMatchObject({ left: 4, right: 4 });
+        await page.mouse.up();
+        await expect.poll(async () => (await cardFootprint(page, 'Blocker'))?.x).toBeLessThan(-246);
+        await expect.poll(() => cardFootprint(page, 'Hub')).toEqual({ x: 0, y: 0, left: 8, right: 8, height: 318 });
+      } else if (scenario === 'compact') {
+        // A true zero-row side still has an actionable role-specific aggregate.
+        const target = await page.evaluate(() => {
+          const stage = (window as unknown as { Konva?: { stages: NativeShape[] } }).Konva!.stages[0]!;
+          const card = stage.find('.topology-card').find(shape => shape.find('Text').some(label => label.text() === 'Hub'))!;
+          const rail = card.find('.overflow-rail-left')[0]!;
+          const socket = rail.find('.overflow-role-hit-local')[0]!;
+          const content = document.querySelector('.konvajs-content')!.getBoundingClientRect();
+          return { x: content.left + stage.x() + (card.x() + socket.x() + socket.width() / 2) * stage.scaleX(),
+            y: content.top + stage.y() + (card.y() + rail.y() + socket.y() + socket.height() / 2) * stage.scaleX() };
+        });
+        await page.mouse.click(target.x, target.y);
+        await expect(details).toContainText('left overflow below · local endpoints');
+        await expect(details).toContainText('8 bindings');
+        await page.reload();
+        await expect(page.locator('[data-fixture-summary]')).toContainText('16 live wires');
+        await expect.poll(() => cardFootprint(page, 'Hub')).toMatchObject({ left: 0, right: 1, height: 136 });
+        await page.getByRole('button', { name: 'Arrange by connections' }).click();
+        await page.getByRole('dialog', { name: 'Arrange cards?' }).getByRole('button', { name: 'Confirm' }).click();
+        expect(await cardFootprint(page, 'Hub')).toEqual({ x: 0, y: 0, left: 0, right: 1, height: 136 });
+        await openDetails();
+        await details.getByRole('button', { name: 'Auto ports' }).click();
+        await expect.poll(() => cardFootprint(page, 'Hub')).toMatchObject({ left: 8, right: 8, height: 318 });
+        await expect(details.getByRole('button', { name: 'Auto ports' })).toBeDisabled();
+      } else if (scenario === 'pending pin') {
+        expect(await cardFootprint(page, 'Blocker')).toBeNull();
+        const layout = await exportPageLayout(page, 'Export layout');
+        expect(layout.cards).toEqual(expect.arrayContaining([{ key: 'simple:hub', x: 0, y: 0, pinned: true },
+          { key: 'simple:blocker', x: 0, y: 164, pinned: true }]));
+        await openDetails();
+        await details.getByRole('button', { name: 'Expand ports' }).click();
+        await expect(details).toContainText('More ports will fit when there is room');
+        // The portable-layout header intentionally overlaps this floating
+        // inspector at the current page geometry; dismiss via the keyboard
+        // path rather than clicking through the header overlay.
+        await page.keyboard.press('Escape');
+        await expect(details).toBeHidden();
+        await page.getByRole('button', { name: 'Clear device map' }).click();
+        await page.locator('dialog[data-remembered-confirmation]').getByRole('button', { name: 'Clear device map' }).click();
+        await expect.poll(() => cardFootprint(page, 'Hub')).toEqual({ x: 0, y: 0, left: 8, right: 8, height: 318 });
+        await openDetails();
+        await expect(details.getByRole('button', { name: 'Auto ports' })).toHaveAttribute('aria-pressed', 'true');
+      }
+    } finally { unlock(); }
+  });
+}
+
 async function scene(page: Page) {
   return page.evaluate(() => {
-    const stage = (window as Window & { Konva?: { stages: NativeShape[] } }).Konva?.stages[0];
+    const stage = (window as unknown as { Konva?: { stages: NativeShape[] } }).Konva?.stages[0];
     return {
       cards: stage?.find('.topology-card').map(card => ({ id: card.id(), x: card.x(), y: card.y(), text: card.find('Text').map(text => text.text()),
         bins: card.find('.remove-saved-card').map(bin => bin.getAttr('accessibleDescription')) })) ?? [],
@@ -136,8 +630,46 @@ async function scene(page: Page) {
 }
 
 async function selectNative(page: Page, selector: string, id: string) {
+  if (selector === '.topology-card') {
+    const card = (await scene(page)).cards.find(card => card.id === id);
+    if (!card?.text[0]) throw new Error(`Missing card ${id}`);
+    const point = await physicalCardPoint(page, card.text[0]);
+    await page.mouse.click(point.x, point.y);
+    return;
+  }
+  if (selector === '.topology-wire' && process.env.VITE_KONVA_READABLE !== '0') {
+    const point = await page.evaluate(wireId => {
+      const stage = (window as unknown as { Konva: { stages: (NativeShape & { getContent(): HTMLElement })[] } }).Konva.stages[0]!;
+      type WireShape = NativeShape & { getSceneFunc(): (context: unknown, shape: WireShape) => void };
+      const wire = stage.find('.topology-wire').find(shape => shape.id() === wireId) as WireShape;
+      let x = 0, y = 0;
+      const samples: { x: number; y: number; length: number }[] = [];
+      const context = {
+        save() {}, restore() {}, setLineDash() {}, beginPath() {}, closePath() {}, strokeShape() {}, stroke() {}, fill() {},
+        moveTo(nextX: number, nextY: number) { x = nextX; y = nextY; },
+        lineTo(nextX: number, nextY: number) {
+          samples.push({ x: (x + nextX) / 2, y: (y + nextY) / 2, length: Math.hypot(nextX - x, nextY - y) });
+          x = nextX; y = nextY;
+        },
+        bezierCurveTo(cx: number, cy: number, dx: number, dy: number, ex: number, ey: number) {
+          samples.push({ x: (x + 3 * (cx + dx) + ex) / 8, y: (y + 3 * (cy + dy) + ey) / 8, length: Math.hypot(ex - x, ey - y) });
+          x = ex; y = ey;
+        }
+      };
+      wire.getSceneFunc().call(wire, context, wire);
+      const rect = stage.getContent().getBoundingClientRect();
+      const sample = samples.sort((a, b) => b.length - a.length).find(point => {
+        const left = stage.x() + point.x * stage.scaleX(), top = stage.y() + point.y * stage.scaleX();
+        return left > 0 && left < rect.width && top > 0 && top < rect.height;
+      });
+      if (!sample) throw new Error(`No visible stroke for ${wireId}`);
+      return { x: rect.left + stage.x() + sample.x * stage.scaleX(), y: rect.top + stage.y() + sample.y * stage.scaleX() };
+    }, id);
+    await page.mouse.click(point.x, point.y);
+    return;
+  }
   await page.evaluate(({ selector, id }) => {
-    const stage = (window as Window & { Konva?: { stages: NativeShape[] } }).Konva?.stages[0];
+    const stage = (window as unknown as { Konva?: { stages: NativeShape[] } }).Konva?.stages[0];
     stage?.find(selector).find(shape => shape.id() === id)?.fire('click', { evt: { button: 0 } }, true);
   }, { selector, id });
 }
@@ -224,12 +756,20 @@ test('incomplete discovery keeps history, selected events stay labeled, and clea
   } finally { unlock(); }
 });
 
-async function holdInitialIndexedDb(page: Page, failOnRelease = false) {
-  await page.addInitScript(fail => {
+async function holdInitialIndexedDb(page: Page, failOnRelease = false, extendTimeout = false) {
+  await page.addInitScript(({ fail, extendTimeout }) => {
     if ((performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming)?.type === 'reload') return;
     const open = IDBFactory.prototype.open;
     document.addEventListener('allow-test-storage', () => { IDBFactory.prototype.open = open; }, { once: true });
     IDBFactory.prototype.open = function (this: IDBFactory, name: string, version?: number): IDBOpenDBRequest {
+      if (extendTimeout) {
+        const browser: Window = window;
+        const set = browser.setTimeout;
+        // The adapter arms its open deadline immediately after opening. Extend
+        // just this deadline so CI speed cannot turn a stale review into a timeout.
+        browser.setTimeout = (handler: TimerHandler, timeout?: number, ...args: unknown[]) => set.call(browser, handler, timeout === 1500 ? 20_000 : timeout, ...args);
+        queueMicrotask(() => { browser.setTimeout = set; });
+      }
       const real = open.call(this, name, version);
       const delayed: Partial<IDBOpenDBRequest> = {};
       Object.defineProperties(delayed, { result: { get: () => real.result }, transaction: { get: () => real.transaction },
@@ -243,9 +783,68 @@ async function holdInitialIndexedDb(page: Page, failOnRelease = false) {
       };
       return delayed as IDBOpenDBRequest;
     };
-  }, failOnRelease);
+  }, { fail: failOnRelease, extendTimeout });
   return () => page.evaluate(() => document.dispatchEvent(new Event('allow-test-storage')));
 }
+
+for (const confirmBeforeRead of [false, true]) test(`Arrange rejects a preflight when delayed IDB adds a reservation (confirm before read: ${confirmBeforeRead})`, async ({ page }) => {
+  const readable = process.env.VITE_KONVA_READABLE !== '0';
+  test.skip(confirmBeforeRead && !readable, 'Save-first confirmation is gated');
+  await navigate(page);
+  const pin = { key: 'simple:pendingpin', x: 300, y: 120, pinned: true };
+  const saved = await page.evaluate(async ({ path, pin }) => {
+    const store = window.rememberedFixture.store(path);
+    const { revision } = await store.read();
+    return (await store.commit(revision!, { positions: new Map([[pin.key, { x: pin.x, y: pin.y, pinned: pin.pinned }]]) })).status;
+  }, { path: TOPOLOGY, pin });
+  expect(saved).toBe('committed');
+  (await wireFixture(page, {})).unlock();
+  const release = await holdInitialIndexedDb(page, false, true);
+  await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on&previewMs=0`);
+  await expect(page.locator('[data-fixture-summary]')).toContainText('1 live wires');
+  await awaitRetainedReady(page, 1);
+  const loading = page.getByText('Layout edits will be saved after the saved layout is checked.');
+  await expect(loading).toBeVisible();
+  // Move an endpoint out of the initial layout, ensuring Arrange has
+  // something to change even though the live graph has already settled.
+  await page.getByRole('button', { name: 'Pan tool' }).click();
+  const owner = await physicalCardPoint(page, 'Owner');
+  await page.mouse.move(owner.x, owner.y); await page.mouse.down();
+  await page.mouse.move(owner.x, owner.y + 180, { steps: 5 }); await page.mouse.up();
+  await expect(page.locator('[data-move-status]')).toHaveText('Moved 1 node · Undo');
+  const positions = async () => (await scene(page)).cards.map(({ id, x, y }) => ({ id, x, y }));
+  const before = await positions();
+  expect(before).toHaveLength(2);
+  const arrange = page.getByRole('button', { name: 'Arrange by connections' });
+  const modal = page.locator('[data-topology-arrange-dialog]');
+  await arrange.click();
+  await expect(modal).toBeVisible();
+  await expect(modal.getByRole('button', { name: 'Confirm' })).toBeEnabled();
+  if (confirmBeforeRead) {
+    await expect(loading).toBeVisible();
+    await modal.getByRole('button', { name: 'Confirm' }).click();
+  }
+  await release();
+  await expect(loading).toBeHidden();
+  expect(await positions()).toEqual(before); // No mounted geometry changed during the read.
+  if (!confirmBeforeRead) await modal.getByRole('button', { name: 'Confirm' }).click();
+  if (readable) {
+    await expect(modal.locator('[data-topology-arrange-status]')).toContainText('The layout changed');
+    await expect(modal.getByRole('button', { name: 'Retry' })).toBeHidden();
+    await expect(modal.getByRole('button', { name: 'Apply without saving' })).toBeHidden();
+    await modal.getByRole('button', { name: 'Cancel', exact: true }).click();
+  }
+  await expect(modal).toBeHidden();
+  expect(await positions()).toEqual(before);
+  await expect(page.getByRole('button', { name: 'Undo last move' })).toBeEnabled();
+  expect((await exportPageLayout(page, 'Export layout')).cards).toContainEqual(pin);
+  await arrange.click();
+  await expect(modal).toBeVisible();
+  await modal.getByRole('button', { name: 'Confirm' }).click();
+  await expect.poll(positions).not.toEqual(before);
+  if (readable) await expect(page.getByRole('button', { name: 'Undo last arrangement' })).toBeEnabled();
+  else await expect(page.getByRole('button', { name: 'Undo last move' })).toBeDisabled();
+});
 
 test('live-first does not wait for IndexedDB or rewind mounted cards on late history', async ({ page }) => {
   await seedTopology(page);
@@ -262,7 +861,7 @@ test('live-first does not wait for IndexedDB or rewind mounted cards on late his
   const after = await scene(page);
   expect(after.camera).toEqual(before.camera);
   expect(after.wires).toEqual(before.wires);
-  for (const card of before.cards) expect(after.cards.find(row => row.id === card.id)).toEqual(card);
+  for (const { id, x, y } of before.cards) expect(after.cards.find(row => row.id === id)).toMatchObject({ x, y });
   // Let the real entry's writer settle, then read the disk rather than merely
   // checking that live-first handoff left the current shapes in place.
   const reader = await page.context().newPage();
@@ -290,7 +889,7 @@ test('live-first accepts drag, pan and zoom while the durable baseline is delaye
   const before = await scene(page);
   const moved = await dropSavedOwner(page);
   await page.evaluate(() => {
-    const stage = (window as Window & { Konva?: { stages: NativeShape[] } }).Konva?.stages[0];
+    const stage = (window as unknown as { Konva?: { stages: NativeShape[] } }).Konva?.stages[0];
     if (!stage) throw new Error('Missing stage');
     const event = { evt: { button: 0 } };
     stage.fire('dragstart', event, true);
@@ -310,7 +909,7 @@ test('live-first accepts drag, pan and zoom while the durable baseline is delaye
   await expect(page.locator('[data-fixture-summary]')).toContainText('1 last-known cards');
   const after = await scene(page);
   expect(after.camera).toEqual(edited.camera);
-  for (const card of edited.cards) expect(after.cards.find(row => row.id === card.id)).toEqual(card);
+  for (const { id, x, y } of edited.cards) expect(after.cards.find(row => row.id === id)).toMatchObject({ x, y });
 
   const reader = await context.newPage();
   await navigate(reader);
@@ -368,7 +967,7 @@ test('a tall pending pin is revealed exactly without overlapping an auto-placed 
     await expect.poll(async () => (await scene(page)).cards.find(card => card.text.includes('Reserved'))).toMatchObject({ x: 368, y: -450 });
     expect((await scene(page)).cards.find(card => card.text.includes('Target'))).toMatchObject({ x: target.x, y: target.y });
     const rectangles = await page.evaluate(() => {
-      const stage = (window as Window & { Konva?: { stages: NativeShape[] } }).Konva?.stages[0];
+      const stage = (window as unknown as { Konva?: { stages: NativeShape[] } }).Konva?.stages[0];
       const rect = (name: string) => {
         const group = stage?.find('.topology-card').find(shape => shape.find('Text').some(label => label.text() === name));
         const card = group?.find('Rect')[0];
@@ -406,7 +1005,8 @@ test('a pending pin prevents expanding an already-mounted card into its space', 
   await page.locator('.canvas-stage').press('p');
   const chooser = page.getByRole('dialog', { name: 'Connection details Owner' });
   await chooser.getByRole('button', { name: 'Expand ports' }).click();
-  await expect(chooser).toContainText('Not enough room to expand');
+  await expect(chooser).toContainText(process.env.VITE_KONVA_READABLE !== '0' ? 'More ports will fit when there is room below this card' : 'Not enough room to expand');
+  expect((await cardFootprint(page, 'Owner'))?.height).toBeLessThanOrEqual(420);
 });
 
 test('accepted alternate owner route retains current assignments without erasing omitted history', async ({ page, context }) => {
@@ -455,7 +1055,7 @@ const journalKey = `nodel.topology-canvas.pending-edits.v1:${TOPOLOGY}`;
 
 async function dropSavedOwner(page: Page) {
   return page.evaluate(() => {
-    const stage = (window as Window & { Konva?: { stages: NativeShape[] } }).Konva?.stages[0];
+    const stage = (window as unknown as { Konva?: { stages: NativeShape[] } }).Konva?.stages[0];
     const card = stage?.find('.topology-card').find(shape => shape.find('Text').some(label => label.text() === 'Owner'));
     if (!card) throw new Error('Missing owner');
     const point = { x: card.x() + 92, y: card.y() + 38 };
@@ -471,12 +1071,69 @@ async function dropSavedOwner(page: Page) {
 async function physicalCardPoint(page: Page, name: string) {
   const { x, y } = (await page.locator('.canvas-stage').boundingBox())!;
   return page.evaluate(({ name, x, y }) => {
-    const stage = (window as Window & { Konva?: { stages: NativeShape[] } }).Konva!.stages[0]!;
+    const stage = (window as unknown as { Konva?: { stages: NativeShape[] } }).Konva!.stages[0]!;
     const card = stage.find('.topology-card').find(shape => shape.find('Text').some(label => label.text() === name))!;
     const body = card.find('Rect')[0]!;
     return { x: x + stage.x() + (card.x() + body.width() / 2) * stage.scaleX(),
       y: y + stage.y() + (card.y() + body.height() / 2) * stage.scaleX() };
   }, { name, x, y });
+}
+
+for (const tool of ['Pan', 'Select'] as const) for (const finish of ['release', 'Escape'] as const) {
+  test(`${tool}: ${finish} after returning to the exact origin restores the retained detour and allows a style swap`, async ({ page }) => {
+    test.skip(!retained, 'Uses the retained route owner');
+    await navigate(page);
+    const saved = await page.evaluate(async path => {
+      const store = window.rememberedFixture.store(path);
+      const { revision } = await store.read();
+      const cards = ['Source', 'Blocker', 'Target'].map(name => ({ name, key: `simple:${name.toLowerCase()}`, lastSeenAt: Date.now() }));
+      const [source, , target] = cards;
+      const edge: Model.RememberedAssignment = { ownerKey: source!.key, targetKey: target!.key, kind: 'action', alias: 'Call', endpoint: 'Respond' };
+      return (await store.commit(revision!, {
+        cards: new Map(cards.map(card => [card.key, card])),
+        assignments: new Map([[JSON.stringify(['binding', edge.ownerKey, edge.kind, 'simple:call']), edge]]),
+        positions: new Map(cards.map((card, index) => [card.key, { x: 40 + index * 340, y: 135, pinned: true }])),
+        camera: { cx: 485, cy: 230, scale: 1 }
+      })).status;
+    }, TOPOLOGY);
+    expect(saved).toBe('committed');
+    (await wireFixture(page, { failInventory: true })).unlock();
+    await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on&previewMs=0`);
+    await expect(page.locator('[data-fixture-summary]')).toContainText('3 last-known cards');
+    await awaitRetainedReady(page, 1);
+    const path = () => page.evaluate(() => {
+      const stage = (window as unknown as { Konva?: { stages: NativeShape[] } }).Konva!.stages[0]!;
+      type HitContext = { bezierCurveTo(...points: number[]): void } & Record<string, (...points: number[]) => void>;
+      const wire = stage.find('.topology-wire')[0] as NativeShape & { hitFunc(): (ctx: HitContext, shape: NativeShape) => void };
+      const curves: number[][] = [];
+      const noop = () => {};
+      wire.hitFunc().call(wire, {
+        beginPath: noop, moveTo: noop, lineTo: noop, closePath: noop, strokeShape: noop, fillShape: noop,
+        bezierCurveTo: (...points: number[]) => { curves.push(points); }
+      }, wire);
+      return curves;
+    });
+    const before = await path(), cards = (await scene(page)).cards;
+    await page.getByRole('button', { name: `${tool} tool` }).click();
+    const start = await physicalCardPoint(page, 'Source');
+    await page.mouse.move(start.x, start.y); await page.mouse.down();
+    await page.mouse.move(start.x + 22, start.y + 35, { steps: 4 });
+    await expect.poll(async () => (await scene(page)).cards).not.toEqual(cards);
+    await page.mouse.move(start.x, start.y, { steps: 4 });
+    await expect.poll(async () => (await scene(page)).cards).toEqual(cards);
+    expect(await path(), 'a return-to-origin frame actually published a different, provisional path').not.toEqual(before);
+    if (finish === 'Escape') await page.keyboard.press('Escape');
+    await page.mouse.up();
+    await awaitRetainedReady(page, 1);
+    expect(await path()).toEqual(before);
+    await expect(page.getByRole('button', { name: 'Undo last move' })).toBeDisabled();
+    await page.evaluate(async () => {
+      const path = '/src/experiments/konva-canvas/main.ts';
+      (await import(path) as typeof MoveScene).setWireStyle('curved');
+    });
+    await awaitRetainedReady(page, 1);
+    expect(await path()).not.toEqual(before);
+  });
 }
 
 async function selectTwoCards(page: Page, a: string, b: string) {
@@ -490,7 +1147,7 @@ async function selectTwoCards(page: Page, a: string, b: string) {
   return first;
 }
 
-test('physical group drop uses one journal, one IDB transaction and one wire settlement at non-unit zoom', async ({ page, context }) => {
+test('physical group drop saves one journal and IDB transaction and settles affected wires once at non-unit zoom', async ({ page, context }) => {
   await seedTopology(page);
   await page.evaluate(async ({ path, old }) => {
     const store = window.rememberedFixture.store(path);
@@ -514,6 +1171,25 @@ test('physical group drop uses one journal, one IDB transaction and one wire set
   const before = await scene(page);
   const expectedWires = before.wires.map(({ id }) => id).sort();
   expect(expectedWires).toHaveLength(2);
+  await awaitRetainedReady(page, 2);
+  const routeCalls = (clear = false) => page.evaluate(async clear => {
+    const path = '/src/experiments/konva-canvas/retained-routing.ts';
+    const { RetainedRouting } = await import(path) as typeof Routing;
+    const proto = RetainedRouting.prototype;
+    const key = 'groupRetainedCalls';
+    if (clear) {
+      const calls: string[] = [];
+      Reflect.set(window, key, calls);
+      const original = proto.settle;
+      proto.settle = function (...args) {
+        const result = original.apply(this, args);
+        calls.push(result.plan.edgeId);
+        return result;
+      };
+    }
+    return Reflect.get(window, key) as string[];
+  }, clear);
+  if (retained) await routeCalls(true);
   const scale = before.camera![2]!;
   expect(scale).not.toBe(1);
   const events = () => page.evaluate(() => performance.getEntriesByName('topology:card-movement').map(mark => (mark as PerformanceMark).detail as {
@@ -536,7 +1212,7 @@ test('physical group drop uses one journal, one IDB transaction and one wire set
       await page.mouse.move(x + 110, y + 70);
       await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
     } else await page.evaluate(() => {
-      const stage = (window as Window & { Konva?: { stages: NativeShape[] } }).Konva!.stages[0]!;
+      const stage = (window as unknown as { Konva?: { stages: NativeShape[] } }).Konva!.stages[0]!;
       const member = stage.find('.topology-card').find(card => card.find('Text').some(label => label.text() === 'Old Peer'))!;
       (member as NativeShape & { hide(): void; show(): void }).hide();
       (member as NativeShape & { hide(): void; show(): void }).show();
@@ -545,6 +1221,10 @@ test('physical group drop uses one journal, one IDB transaction and one wire set
     expect((await scene(page)).cards).toEqual(before.cards);
     expect(await writes()).toEqual(settled);
     expect((await events()).every(({ phase, settlements }) => phase !== 'drop' && settlements === 0)).toBe(true);
+    if (retained) {
+      await awaitRetainedReady(page, 2);
+      expect(await routeCalls()).toEqual([]);
+    }
   }
   const reader = await context.newPage();
   await navigate(reader);
@@ -561,6 +1241,7 @@ test('physical group drop uses one journal, one IDB transaction and one wire set
   await expect.poll(events).not.toHaveLength(0);
   expect(await writes()).toEqual(settled);
   await page.evaluate(() => document.querySelector<HTMLButtonElement>('[data-topology-arrange]')!.click());
+  await expect(page.locator('[data-topology-arrange-dialog]')).toBeHidden();
   await page.evaluate(() => [...document.querySelectorAll('button')].find(button => button.textContent === 'Clear device map')?.click());
   await expect(page.locator('[data-remembered-confirmation]')).toBeHidden();
   // The trusted release goes farther than the last pointermove. It must not
@@ -583,10 +1264,14 @@ test('physical group drop uses one journal, one IDB transaction and one wire set
   const batch = JSON.parse(journal[0]!) as { positions: [string, { pinned: boolean }][] };
   expect([...batch.positions].sort()).toEqual([[OLD, expect.objectContaining({ pinned: true })], [OWNER, expect.objectContaining({ pinned: true })]]);
   const marks = await events();
-  expect(marks.filter(({ phase }) => phase === 'drop')).toEqual([{ phase: 'drop', wireIds: expect.arrayContaining(expectedWires), settlements: 1 }]);
+  expect(marks.filter(({ phase }) => phase === 'drop')).toEqual([{ phase: 'drop', wireIds: expect.arrayContaining(expectedWires), settlements: retained ? 0 : 1 }]);
   for (const { wireIds, phase, settlements } of marks) {
     expect(wireIds.sort()).toEqual(expectedWires);
-    expect(settlements).toBe(phase === 'drop' ? 1 : 0);
+    expect(settlements).toBe(phase === 'drop' && !retained ? 1 : 0);
+  }
+  if (retained) {
+    await awaitRetainedReady(page, 2);
+    expect((await routeCalls()).sort()).toEqual(expectedWires);
   }
   await expect.poll(async () => (await read()).revision).toBe(baseline.revision! + 1);
   const durable = await read();
@@ -728,12 +1413,18 @@ for (const finish of ['cancel', 'commit'] as const) {
         const scene = await import(path) as typeof MoveScene;
         return scene.replayCardMovement(Reflect.get(window, 'pinMovement') as Parameters<typeof scene.replayCardMovement>[0]);
       }, '/src/experiments/konva-canvas/main.ts')).toBe(true);
+      await expect(page.getByRole('button', { name: 'Undo last move' })).toBeDisabled();
     } else {
       expect(record).toBeUndefined();
       expect(await read()).toEqual({ x: 30, y: 78, pinned: true });
     }
-    const live = await scene(page);
-    for (const card of first.cards) expect(live.cards.find(row => row.id === card.id)).toMatchObject({ x: card.x, y: card.y });
+    await expect.poll(async () => {
+      const live = await scene(page);
+      return first.cards.map(({ id }) => {
+        const card = live.cards.find(row => row.id === id);
+        return card && { id, x: card.x, y: card.y };
+      });
+    }).toEqual(first.cards.map(({ id, x, y }) => ({ id, x, y })));
     const exported = await exportPageLayout(page, 'Export layout');
     for (const [name, key] of [['Owner', OWNER], ['New Peer', NEW]]) {
       const card = first.cards.find(row => row.text.includes(name!))!;
@@ -769,7 +1460,7 @@ async function placeUndoGroup(page: Page) {
   await page.getByRole('button', { name: 'Select tool' }).click();
   const { x, y } = (await page.locator('.canvas-stage').boundingBox())!;
   const { start, end } = await page.evaluate(({ x, y }) => {
-    const stage = (window as Window & { Konva?: { stages: NativeShape[] } }).Konva!.stages[0]!;
+    const stage = (window as unknown as { Konva?: { stages: NativeShape[] } }).Konva!.stages[0]!;
     const cards = stage.find('.topology-card');
     const s = stage.scaleX();
     return {
@@ -781,7 +1472,7 @@ async function placeUndoGroup(page: Page) {
   await page.mouse.move(start.x, start.y); await page.mouse.down();
   await page.mouse.move(end.x, end.y, { steps: 7 });
   await expect.poll(() => page.evaluate(() => {
-    const stage = (window as Window & { Konva?: { stages: NativeShape[] } }).Konva!.stages[0]!;
+    const stage = (window as unknown as { Konva?: { stages: NativeShape[] } }).Konva!.stages[0]!;
     return stage.find('.selection-outline').length;
   })).toBe(6);
   await page.mouse.up();
@@ -834,7 +1525,8 @@ for (const method of ['button', 'Control+z', 'Meta+z'] as const) {
     const camera = (await scene(page)).camera;
     if (method === 'button') await undo.click();
     else { await expect(diagram).toBeFocused(); await page.keyboard.press(method); }
-    await expect(diagram).toBeFocused();
+    await expect(page.locator('[data-move-status]')).toHaveText('Move undone');
+    await expect(method === 'button' ? undo : diagram).toBeFocused();
     expect((await scene(page)).cards).toEqual(before.cards);
     expect((await scene(page)).camera).toEqual(camera);
     await expect(status).toHaveText(method === 'Meta+z' ? '1 node selected' : '5 nodes selected');
@@ -850,6 +1542,167 @@ for (const method of ['button', 'Control+z', 'Meta+z'] as const) {
     expect(new Map(exported.cards.map(({ key, x, y, pinned }) => [key, { x, y, pinned }]))).toEqual(undoPositions);
   });
 }
+
+for (const action of ['move', 'arrangement'] as const) for (const method of ['button', 'Control+z', 'Meta+z'] as const) {
+  for (const slow of [false, true]) test(`quiet ${action} Undo with ${method} and ${slow ? 'held' : 'prompt'} IDB completion`, async ({ page, context }) => {
+    test.skip(process.env.VITE_KONVA_READABLE === '0', 'Requires the save-first layout commands');
+    await seedTopology(page, false);
+    (await wireFixture(page, { failInventory: true })).unlock();
+    await page.goto(`${origin}${TOPOLOGY}?source=local&previewMs=0`);
+    await expect(page.locator('[data-fixture-summary]')).toContainText('3 last-known cards');
+    const diagram = page.locator('.canvas-stage');
+    const undo = page.getByRole('button', { name: `Undo last ${action}` });
+    const arrange = page.getByRole('button', { name: 'Arrange by connections' });
+    const saving = page.locator('[data-topology-layout-saving]');
+    const before = await scene(page);
+    const area = await diagram.boundingBox();
+    await auditLayoutInteraction(page);
+    if (action === 'arrangement') {
+      await arrange.click();
+      const dialog = page.getByRole('dialog', { name: 'Arrange cards?' });
+      await expect(dialog.locator('[data-arrange-summary]')).toContainText('moved');
+      expect(await scene(page)).toEqual(before);
+      expect(await page.evaluate(() => window.layoutDialogAudit)).toEqual(['showModal', 'open attribute changed']);
+      await dialog.getByRole('button', { name: 'Confirm', exact: true }).click();
+    } else {
+      const point = await physicalCardPoint(page, 'Owner');
+      await page.mouse.move(point.x, point.y); await page.mouse.down();
+      await page.mouse.move(point.x + 34, point.y + 29, { steps: 5 }); await page.mouse.up();
+    }
+    await expect(undo).toBeEnabled();
+    const after = await scene(page);
+    expect(after.cards).not.toEqual(before.cards);
+    const reader = await context.newPage();
+    await navigate(reader, 'quiet-undo-observer');
+    await expect.poll(() => reader.evaluate(async pathname => {
+      const { revision } = await window.rememberedFixture.store(pathname).read();
+      return revision;
+    }, TOPOLOGY)).toBe(2);
+    await reader.close();
+    await page.bringToFront();
+    const gate = await holdLayoutTransaction(page);
+    const activated = method === 'button' ? undo : diagram;
+    await activated.focus();
+    await page.evaluate(() => { window.layoutDialogAudit.length = 0; window.layoutFocusAudit.length = 0; });
+    if (method === 'button') await undo.click();
+    else await page.keyboard.press(method);
+    try {
+      await expect.poll(gate.started).toBe(true);
+      expect((await scene(page)).cards).toEqual(after.cards);
+      await expect(activated).toBeFocused();
+      await expect(undo).toBeDisabled();
+      if (slow) {
+        await expect(saving).toHaveText('Saving layout…');
+        await expect(saving).toHaveAttribute('data-slow', 'true');
+        expect(await diagram.boundingBox()).toEqual(area);
+        expect(await page.evaluate(() => window.layoutFocusAudit)).toEqual([]);
+        // A real second keyboard press, direct button activation and Arrange
+        // must not replace, repeat or open over the active Undo.
+        await page.keyboard.press(method === 'button' ? 'Enter' : method);
+        await page.evaluate(() => document.querySelector<HTMLButtonElement>('[data-topology-arrange]')?.click());
+        await arrange.focus();
+        await page.evaluate(() => { window.layoutFocusAudit.length = 0; });
+      }
+    } finally { await gate.release(); }
+    await expect(page.locator('[data-move-status]')).toHaveText(action === 'move' ? 'Move undone' : 'Arrangement undone');
+    await expect(saving).toBeEmpty();
+    await expect(slow ? arrange : method === 'button' ? page.locator('[data-canvas-undo]') : diagram).toBeFocused();
+    expect(await page.evaluate(() => ({ dialogs: window.layoutDialogAudit, focus: window.layoutFocusAudit }))).toEqual({ dialogs: [], focus: [] });
+    expect(await scene(page)).toEqual(before);
+    await page.reload();
+    await expect(page.locator('[data-fixture-summary]')).toContainText('3 last-known cards');
+    expect((await scene(page)).cards).toEqual(before.cards);
+    await expect(page.getByRole('button', { name: 'Undo last move' })).toBeDisabled();
+  });
+}
+
+for (const intermediate of ['narrow', 'zero'] as const) test(`quiet Undo ignores a transient ${intermediate} viewport that returns before settlement`, async ({ page }) => {
+  test.skip(process.env.VITE_KONVA_READABLE === '0', 'Requires save-first Undo');
+  await seedTopology(page, false);
+  (await wireFixture(page, { failInventory: true })).unlock();
+  await page.goto(`${origin}${TOPOLOGY}?source=local&previewMs=0`);
+  await expect(page.locator('[data-fixture-summary]')).toContainText('3 last-known cards');
+  const diagram = page.locator('.canvas-stage');
+  const canvas = diagram.locator('canvas').first();
+  const originalSize = await canvas.boundingBox();
+  const drag = async () => {
+    const point = await physicalCardPoint(page, 'Owner');
+    await page.mouse.move(point.x, point.y); await page.mouse.down();
+    await page.mouse.move(point.x + 34, point.y + 29, { steps: 5 }); await page.mouse.up();
+  };
+  await drag();
+  const undo = page.getByRole('button', { name: 'Undo last move' });
+  await expect(undo).toBeEnabled();
+  const gate = await holdLayoutTransaction(page);
+  await undo.click();
+  try {
+    await expect.poll(gate.started).toBe(true);
+    for (const width of [intermediate === 'zero' ? '0px' : '700px', '']) {
+      await diagram.evaluate((element, width) => new Promise<void>(resolve => {
+        if (!(element instanceof HTMLElement)) throw new Error('Expected drawable stage');
+        const observer = new ResizeObserver(() => { observer.disconnect(); requestAnimationFrame(() => resolve()); });
+        observer.observe(element);
+        if (width === '0px') element.style.borderWidth = '0';
+        else element.style.removeProperty('border-width');
+        element.style.width = width;
+      }), width);
+    }
+    expect(await canvas.boundingBox()).toEqual(originalSize);
+  } finally { await gate.release(); }
+  await expect(page.locator('[data-move-status]')).toHaveText('Move undone');
+  expect(await canvas.boundingBox()).toEqual(originalSize);
+  const restored = (await scene(page)).cards;
+  await drag();
+  await expect(undo).toBeEnabled();
+  expect((await scene(page)).cards).not.toEqual(restored);
+});
+
+for (const persisted of [true, false]) test(`quiet Undo reconciles an IDB attempt on ${persisted ? 'freeze and resume' : 'disposal'}`, async ({ page }) => {
+  test.skip(process.env.VITE_KONVA_READABLE === '0', 'Requires the save-first layout commands');
+  await seedTopology(page, false);
+  (await wireFixture(page, { failInventory: true })).unlock();
+  await page.goto(`${origin}${TOPOLOGY}?source=local&previewMs=0`);
+  await expect(page.locator('[data-fixture-summary]')).toContainText('3 last-known cards');
+  const before = await scene(page);
+  const point = await physicalCardPoint(page, 'Owner');
+  await page.mouse.move(point.x, point.y); await page.mouse.down();
+  await page.mouse.move(point.x + 34, point.y + 29, { steps: 5 }); await page.mouse.up();
+  const moved = await scene(page);
+  const undo = page.getByRole('button', { name: 'Undo last move' });
+  await expect(undo).toBeEnabled();
+  // Flush the provisional edit before intercepting the inverse transaction.
+  const readRevision = () => page.evaluate(async () => {
+    const module = '/src/experiments/konva-canvas/remembered-map-store.ts';
+    const model = '/src/experiments/konva-canvas/remembered-map-model.ts';
+    const adapter = '/src/experiments/konva-canvas/remembered-map-adapter.ts';
+    const { RememberedMapStore } = await import(module) as typeof Store;
+    const { rememberedMapScope } = await import(model) as typeof Model;
+    const { createIndexedDbRememberedAdapter } = await import(adapter) as typeof Adapter;
+    return (await new RememberedMapStore(rememberedMapScope(location.pathname), createIndexedDbRememberedAdapter()).read()).revision;
+  });
+  await expect.poll(readRevision).toBe(2);
+  await auditLayoutInteraction(page);
+  const gate = await holdLayoutTransaction(page);
+  await undo.click();
+  const saving = page.locator('[data-topology-layout-saving]');
+  try {
+    await expect.poll(gate.started).toBe(true);
+    await expect(saving).toHaveText('Saving layout…');
+    await page.evaluate(value => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: value })), persisted);
+    await expect(saving).toBeEmpty();
+  } finally { await gate.release(); }
+  await expect.poll(gate.finished).toBe(persisted ? 'complete' : 'abort');
+  if (persisted) {
+    expect(await scene(page)).toEqual(moved);
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+    await expect(page.locator('[data-move-status]')).toHaveText('Move undone');
+    expect(await scene(page)).toEqual(before);
+  } else expect((await scene(page)).cards).toHaveLength(0);
+  expect(await page.evaluate(() => window.layoutDialogAudit)).toEqual([]);
+  await page.reload();
+  await expect(page.locator('[data-fixture-summary]')).toContainText('3 last-known cards');
+  expect((await scene(page)).cards).toEqual((persisted ? before : moved).cards);
+});
 
 for (const storage of ['delayed', 'fail-during-undo', 'failed-before-undo'] as const) test(`Undo restores origins with ${storage} IDB and only saves after a valid read`, async ({ page, context }) => {
   await seedTopology(page);
@@ -869,7 +1722,8 @@ for (const storage of ['delayed', 'fail-during-undo', 'failed-before-undo'] as c
   if (storage === 'failed-before-undo') { await releaseStorage(); await expect(unavailable).toBeVisible(); }
   if (storage === 'delayed') await page.keyboard.press('Control+z');
   else await undo.click();
-  expect((await scene(page)).cards).toEqual(before.cards);
+  const positions = ({ cards }: Awaited<ReturnType<typeof scene>>) => cards.map(({ id, x, y }) => ({ id, x, y }));
+  expect(positions(await scene(page))).toEqual(positions(before));
   expect((await scene(page)).camera).toEqual(before.camera);
   await expect(undo).toBeDisabled();
   if (storage !== 'failed-before-undo') await releaseStorage();
@@ -945,7 +1799,8 @@ for (const [peerPin, newer] of [[true, false], [false, false], [false, true]] as
   }
 });
 
-test('rollback Undo retains the restored scene and exposes a session quota warning with export', async ({ page }) => {
+test('rollback Undo preserves the saved snapshot and offers export after session quota failure', async ({ page }) => {
+  const readable = process.env.VITE_KONVA_READABLE !== '0';
   (await wireFixture(page, {})).unlock();
   await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=off&previewMs=0`);
   await expect(page.locator('[data-fixture-summary]')).toContainText('2 complete');
@@ -953,7 +1808,8 @@ test('rollback Undo retains the restored scene and exposes a session quota warni
   const before = await scene(page);
   await page.mouse.move(x, y); await page.mouse.down();
   await page.mouse.move(x + 40, y + 25, { steps: 4 }); await page.mouse.up();
-  const dropped = (await scene(page)).cards.find(card => card.text.includes('Owner'))!;
+  const moved = (await scene(page)).cards;
+  const dropped = moved.find(card => card.text.includes('Owner'))!;
   await expect.poll(() => page.evaluate(({ key, id }) => {
     const layout = JSON.parse(sessionStorage.getItem(key) ?? '{}') as { cards?: [string, number, number, boolean][] };
     return layout.cards?.find(([cardId]) => cardId === id)?.[1];
@@ -966,14 +1822,21 @@ test('rollback Undo retains the restored scene and exposes a session quota warni
       setItem.call(this, name, value);
     };
   }, LEGACY_KEY);
-  await page.getByRole('button', { name: 'Undo last move' }).click();
-  await expect(page.locator('[data-session-save-warning]')).toBeVisible();
-  await expect(page.locator('[data-session-save-warning]')).toContainText('Export the current layout');
-  expect((await scene(page)).cards).toEqual(before.cards);
+  const undo = page.getByRole('button', { name: 'Undo last move' });
+  await undo.click();
+  if (readable) {
+    const dialog = page.getByRole('dialog', { name: 'Undo move' });
+    await expect(dialog).toContainText('quota');
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(undo).toBeEnabled();
+  } else {
+    await expect(page.locator('[data-session-save-warning]')).toContainText('Export the current layout');
+  }
+  expect((await scene(page)).cards).toEqual(readable ? moved : before.cards);
   expect(await page.evaluate(key => sessionStorage.getItem(key), LEGACY_KEY)).toBe(saved);
   const exported = await exportPageLayout(page, currentView);
   expect(exported.cards).toHaveLength(2);
-  expect(exported.cards.every(card => !card.pinned)).toBe(true);
+  expect(exported.cards.every(card => card.pinned === readable)).toBe(true);
 });
 
 test('rollback cap refuses partial Undo and the next drop until all outstanding move members fit', async ({ page }) => {
@@ -985,11 +1848,12 @@ test('rollback cap refuses partial Undo and the next drop until all outstanding 
   (await wireFixture(page, {})).unlock();
   await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=off&previewMs=0`);
   await expect(page.locator('[data-fixture-summary]')).toContainText('2 complete');
-  const { x, y } = await selectTwoCards(page, 'Owner', 'New Peer');
+  await selectTwoCards(page, 'Owner', 'New Peer');
   const before = await scene(page);
   const drag = async () => {
-    await page.mouse.move(x, y); await page.mouse.down();
-    await page.mouse.move(x + 43, y + 25, { steps: 4 }); await page.mouse.up();
+    const point = await physicalCardPoint(page, 'Owner');
+    await page.mouse.move(point.x, point.y); await page.mouse.down();
+    await page.mouse.move(point.x + 43, point.y + 25, { steps: 4 }); await page.mouse.up();
   };
   await drag();
   const moved = await scene(page);
@@ -999,7 +1863,20 @@ test('rollback cap refuses partial Undo and the next drop until all outstanding 
   await expect.poll(rows).toEqual(expect.arrayContaining(movedRows));
   expect(await rows()).toHaveLength(2_048);
   const previous = await read();
-  await page.getByRole('button', { name: 'Undo last move' }).click();
+  const undo = page.getByRole('button', { name: 'Undo last move' });
+  await undo.click();
+  if (process.env.VITE_KONVA_READABLE !== '0') {
+    const dialog = page.getByRole('dialog', { name: 'Undo move' });
+    await expect(dialog).toContainText('durable limit reached');
+    expect((await scene(page)).cards).toEqual(moved.cards);
+    expect(await read()).toBe(previous);
+    await dialog.getByRole('button', { name: 'Retry', exact: true }).click();
+    await expect(dialog).toContainText('durable limit reached');
+    expect(await read()).toBe(previous);
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(undo).toBeEnabled();
+    return;
+  }
   const warning = page.locator('[data-session-save-warning]');
   await expect(warning).toContainText('Export the current layout');
   expect((await scene(page)).cards).toEqual(before.cards);
@@ -1007,15 +1884,19 @@ test('rollback cap refuses partial Undo and the next drop until all outstanding 
 
   // A new single-card drop fits on its own, but it must not lose the other
   // member of the failed Undo. Explicit lifecycle flush avoids a timing guess.
+  const single = await physicalCardPoint(page, 'Owner');
+  await page.mouse.click(single.x, single.y);
+  await expect(page.locator('[data-selection-status]')).toHaveText('1 node selected');
   await page.getByRole('button', { name: 'Pan tool' }).click();
   await drag();
+  expect((await scene(page)).cards).not.toEqual(before.cards);
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
   await expect(warning).toBeVisible();
   expect(await read()).toBe(previous);
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
 
   // Repinning both previously outstanding members makes the batch fit again.
-  await page.getByRole('button', { name: 'Select tool' }).click();
+  await selectTwoCards(page, 'Owner', 'New Peer');
   const point = await physicalCardPoint(page, 'Owner');
   await page.mouse.move(point.x, point.y); await page.mouse.down();
   await page.mouse.move(point.x + 29, point.y + 12, { steps: 4 }); await page.mouse.up();
@@ -1036,16 +1917,21 @@ test('rollback cap refuses partial Undo and the next drop until all outstanding 
   });
   await page.getByRole('button', { name: 'Undo last move' }).click();
   await expect(warning).toBeHidden();
+  const nextSingle = await physicalCardPoint(page, 'Owner');
+  await page.mouse.click(nextSingle.x, nextSingle.y);
+  await expect(page.locator('[data-selection-status]')).toHaveText('1 node selected');
   await page.getByRole('button', { name: 'Pan tool' }).click();
-  await page.mouse.move(point.x, point.y); await page.mouse.down();
-  await page.mouse.move(point.x + 20, point.y + 31, { steps: 4 }); await page.mouse.up();
+  const latest = await physicalCardPoint(page, 'Owner');
+  await page.mouse.move(latest.x, latest.y); await page.mouse.down();
+  await page.mouse.move(latest.x + 20, latest.y + 31, { steps: 4 }); await page.mouse.up();
   expect(await read()).toBe(checkpoint);
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
   await expect(warning).toBeVisible();
   expect(await read()).toBe(checkpoint);
 });
 
-test('Undo replays the scene even when its batch fails to save and leaves the existing warning', async ({ page, context }) => {
+test('remembered Undo reports quota and preserves the saved layout according to feature mode', async ({ page, context }) => {
+  const readable = process.env.VITE_KONVA_READABLE !== '0';
   await seedSixForUndo(page);
   const { before, after } = await placeUndoGroup(page);
   const reader = await context.newPage(); await navigate(reader);
@@ -1055,15 +1941,26 @@ test('Undo replays the scene even when its batch fails to save and leaves the ex
   }, TOPOLOGY);
   await expect.poll(async () => (await read()).alpha?.x).toBe(after.cards.find(card => card.text.includes('Alpha'))!.x);
   const disk = await read();
-  await page.evaluate(async path => {
-    const { RememberedMapStore } = await import(path) as typeof Store;
-    RememberedMapStore.prototype.commit = async () => ({ status: 'failed', warning: { section: 'storage', code: 'quota' } });
-  }, '/src/experiments/konva-canvas/remembered-map-store.ts');
+  await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (value: unknown, key?: IDBValidKey) {
+      if (Array.isArray(key) && key[1] === 'layout') throw new DOMException('Test quota', 'QuotaExceededError');
+      return put.call(this, value, key);
+    };
+  });
   await page.bringToFront();
-  await page.getByRole('button', { name: 'Undo last move' }).click();
-  await expect(page.locator('[data-move-status]')).toHaveText('Move undone');
-  await expect(page.locator('.canvas-saved-map-controls [role="status"]')).toContainText('quota');
-  expect((await scene(page)).cards).toEqual(before.cards);
+  const undo = page.getByRole('button', { name: 'Undo last move' });
+  await undo.click();
+  if (readable) {
+    const dialog = page.getByRole('dialog', { name: 'Undo move' });
+    await expect(dialog).toContainText('quota');
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(undo).toBeEnabled();
+  } else {
+    await expect(page.locator('[data-move-status]')).toHaveText('Move undone');
+    await expect(page.locator('.canvas-saved-map-controls [role="status"]')).toContainText('quota');
+  }
+  expect((await scene(page)).cards).toEqual(readable ? after.cards : before.cards);
   expect(await read()).toEqual(disk);
   await reader.close();
 });
@@ -1109,11 +2006,18 @@ test('Undo ignores editable and modal focus, IME and repeat; canceling a dialog 
   await expect(undo).toBeEnabled();
   await expect(page.locator('[data-selection-status]')).toHaveText('5 nodes selected');
 
-  await page.mouse.move(origin.x, origin.y); await page.mouse.down();
-  await page.mouse.move(origin.x + 22, origin.y + 32, { steps: 3 }); await page.mouse.up();
-  await expect(page.locator('[data-move-status]')).toHaveText('Moved 1 node · Undo');
+  const repeatOrigin = await physicalCardPoint(page, 'Alpha');
+  await page.mouse.move(repeatOrigin.x, repeatOrigin.y); await page.mouse.down();
+  await page.mouse.move(repeatOrigin.x + 22, repeatOrigin.y + 32, { steps: 3 }); await page.mouse.up();
+  const secondDrop = (await scene(page)).cards;
+  expect(secondDrop.filter(card => {
+    const before = oldDrop.find(row => row.id === card.id)!;
+    return before.x !== card.x || before.y !== card.y;
+  })).toHaveLength(5);
+  await expect(page.locator('[data-move-status]')).toHaveText('Moved 5 nodes · Undo');
   await undo.focus(); await page.keyboard.press('Enter');
-  await expect(diagram).toBeFocused();
+  // Quiet Undo must not steal focus back from the activated Undo control.
+  await expect(undo).toBeFocused();
   expect((await scene(page)).cards).toEqual(oldDrop);
   expect(await shortcut({})).toBe(true);
   await expect(undo).toBeDisabled();
@@ -1124,13 +2028,13 @@ test('Undo rejects a mismatched member atomically and is invalidated by a real e
   await placeUndoGroup(page);
   const undo = page.getByRole('button', { name: 'Undo last move' });
   await page.evaluate(() => {
-    const stage = (window as Window & { Konva?: { stages: NativeShape[] } }).Konva!.stages[0]!;
+    const stage = (window as unknown as { Konva?: { stages: NativeShape[] } }).Konva!.stages[0]!;
     const bravo = stage.find('.topology-card').find(card => card.find('Text').some(text => text.text() === 'Bravo'))!;
     (bravo as NativeShape & { x(value: number): void }).x(bravo.x() + 10);
   });
   const mismatched = (await scene(page)).cards;
   await page.keyboard.press('Control+z');
-  await expect(undo).toBeDisabled();
+  await expect(page.locator('[data-move-status]')).toHaveText('Cannot undo move: the affected cards changed.');
   expect((await scene(page)).cards).toEqual(mismatched);
 
   await page.reload();
@@ -1192,18 +2096,23 @@ for (const mutation of ['arrange', 'import', 'clear', 'forget'] as const) {
         if (name === 'Foxtrot') await expect(undo).toBeEnabled();
       }
     }
-    await expect(undo).toBeDisabled();
+    if (mutation === 'arrange' && process.env.VITE_KONVA_READABLE !== '0') {
+      await expect(undo).toHaveCount(0);
+      await expect(page.getByRole('button', { name: 'Undo last arrangement' })).toBeEnabled();
+    } else await expect(undo).toBeDisabled();
   });
 }
 
 for (const finish of ['cancel', 'commit', 'retarget', 'retarget-away', 'remove'] as const) {
   test(`live enrichment preserves movement-origin lanes through ${finish}`, async ({ page }) => {
     await navigate(page);
-    await page.evaluate(async path => {
+    await page.evaluate(async ({ path, keepCorridor }) => {
       const key = (name: string) => `simple:${name.toLowerCase()}`;
       const store = window.rememberedFixture.store(path);
       const { revision } = await store.read();
-      const rows = [['Alpha', 400, 100], ['Beta', 420, 500], ['Gamma', 440, 270], ['Delta', 850, 500]] as const;
+      // Keep the cancel fixture clear of Gamma's growth. Other fixtures
+      // deliberately exercise that same growth as a separate invalidation.
+      const rows = [['Alpha', 400, 100], ['Beta', 420, 500], ['Gamma', keepCorridor ? 780 : 440, 270], ['Delta', 850, 500]] as const;
       await store.commit(revision!, {
         cards: new Map(rows.map(([name]) => [key(name), { key: key(name), name, lastSeenAt: 1_700_000_000_000 }])),
         positions: new Map(rows.map(([name, x, y]) => [key(name), { x, y, pinned: true }])),
@@ -1211,12 +2120,32 @@ for (const finish of ['cancel', 'commit', 'retarget', 'retarget-away', 'remove']
           { ownerKey: key('Alpha'), targetKey: key('Beta'), kind: 'event', alias: 'Route', endpoint: 'Input' }]]),
         camera: { cx: 600, cy: 345, scale: 0.85 },
       });
-    }, TOPOLOGY);
+    }, { path: TOPOLOGY, keepCorridor: retained && finish === 'cancel' });
     // Instrument allocator state in the actual entry, before settlement runs.
-    await page.addInitScript(() => {
+    await page.addInitScript(retained => {
       const records: unknown[] = [];
       Reflect.set(window, 'dragLaneLedger', records);
       const hook = async () => {
+        if (retained) {
+          const path = '/src/experiments/konva-canvas/retained-routing.ts';
+          const { RetainedRouting } = await import(path) as typeof Routing;
+          const settle = RetainedRouting.prototype.settle;
+          const remove = RetainedRouting.prototype.removeWire;
+          const current = new Map<string, ReturnType<Routing.RetainedRouting['settle']>['plan']>();
+          Reflect.set(window, 'retainedPlans', current);
+          RetainedRouting.prototype.settle = function (edge, nodes, reuse) {
+            const result = settle.call(this, edge, nodes, reuse);
+            current.set(edge.id, result.plan);
+            records.push(edge.id);
+            return result;
+          };
+          RetainedRouting.prototype.removeWire = function (id) {
+            current.delete(id);
+            remove.call(this, id);
+          };
+          document.documentElement.dataset.laneProbe = 'ready';
+          return;
+        }
         const path = '/src/experiments/konva-canvas/lane-reservations.ts';
         const { LocalLaneReservations, laneSegmentsConflict } = await import(path) as typeof Lanes;
         const settle = LocalLaneReservations.prototype.settle;
@@ -1234,7 +2163,7 @@ for (const finish of ['cancel', 'commit', 'retarget', 'retarget-away', 'remove']
         document.documentElement.dataset.laneProbe = 'ready';
       };
       window.addEventListener('DOMContentLoaded', () => { void hook(); }, { once: true });
-    });
+    }, retained);
     let openAlpha!: () => void, openGamma!: () => void;
     const alpha = new Promise<void>(resolve => { openAlpha = resolve; });
     const gamma = new Promise<void>(resolve => { openGamma = resolve; });
@@ -1254,7 +2183,15 @@ for (const finish of ['cancel', 'commit', 'retarget', 'retarget-away', 'remove']
       await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on&previewMs=0`);
       await expect(page.locator('html')).toHaveAttribute('data-lane-probe', 'ready');
       await expect.poll(async () => (await scene(page)).wires.length).toBe(1);
+      await awaitRetainedReady(page, 1);
       const original = (await scene(page)).wires[0]!;
+      const snapshots = () => page.evaluate(() => ({
+        calls: Reflect.get(window, 'dragLaneLedger') as string[],
+        plans: Object.fromEntries(Reflect.get(window, 'retainedPlans') as Map<string, ReturnType<Routing.RetainedRouting['settle']>['plan']>)
+      }));
+      const started = retained ? await snapshots() : undefined;
+      const old = started?.plans[original.id];
+      if (retained) expect(old?.reservation?.tracks.length).toBeGreaterThan(0);
       const { x, y } = await physicalCardPoint(page, finish === 'retarget-away' ? 'Beta' : 'Alpha');
       await page.getByRole('button', { name: 'Select tool' }).click();
       await page.mouse.move(x, y); await page.mouse.down();
@@ -1274,6 +2211,12 @@ for (const finish of ['cancel', 'commit', 'retarget', 'retarget-away', 'remove']
         await page.mouse.up();
         expect(await page.evaluate(() => performance.getEntriesByName('topology:card-movement').map(entry => (entry as PerformanceMark).detail as unknown)))
           .toContainEqual({ phase: 'drop', wireIds: [], settlements: 0 });
+        if (retained) {
+          await awaitRetainedReady(page, 1);
+          const final = (await snapshots()).plans[original.id];
+          expect(final?.reservation?.tracks.length).toBeGreaterThan(0);
+          expect([final?.source, final?.target]).not.toEqual([old?.source, old?.target]);
+        }
         return;
       }
       const ledger = () => page.evaluate(() => Reflect.get(window, 'dragLaneLedger') as {
@@ -1287,6 +2230,35 @@ for (const finish of ['cancel', 'commit', 'retarget', 'retarget-away', 'remove']
       openGamma();
       await expect.poll(async () => (await scene(page)).wires.length).toBe(finish === 'remove' ? 1 : 2);
       const stationary = (await scene(page)).wires.find(wire => wire.id !== original.id)!;
+      if (retained) {
+        // Discovery can publish temporary ink during the gesture but does
+        // not settle against moving card bodies. A replaced ID releases its
+        // old reservation immediately; a surviving ID keeps the origin.
+        expect(await page.locator('.canvas-stage').getAttribute('data-route-ready')).toBe('false');
+        const during = await snapshots();
+        expect(during.calls).toEqual(started!.calls);
+        expect(during.plans[stationary.id]).toBeUndefined();
+        expect(during.plans[original.id]).toEqual(finish === 'retarget' || finish === 'remove' ? undefined : old);
+        if (finish !== 'commit') await page.keyboard.press('Escape');
+        await page.mouse.up();
+        await awaitRetainedReady(page, finish === 'remove' ? 1 : 2);
+        const settled = await snapshots();
+        const newCalls = settled.calls.slice(during.calls.length);
+        expect(newCalls.filter(id => id === stationary.id)).toHaveLength(1);
+        expect(settled.plans[stationary.id]?.reservation?.tracks.length).toBeGreaterThan(0);
+        const final = settled.plans[original.id];
+        if (finish === 'remove') {
+          expect(final).toBeUndefined();
+          expect(newCalls).toEqual([stationary.id]);
+          expect((await scene(page)).wires.map(wire => wire.id)).toEqual([stationary.id]);
+        } else {
+          expect(final?.reservation?.tracks.length).toBeGreaterThan(0);
+          expect(newCalls.filter(id => id === original.id)).toHaveLength(finish === 'cancel' ? 0 : 1);
+          if (finish === 'cancel') expect(final).toEqual(old);
+          if (finish === 'commit' || finish === 'retarget') expect([final?.source, final?.target]).not.toEqual([old?.source, old?.target]);
+        }
+        return;
+      }
       const enrichment = (await ledger()).filter(batch => batch.ids.includes(stationary.id)).at(-1)!;
       expect(enrichment).toBeDefined();
       const held = enrichment.before.find(row => row.edgeId === original.id);
@@ -1484,7 +2456,7 @@ test('rollback exports the dragged and zoomed tab separately from the saved devi
   expect(before.cards).toEqual([{ key: NEW, x: 760, y: 78, pinned: true }, { key: OLD, x: 395, y: 78, pinned: true }, { key: OWNER, x: 30, y: 78, pinned: true }]);
   expect(before.camera).toEqual({ cx: 490, cy: 280, scale: 0.85 });
   const movedFrom = await page.evaluate(() => {
-    const stage = (window as Window & { Konva?: { stages: NativeShape[] } }).Konva?.stages[0];
+    const stage = (window as unknown as { Konva?: { stages: NativeShape[] } }).Konva?.stages[0];
     const card = stage?.find('.topology-card').find(shape => shape.find('Text').some(label => label.text() === 'Owner'));
     if (!stage || !card) throw new Error('Missing owner card');
     const point = { x: card.x(), y: card.y() };
@@ -1635,7 +2607,7 @@ for (const connected of [true, false]) test(`450-card history paints first with 
     performance.mark = (name, options) => {
       const entry = mark(name, options);
       if (name !== 'topology:first-map-painted') return entry;
-      const stage = (window as Window & { Konva?: { stages: (NativeShape & {
+      const stage = (window as unknown as { Konva?: { stages: (NativeShape & {
         findOne(selector: string): { getNativeCanvasElement(): HTMLCanvasElement } | undefined;
       })[] } }).Konva?.stages[0];
       const wires = stage?.find('.topology-wire') ?? [];
@@ -1723,6 +2695,576 @@ test('persists through reload and new pages, reads bounded pages, and rejects a 
   });
   expect(scopes).toEqual([0, 0, 1, 270]);
   expect(unexpected).toEqual([]);
+});
+
+for (const recovery of ['Retry', 'Apply without saving']) test(`P5 large Arrange: atomic quota rollback, then ${recovery}`, async ({ page, context }) => {
+    test.skip(process.env.VITE_KONVA_READABLE === '0', 'Requires the readable layout gate');
+  const count = 402;
+  await navigate(page, 'p5-seed');
+  const seed = await page.evaluate(async ({ path, count }) => {
+    const store = window.rememberedFixture.store(path);
+    await store.read();
+    const rows = Array.from({ length: count }, (_, i) => {
+      const name = `Node${i.toString().padStart(3, '0')}`;
+      const key = `simple:${name.toLowerCase()}`;
+      return { key, name, lastSeenAt: Date.now(), point: { x: 900 * (i % 6), y: 720 * Math.floor(i / 6), pinned: false } };
+    });
+    return store.commit(0, { cards: new Map(rows.map(({ key, name, lastSeenAt }) => [key, { key, name, lastSeenAt }])),
+      positions: new Map(rows.map(({ key, point }) => [key, point])), camera: { cx: 230, cy: 150, scale: 0.65 } });
+  }, { path: TOPOLOGY, count });
+  expect(seed.status).toBe('committed');
+  const network = await wireFixture(page, { failInventory: true });
+  network.unlock();
+  await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on`);
+  await expect(page.locator('[data-fixture-summary]')).toContainText(`${count} last-known cards`);
+  const scene = () => page.evaluate(() => {
+    const stage = (window as unknown as { Konva?: { stages: NativeShape[] } }).Konva?.stages[0];
+    const scale = stage?.scaleX() ?? 1;
+    return { camera: stage ? [(stage.width() / 2 - stage.x()) / scale, (stage.height() / 2 - stage.y()) / scale, scale] : [],
+      cards: stage?.find('.topology-card').map(card => [card.id(), card.x(), card.y()]) };
+  });
+  const oldScene = await scene();
+  expect(oldScene.cards).toHaveLength(count);
+  const observer = await context.newPage();
+  await navigate(observer, 'p5-observer');
+  const readDisk = () => observer.evaluate(async path => {
+    const { revision, layout } = await window.rememberedFixture.store(path).read();
+    return { revision, cards: [...layout?.cards ?? []], camera: layout?.camera };
+  }, TOPOLOGY);
+  const oldDisk = await readDisk();
+  await page.evaluate(() => {
+    const original = IDBObjectStore.prototype.put;
+    let puts = 0;
+    IDBObjectStore.prototype.put = function (value: unknown, key?: IDBValidKey) {
+      if (Array.isArray(key) && key[1] === 'layout' && ++puts === 20) {
+        IDBObjectStore.prototype.put = original;
+        throw new DOMException('Injected quota failure after earlier real requests', 'QuotaExceededError');
+      }
+      return original.call(this, value, key);
+    };
+  });
+  await page.getByRole('button', { name: 'Arrange by connections' }).click();
+  await page.getByRole('button', { name: 'Confirm', exact: true }).click();
+  await expect(page.locator('[data-topology-arrange-status]')).toContainText('quota');
+  expect(await scene()).toEqual(oldScene);
+  expect(await readDisk()).toEqual(oldDisk);
+  await page.getByRole('button', { name: recovery, exact: true }).click();
+  const saved = recovery === 'Retry';
+  await expect(page.locator('[data-topology-layout-status]')).toContainText(saved ? 'Layout saved.' : 'Temporary layout');
+  const newScene = await scene();
+  newScene.camera.forEach((value, i) => expect(value).toBeCloseTo(oldScene.camera[i]!, 8));
+  expect(newScene.cards?.filter((row, i) => JSON.stringify(row) !== JSON.stringify(oldScene.cards?.[i])).length).toBeGreaterThan(400);
+  const newDisk = await readDisk();
+  if (saved) {
+    expect(newDisk.revision).toBe(oldDisk.revision! + 1);
+    expect(newDisk.cards).toHaveLength(count);
+    expect(newDisk.camera).toEqual(oldDisk.camera);
+  } else {
+    expect(newDisk).toEqual(oldDisk);
+    await page.getByText('Layout backup', { exact: true }).click();
+    const download = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Export layout', exact: true }).click();
+    const exported = JSON.parse(await readFile((await (await download).path())!, 'utf8')) as { cards: unknown[] };
+    expect(exported.cards).toHaveLength(count);
+    await page.getByText('Layout backup', { exact: true }).click();
+  }
+  if (saved) await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (value: unknown, key?: IDBValidKey) {
+      if (Array.isArray(key) && key[1] === 'layout') {
+        IDBObjectStore.prototype.put = put;
+        throw new DOMException('Undo quota', 'QuotaExceededError');
+      }
+      return put.call(this, value, key);
+    };
+  });
+  await page.getByRole('button', { name: 'Undo last arrangement' }).click();
+  if (saved) {
+    await expect(page.locator('[data-topology-arrange-status]')).toContainText('quota');
+    expect(await scene()).toEqual(newScene);
+    expect(await readDisk()).toEqual(newDisk);
+    await page.getByRole('button', { name: 'Retry', exact: true }).click();
+  }
+  await expect(page.locator('[data-move-status]')).toHaveText('Arrangement undone');
+  expect((await scene()).cards).toEqual(oldScene.cards);
+  const restored = await readDisk();
+  expect(restored.cards).toEqual(oldDisk.cards);
+  expect(restored.revision).toBe(saved ? newDisk.revision! + 1 : oldDisk.revision);
+  await page.reload();
+  await expect(page.locator('[data-fixture-summary]')).toContainText(`${count} last-known cards`);
+  expect(await readDisk()).toEqual(restored);
+  await expect(page.getByRole('button', { name: 'Undo last move' })).toBeDisabled();
+  await observer.close();
+});
+
+for (const [cards, wires] of [[6, 8], [1128, 1754]] as const) test(`4× throttled remembered Arrange settles on ${cards} cards / ${wires} wires`, async ({ page, context }) => {
+    test.skip(process.env.VITE_KONVA_READABLE === '0' || !retained, 'Requires readable layout and retained routing');
+  test.setTimeout(120_000);
+  await navigate(page, 'throttled-arrange-seed');
+  const seed = await page.evaluate(async ({ path, cards, wires }) => {
+    // The remembered baseline harness uses this regular grid and mixed-direction wire sequence.
+    const store = window.rememberedFixture.store(path);
+    const { revision } = await store.read();
+    const rows = Array.from({ length: cards }, (_, i) => ({ key: `simple:node${i}`, name: `Node${i}`, lastSeenAt: 1_700_000_000_000 }));
+    const assignments: Model.RememberedAssignment[] = Array.from({ length: wires }, (_, i) => ({
+      ownerKey: rows[i % cards]!.key, targetKey: rows[(i * 37 + 113) % cards]!.key,
+      kind: i % 2 ? 'action' : 'event', alias: `Alias${i}`, endpoint: `Port${i}`
+    }));
+    return store.commit(revision!, {
+      cards: new Map(rows.map(row => [row.key, row])),
+      positions: new Map(rows.map((row, i) => [row.key, { x: i % 35 * 300, y: Math.floor(i / 35) * 190, pinned: false }])),
+      assignments: new Map(assignments.map(row => [JSON.stringify(['binding', row.ownerKey, row.kind, `simple:${row.alias.toLowerCase()}`]), row])),
+      camera: { cx: 450, cy: 290, scale: .6 }
+    });
+  }, { path: TOPOLOGY, cards, wires });
+  expect(seed.status).toBe('committed');
+  const observer = await context.newPage();
+  await navigate(observer, 'throttled-arrange-readback');
+  await page.bringToFront();
+  const readDisk = () => observer.evaluate(async path => {
+    const { revision, layout } = await window.rememberedFixture.store(path).read();
+    return { revision, cards: [...layout?.cards ?? []], camera: layout?.camera };
+  }, TOPOLOGY);
+  (await wireFixture(page, { failInventory: true })).unlock();
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
+  await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on&previewMs=0`);
+  await expect(page.locator('[data-fixture-summary]')).toContainText(`${wires} last-known wires`, { timeout: 75_000 });
+  const stage = page.locator('.canvas-stage');
+  await expect(stage).toHaveAttribute('data-route-ready', 'true', { timeout: 45_000 });
+  const positions = async () => (await scene(page)).cards.map(({ id, x, y }) => [id, x, y]);
+  const before = await positions(), oldDisk = await readDisk();
+  expect(before).toHaveLength(cards);
+  const arrange = page.getByRole('button', { name: 'Arrange by connections' });
+  const dialog = page.locator('[data-topology-arrange-dialog]');
+  const confirm = dialog.getByRole('button', { name: 'Confirm', exact: true });
+  await arrange.click();
+  if (cards === 6) {
+    await expect(page.locator('[data-topology-layout-status]')).toHaveText('No safe layout change proposed.');
+    await expect(dialog).toBeHidden();
+    await expect(dialog.locator('[data-topology-arrange-status]')).toHaveText('');
+    expect(await positions()).toEqual(before);
+    expect(await readDisk()).toEqual(oldDisk);
+  } else {
+    await expect(confirm).toBeEnabled({ timeout: 15_000 });
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    expect(await positions()).toEqual(before);
+    expect(await readDisk()).toEqual(oldDisk);
+    await arrange.click();
+    await expect(confirm).toBeEnabled({ timeout: 15_000 });
+    await confirm.click();
+    await expect(page.locator('[data-topology-layout-status]')).toHaveText('Layout saved.', { timeout: 30_000 });
+    const after = await positions();
+    expect(after.filter((point, i) => point[1] !== before[i]?.[1] || point[2] !== before[i]?.[2]).length).toBeGreaterThan(256);
+    const saved = await readDisk();
+    expect(saved.revision).toBe(oldDisk.revision! + 1);
+    expect(saved.cards).toHaveLength(cards);
+    expect(saved.cards).not.toEqual(oldDisk.cards);
+    expect(saved.camera).toEqual(oldDisk.camera);
+    await page.getByRole('button', { name: 'Undo last arrangement' }).click();
+    await expect(page.locator('[data-move-status]')).toHaveText('Arrangement undone', { timeout: 30_000 });
+    expect(await positions()).toEqual(before);
+    expect(await readDisk()).toEqual({ ...oldDisk, revision: saved.revision! + 1 });
+  }
+  await observer.close();
+});
+
+test('P6 preview policy, Escape, keyboard Undo and a newer move share one slot', async ({ page }) => {
+  test.skip(process.env.VITE_KONVA_READABLE === '0', 'Requires the readable layout gate');
+  await navigate(page, 'p6-slot');
+  await seedTopology(page, false);
+  (await wireFixture(page, { failInventory: true })).unlock();
+  await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on&previewMs=0`);
+  await expect(page.locator('[data-fixture-summary]')).toContainText('3 last-known cards');
+  const stage = page.locator('.canvas-stage');
+  const arrange = page.getByRole('button', { name: 'Arrange by connections' });
+  const dialog = page.locator('[data-topology-arrange-dialog]');
+  const before = await scene(page);
+  await arrange.click();
+  await expect(dialog.locator('[data-arrange-summary]')).toContainText('moved');
+  await expect(dialog.locator('canvas')).toHaveCount(2);
+  await dialog.getByLabel('Layout policy').selectOption('directional');
+  await expect(dialog.locator('[data-arrange-summary]')).toContainText('Directional');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(arrange).toBeFocused();
+  expect(await scene(page)).toEqual(before);
+  await expect(page.getByLabel('Choose Arrange policy')).toHaveValue('automatic');
+  const originalOwner = await physicalCardPoint(page, 'Owner');
+  await page.mouse.move(originalOwner.x, originalOwner.y); await page.mouse.down();
+  await page.mouse.move(originalOwner.x + 20, originalOwner.y + 10, { steps: 4 }); await page.mouse.up();
+  await expect(page.getByRole('button', { name: 'Undo last move' })).toBeEnabled();
+  const manuallyMoved = await scene(page);
+  await arrange.click();
+  await dialog.getByRole('button', { name: 'Confirm', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Undo last arrangement' })).toBeEnabled();
+  await stage.focus();
+  await stage.press('Control+z');
+  await expect(page.locator('[data-move-status]')).toHaveText('Arrangement undone');
+  expect((await scene(page)).cards).toEqual(manuallyMoved.cards);
+  await arrange.click();
+  await dialog.getByRole('button', { name: 'Confirm', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Undo last arrangement' })).toBeEnabled();
+  const arranged = await scene(page);
+  await page.locator('[data-view="reset"]').click();
+  const point = await physicalCardPoint(page, 'Old Peer');
+  await page.mouse.move(point.x, point.y); await page.mouse.down();
+  await page.mouse.move(point.x + 55, point.y + 20, { steps: 4 }); await page.mouse.up();
+  await expect(page.getByRole('button', { name: 'Undo last move' })).toBeEnabled();
+  await stage.focus();
+  await stage.press('Meta+z');
+  await expect(page.locator('[data-move-status]')).toHaveText('Move undone');
+  expect((await scene(page)).cards).toEqual(arranged.cards);
+  await expect(page.getByRole('button', { name: 'Undo last move' })).toBeDisabled();
+});
+
+const undoQuotaCases = [[true, 'Retry'], [false, 'Retry'], [true, 'Cancel'], [true, 'freeze during failed Retry']] as const;
+for (const [remembered, recovery] of undoQuotaCases) test(`P6 ordinary Move Undo survives quota (${remembered ? 'IndexedDB' : 'rollback session'}, ${recovery})`, async ({ page, context }) => {
+  test.skip(process.env.VITE_KONVA_READABLE === '0', 'Requires the readable layout gate');
+  await seedTopology(page, false);
+  const network = await wireFixture(page, remembered ? { failInventory: true } : { mode: 'original' });
+  network.unlock();
+  await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=${remembered ? 'on' : 'off'}&previewMs=0`);
+  await expect(page.locator('[data-fixture-summary]')).toContainText(remembered ? '3 last-known cards' : 'scheduler settled');
+  const observer = remembered ? await context.newPage() : undefined;
+  if (observer) await navigate(observer, 'p6-undo-quota-observer');
+  const readLayout = async () => observer ? observer.evaluate(async ({ pathname, key }) => {
+    const { layout } = await window.rememberedFixture.store(pathname).read();
+    return layout?.cards.get(key) ?? null;
+  }, { pathname: TOPOLOGY, key: OWNER }) : page.evaluate(key => sessionStorage.getItem(key), LEGACY_KEY);
+  if (!remembered) await expect.poll(readLayout).not.toBeNull(); // Wait for the first session snapshot, not just the first paint.
+  const before = (await scene(page)).cards;
+  const initial = await readLayout();
+  const point = await physicalCardPoint(page, 'Owner');
+  await page.mouse.move(point.x, point.y); await page.mouse.down();
+  await page.mouse.move(point.x + 34, point.y + 29, { steps: 5 }); await page.mouse.up();
+  const undo = page.getByRole('button', { name: 'Undo last move' });
+  await expect(undo).toBeEnabled();
+  await expect.poll(readLayout).not.toEqual(initial);
+  const moved = (await scene(page)).cards;
+  const movedLayout = await readLayout();
+  expect(moved).not.toEqual(before);
+  const failNextSave = (freeze: boolean) => page.evaluate(({ remembered, key, freeze }) => {
+    if (remembered) {
+      const original = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function (value: unknown, row?: IDBValidKey) {
+        if (Array.isArray(row) && row[1] === 'layout') {
+          IDBObjectStore.prototype.put = original;
+          if (freeze) window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+          throw new DOMException('Undo disk quota', 'QuotaExceededError');
+        }
+        return original.call(this, value, row);
+      };
+    } else {
+      const original = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (this: Storage, item: string, value: string) {
+        if (item === key) {
+          Storage.prototype.setItem = original;
+          throw new DOMException('Undo session quota', 'QuotaExceededError');
+        }
+        return original.call(this, item, value);
+      };
+    }
+  }, { remembered, key: LEGACY_KEY, freeze });
+  await failNextSave(false);
+  await auditLayoutInteraction(page);
+  await undo.click();
+  const dialog = page.getByRole('dialog', { name: 'Undo move' });
+  await expect(dialog.locator('[data-topology-arrange-status]')).toContainText('quota');
+  await expect(page.locator('[data-move-status]')).toHaveText('Moved 1 node · Undo');
+  expect((await scene(page)).cards).toEqual(moved);
+  expect(await readLayout()).toEqual(movedLayout);
+  expect(await page.evaluate(() => window.layoutDialogAudit)).toEqual(['showModal', 'open attribute changed']);
+  const retry = dialog.getByRole('button', { name: 'Retry', exact: true });
+  if (recovery === 'Retry') {
+    await retry.click();
+    await expect(page.locator('[data-move-status]')).toHaveText('Move undone');
+    await expect(undo).toBeDisabled();
+    expect((await scene(page)).cards).toEqual(before);
+    expect(await readLayout()).toEqual(initial);
+  } else {
+    if (recovery === 'Cancel') await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    else {
+      const gate = await holdLayoutTransaction(page);
+      await failNextSave(true);
+      await retry.click();
+      try { await expect.poll(gate.finished).toBe('abort'); }
+      finally { await gate.release(); }
+      await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+    }
+    await expect(dialog).toBeHidden();
+    await expect(undo).toBeEnabled();
+    expect((await scene(page)).cards).toEqual(moved);
+    expect(await readLayout()).toEqual(movedLayout);
+  }
+  expect(await page.evaluate(() => window.layoutDialogAudit)).toEqual(['showModal', 'open attribute changed', 'close', 'open attribute changed']);
+  if (remembered) {
+    await page.getByRole('button', { name: 'Arrange by connections' }).click();
+    const review = page.getByRole('dialog', { name: 'Arrange cards?' });
+    const picker = review.getByLabel('Layout policy');
+    await expect(picker).toBeEnabled();
+    await picker.selectOption('directional');
+    await expect(review.locator('[data-arrange-summary]')).toContainText('Directional');
+    await review.getByRole('button', { name: 'Cancel', exact: true }).click();
+  }
+  await observer?.close();
+});
+
+test('P6 rejects an external revision without restoring any arranged card', async ({ page, context }) => {
+  test.skip(process.env.VITE_KONVA_READABLE === '0', 'Requires the readable layout gate');
+  await seedTopology(page, false);
+  (await wireFixture(page, { failInventory: true })).unlock();
+  await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on`);
+  await expect(page.locator('[data-fixture-summary]')).toContainText('3 last-known cards');
+  await page.getByRole('button', { name: 'Arrange by connections' }).click();
+  await page.getByRole('button', { name: 'Confirm', exact: true }).click();
+  const undo = page.getByRole('button', { name: 'Undo last arrangement' });
+  await expect(undo).toBeEnabled();
+  const after = (await scene(page)).cards;
+  const other = await context.newPage();
+  await navigate(other, 'p6-stale');
+  expect(await other.evaluate(async ({ pathname, key }) => {
+    const store = window.rememberedFixture.store(pathname);
+    const { revision } = await store.read();
+    return store.mergeLayout(revision!, { cards: new Map([[key, { x: 900, y: 900, pinned: true }]]) });
+  }, { pathname: TOPOLOGY, key: OWNER })).toMatchObject({ status: 'committed' });
+  await auditLayoutInteraction(page);
+  await undo.click();
+  await expect(page.locator('[data-topology-arrange-status]')).toContainText('changed in another tab');
+  const recovery = page.getByRole('dialog', { name: 'Undo Arrange' });
+  await expect(recovery.getByRole('button', { name: 'Retry' })).toBeHidden();
+  await expect(recovery.getByRole('button', { name: 'Apply without saving' })).toBeHidden();
+  expect(await page.evaluate(() => window.layoutDialogAudit)).toEqual(['showModal', 'open attribute changed']);
+  expect((await scene(page)).cards).toEqual(after);
+  await expect(undo).toBeDisabled();
+  await other.close();
+});
+
+test('P6 restores a resize-only Arrange including the visible port window', async ({ page }) => {
+  test.skip(process.env.VITE_KONVA_READABLE === '0', 'Requires the readable layout gate');
+  await seedTopology(page);
+  const network = await wireFixture(page, { failInventory: true });
+  network.unlock();
+  await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on`);
+  await expect(page.locator('[data-fixture-summary]')).toContainText('3 last-known cards');
+  const before = (await scene(page)).cards;
+  const footprint = await cardFootprint(page, 'Owner');
+  expect(footprint).not.toBeNull();
+  await page.evaluate(async () => {
+    // Only vary the solver's cloned windows so the fixture isolates a resize
+    // transaction without moving the pinned cards or toggling user preferences.
+    const path = '/src/experiments/konva-canvas/card-footprint.ts';
+    const { CardFootprint } = await import(path) as typeof Footprint;
+    const snapshots = new WeakSet<InstanceType<typeof CardFootprint>>();
+    const reconcile = CardFootprint.prototype.reconcile;
+    const sized = CardFootprint.prototype.sized;
+    CardFootprint.prototype.reconcile = function (...args) {
+      const clone = reconcile.apply(this, args);
+      snapshots.add(clone);
+      return clone;
+    };
+    CardFootprint.prototype.sized = function (...args) {
+      if (snapshots.has(this) && this.counts.right > 0) return this.restoreWindow({ left: this.rows.left, right: this.rows.right + 1 },
+        { left: this.start('left'), right: this.start('right') }, { left: [], right: [] });
+      return sized.apply(this, args);
+    };
+  });
+  await page.getByRole('button', { name: 'Arrange by connections' }).click();
+  await expect(page.locator('[data-arrange-summary]')).toContainText(/0 moved, [1-3] resized, 3 pinned/u);
+  await page.getByRole('button', { name: 'Confirm', exact: true }).click();
+  await expect.poll(async () => (await cardFootprint(page, 'Owner'))?.height).toBe(footprint!.height + 26);
+  await page.getByRole('button', { name: 'Undo last arrangement' }).click();
+  await expect(page.locator('[data-move-status]')).toHaveText('Arrangement undone');
+  expect(await cardFootprint(page, 'Owner')).toEqual(footprint);
+  expect((await scene(page)).cards).toEqual(before);
+});
+
+test('P5 bounds a real IndexedDB transaction queued behind another connection and permits a clean retry', async ({ page }) => {
+  await navigate(page, 'p5-stall');
+  const result = await page.evaluate(async () => {
+    const base = '/src/experiments/konva-canvas/remembered-map-';
+    const { createIndexedDbRememberedAdapter, REMEMBERED_DB_NAME, REMEMBERED_DB_ROWS } = await import(`${base}adapter.ts`) as typeof Adapter;
+    const { RememberedMapStore } = await import(`${base}store.ts`) as typeof Store;
+    const { rememberedMapScope } = await import(`${base}model.ts`) as typeof Model;
+    const store = new RememberedMapStore(rememberedMapScope(location.pathname), createIndexedDbRememberedAdapter({ transactionTimeoutMs: 120 }));
+    await store.read();
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open(REMEMBERED_DB_NAME);
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    const lock = db.transaction(REMEMBERED_DB_ROWS, 'readwrite');
+    const rows = lock.objectStore(REMEMBERED_DB_ROWS);
+    let hold = true;
+    const unlock = new Promise<void>(resolve => { lock.oncomplete = () => resolve(); });
+    function keepAlive() { if (hold) rows.get(['lock-fixture']).onsuccess = keepAlive; }
+    keepAlive();
+    const writer = window.rememberedFixture.writer(store, 0);
+    const positions = new Map(Array.from({ length: 257 }, (_, i) => [`simple:node${i}`, { x: i, y: 80, pinned: false }]));
+    try {
+      const blocked = await writer.commitPositions(positions, () => true);
+      hold = false;
+      await unlock;
+      const before = await window.rememberedFixture.store(location.pathname).read();
+      const retried = await writer.commitPositions(positions, () => true);
+      const after = await window.rememberedFixture.store(location.pathname).read();
+      return { blocked, before: before.revision, retried, rows: after.layout?.cards.size };
+    } finally { hold = false; writer.dispose(); db.close(); }
+  });
+  expect(result).toEqual({ blocked: { status: 'failed', warning: { section: 'storage', code: 'blocked' } },
+    before: 0, retried: { status: 'committed', revision: 1 }, rows: 257 });
+});
+
+test('P5 reload cannot replay an older journal position over a committed batch replacement', async ({ page }) => {
+  await navigate(page, 'p5-superseded');
+  const path = '/src/experiments/konva-canvas/remembered-view-state.ts';
+  const beforeReload = await page.evaluate(async ({ path, owner, unrelated }) => {
+    const { RememberedViewState } = await import(path) as typeof ViewState;
+    const state = new RememberedViewState();
+    const journal = `nodel.topology-canvas.pending-edits.v1:${location.pathname}`;
+    await state.read(new AbortController().signal);
+    try {
+      state.operatorPositionsSettled(new Map([[owner, { x: 10, y: 20, pinned: true }], [unrelated, { x: 30, y: 40, pinned: true }]]));
+      const before = sessionStorage.getItem(journal);
+      const replacement = new Map([[owner, { x: 20, y: 20, pinned: true }]]);
+      const commit = await state.commitPositions(replacement, () => true);
+      state.publishPositions(replacement, false);
+      return { before, commit, after: sessionStorage.getItem(journal) };
+    } finally { state.dispose(); }
+  }, { path, owner: OWNER, unrelated: NEW });
+  expect(beforeReload.before).toContain(`"${OWNER}",{"x":10`);
+  expect(beforeReload.commit).toEqual({ status: 'committed', revision: 1 });
+  expect(beforeReload.after).toBeNull();
+  await page.reload();
+  const reloaded = await page.evaluate(async path => {
+    const { RememberedViewState } = await import(path) as typeof ViewState;
+    const state = new RememberedViewState();
+    await state.read(new AbortController().signal);
+    try { return Object.fromEntries(state.snapshot().cards); }
+    finally { state.dispose(); }
+  }, path);
+  expect(reloaded).toEqual({ [OWNER]: { x: 20, y: 20, pinned: true }, [NEW]: { x: 30, y: 40, pinned: true } });
+});
+
+test('P5 rollback group quota preserves cards, the prior Undo and the session snapshot until a successful retry', async ({ page }) => {
+  test.skip(process.env.VITE_KONVA_READABLE === '0', 'Requires the readable layout gate');
+  const names = Array.from({ length: 257 }, (_, i) => `Node${i.toString().padStart(3, '0')}`);
+  await navigate(page, 'p5-rollback-large');
+  await page.evaluate(({ key, names }) => {
+    const cards = names.map((name, i) => {
+      const id = 'n-' + [...JSON.stringify(['node', `simple:${name.toLowerCase()}`])].map(char => char.charCodeAt(0).toString(16).padStart(4, '0')).join('');
+      return [id, i % 16 * 275, Math.floor(i / 16) * 170, false];
+    });
+    sessionStorage.setItem(key, JSON.stringify({ version: 1, cards, camera: { cx: 2170, cy: 1425, scale: 0.16 } }));
+  }, { key: LEGACY_KEY, names });
+  await auditRollbackStorage(page);
+  await page.route(/\/REST(?:\/|$)/u, async route => {
+    const pathname = new URL(route.request().url()).pathname;
+    await route.fulfill({ json: pathname === '/REST' ? { nodes: Object.fromEntries(names.map(name => [name, {}])) }
+      : pathname === '/REST/nodeURLs' ? [] : {} });
+  });
+  await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=off&previewMs=0`);
+  await expect.poll(async () => (await scene(page)).cards.length).toBe(names.length);
+  await page.getByRole('button', { name: 'Show all discovered nodes' }).waitFor({ state: 'hidden' });
+  const top = await physicalCardPoint(page, 'Node000');
+  const read = () => page.evaluate(key => sessionStorage.getItem(key), LEGACY_KEY);
+  const drag = async (x: number, y: number, dx: number, dy: number) => {
+    await page.mouse.move(x, y); await page.mouse.down();
+    await page.mouse.move(x + dx, y + dy, { steps: 5 }); await page.mouse.up();
+  };
+  const failNextSave = () => page.evaluate(key => {
+    const original = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (this: Storage, item: string, value: string) {
+      if (item === key) {
+        Storage.prototype.setItem = original;
+        throw new DOMException('Injected session quota', 'QuotaExceededError');
+      }
+      return original.call(this, item, value);
+    };
+  }, LEGACY_KEY);
+  await failNextSave();
+  await drag(top.x, top.y, 10, 4);
+  await expect(page.locator('[data-move-status]')).toHaveText('Moved 1 node · Undo');
+  const saveWarning = page.locator('[data-session-save-warning]');
+  await expect(saveWarning).toBeVisible();
+  const prior = await read();
+  const positions = async () => (await scene(page)).cards.map(({ id, x, y }) => ({ id, x, y }));
+  const before = await positions();
+  await page.getByRole('button', { name: 'Select tool' }).click();
+  const topNow = await physicalCardPoint(page, 'Node000');
+  const right = await physicalCardPoint(page, 'Node015');
+  const bottom = await physicalCardPoint(page, 'Node256');
+  await drag(topNow.x - 40, topNow.y - 20, right.x + 48 - (topNow.x - 40), bottom.y + 30 - (topNow.y - 20));
+  await expect(page.locator('[data-selection-status]')).toHaveText('257 nodes selected');
+  await failNextSave();
+  const point = await physicalCardPoint(page, 'Node000');
+  await drag(point.x, point.y, 28, 18);
+  await expect(page.locator('[data-topology-arrange-status]')).toContainText('quota');
+  expect(await positions()).toEqual(before);
+  expect(await read()).toEqual(prior);
+  await expect(page.locator('[data-move-status]')).toHaveText('Moved 1 node · Undo');
+  await expect(page.locator('[data-selection-status]')).toHaveText('257 nodes selected');
+  await page.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(page.locator('[data-topology-layout-status]')).toHaveText('Layout saved.');
+  await expect(saveWarning).toBeHidden();
+  const saved = JSON.parse((await read())!) as { cards: [string, number, number, boolean][] };
+  expect(saved.cards.sort()).toEqual((await scene(page)).cards.map(card => [card.id, card.x, card.y, true]).sort());
+  await expect(page.locator('[data-move-status]')).toHaveText('Moved 257 nodes · Undo');
+  expect(await page.evaluate(() => window.rollbackIdbAudit)).toEqual([]);
+});
+
+test('P5 a physical 257-card drop waits for durable save rather than writing a partial journal', async ({ page, context }) => {
+  test.skip(process.env.VITE_KONVA_READABLE === '0', 'Requires the readable layout gate');
+  await navigate(page, 'p5-group');
+  const positions = await page.evaluate(async path => {
+    const store = window.rememberedFixture.store(path);
+    await store.read();
+    const cards = new Map(Array.from({ length: 257 }, (_, i) => {
+      const name = `Node${i.toString().padStart(3, '0')}`;
+      const key = `simple:${name.toLowerCase()}`;
+      return [key, { key, name, lastSeenAt: Date.now() }];
+    }));
+    const positions = new Map([...cards.keys()].map((key, i) => [key, { x: i % 16 * 275, y: Math.floor(i / 16) * 170, pinned: false }]));
+    await store.commit(0, { cards, positions, camera: { cx: 2170, cy: 1425, scale: 0.16 } });
+    return [...positions];
+  }, TOPOLOGY);
+  (await wireFixture(page, { failInventory: true })).unlock();
+  await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on`);
+  await expect(page.locator('[data-fixture-summary]')).toContainText('257 last-known cards');
+  const before = (await scene(page)).cards;
+  await auditLayoutInteraction(page);
+  const gate = await holdLayoutTransaction(page);
+  const reader = await context.newPage();
+  await navigate(reader, 'p5-group-observer');
+  const read = () => reader.evaluate(async path => {
+    const { revision, layout } = await window.rememberedFixture.store(path).read();
+    return { revision, cards: [...layout?.cards ?? []] };
+  }, TOPOLOGY);
+  expect(await read()).toEqual({ revision: 1, cards: positions });
+  await page.bringToFront();
+  const top = await physicalCardPoint(page, 'Node000');
+  const right = await physicalCardPoint(page, 'Node015');
+  const bottom = await physicalCardPoint(page, 'Node256');
+  await page.getByRole('button', { name: 'Select tool' }).click();
+  await page.mouse.move(top.x - 24, top.y - 12); await page.mouse.down();
+  await page.mouse.move(right.x + 48, bottom.y + 30, { steps: 5 }); await page.mouse.up();
+  await expect(page.locator('[data-selection-status]')).toHaveText('257 nodes selected');
+  await page.mouse.move(top.x, top.y); await page.mouse.down();
+  await page.mouse.move(top.x + 28, top.y + 18, { steps: 4 }); await page.mouse.up();
+  try {
+    await expect.poll(gate.started).toBe(true);
+    await expect(page.locator('[data-topology-layout-saving]')).toHaveText('Saving layout…');
+    expect((await scene(page)).cards).toEqual(before);
+    expect(await page.evaluate(key => sessionStorage.getItem(key), journalKey)).toBeNull();
+  } finally { await gate.release(); }
+  await expect(page.locator('[data-topology-layout-status]')).toHaveText('Layout saved.');
+  const after = await read();
+  expect(after.revision).toBe(2);
+  expect(after.cards.filter(([, card]) => card.pinned)).toHaveLength(257);
+  expect((await scene(page)).cards).not.toEqual(before);
+  await expect(page.locator('.canvas-stage')).toBeFocused();
+  expect(await page.evaluate(() => window.layoutDialogAudit)).toEqual([]);
+  await reader.close();
 });
 
 test('rolls back a real IDB transaction when evidence is revoked, then recovers a corrupt section independently', async ({ page }) => {

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildLocalGraph, localNodeKey, prepareRemoteOwnerInspection } from '../src/experiments/konva-canvas/local-graph';
-import { localCardId } from '../src/experiments/konva-canvas/local-projection';
+import { localCardId, LocalWirePairs } from '../src/experiments/konva-canvas/local-projection';
 import { createIndexedDbRememberedAdapter, createMemoryRememberedAdapter, RememberedAdapterError, type RememberedAdapter } from '../src/experiments/konva-canvas/remembered-map-adapter';
 import { rememberedOwnerEvidence, RememberedScanEvidence, rememberedScanWarnings, startRememberedScanStream, type RememberedScanBatch } from '../src/experiments/konva-canvas/remembered-map-evidence';
 import { assignmentKey, rememberedMapScope, REMEMBERED_MAP_LIMITS, type RememberedAssignment } from '../src/experiments/konva-canvas/remembered-map-model';
@@ -9,6 +9,9 @@ import { RememberedProjection } from '../src/experiments/konva-canvas/remembered
 import { RememberedViewState } from '../src/experiments/konva-canvas/remembered-view-state';
 import { previewCacheFromRead, RememberedMapStore, type RememberedRead } from '../src/experiments/konva-canvas/remembered-map-store';
 import { RememberedMapSource, RememberedMapWriter } from '../src/experiments/konva-canvas/remembered-map-writer';
+import { fitsRememberedEditJournal, RememberedEditJournal } from '../src/experiments/konva-canvas/remembered-edit-journal';
+import { CardFootprint } from '../src/experiments/konva-canvas/card-footprint';
+import { createLayoutProposal, layoutRestoreClear, type ArrangementSnapshot } from '../src/experiments/konva-canvas/layout-proposal';
 
 const scope = rememberedMapScope('/map/topology.html');
 const card = (name: string, lastSeenAt = 7) => ({ name, key: localNodeKey(name), lastSeenAt });
@@ -33,6 +36,93 @@ const complete: RememberedScanBatch = {
 
 afterEach(() => vi.useRealTimers());
 
+it('validates the complete inverse against newly occupied cards and pending reservations', () => {
+  const rect = (id: string, x: number, height = 100) => ({ id, x, y: 0, width: 200, height });
+  const staged = [rect('a', 0), rect('b', 300)];
+  const inverse = new Map([['a', rect('a', 300)], ['b', rect('b', 600, 160)]]);
+  expect(layoutRestoreClear(staged, inverse, [])).toBe(true);
+  const blocker = { ...rect('new', 650), y: 140 };
+  expect(layoutRestoreClear([...staged, blocker], inverse, [])).toBe(false);
+  expect(layoutRestoreClear(staged, inverse, [blocker])).toBe(false);
+  expect(layoutRestoreClear(staged.slice(0, 1), inverse, [])).toBe(false);
+});
+
+it('validates exact replay geometry without moving pins or admitting reservation collisions', () => {
+  const footprint = new CardFootprint({ left: 0, right: 0 });
+  const expanded = new CardFootprint({ left: 2, right: 1 });
+  const snapshot: ArrangementSnapshot = { graph: noGraph(), signature: 'review', generation: 7,
+    viewportWidth: 1400, viewportHeight: 800, pinned: new Set(['pin']), modes: new Map(), inspectedPorts: new Map(),
+    cards: [{ id: 'pin', name: 'Pinned', x: 0, y: 0, width: 218, ports: [], footprint },
+      { id: 'auto', name: 'Auto', x: 800, y: 0, width: 218, ports: [] }],
+    reservations: [{ id: 'future', x: 500, y: 500, width: 218, height: 120 }] };
+  expect(createLayoutProposal(snapshot, new Map([['pin', { x: 100, y: 0 }]]), new Map())).toBeUndefined();
+  expect(createLayoutProposal(snapshot, new Map([['auto', { x: 500, y: 530 }]]), new Map())).toBeUndefined();
+  const result = createLayoutProposal(snapshot, new Map([['auto', { x: 400, y: 0 }]]), new Map([['pin', expanded]]));
+  expect(result).toMatchObject({ moved: 1, resized: 1, pinned: 1, generation: 7, signature: 'review' });
+  expect(result?.replay.before.get('pin')).toMatchObject({ x: 0, pinned: true, rows: { left: 0, right: 0 } });
+  expect(result?.replay.after.get('pin')).toMatchObject({ x: 0, pinned: true, rows: { left: 2, right: 1 } });
+  expect(result?.replay.after.get('auto')).toMatchObject({ x: 400, pinned: false });
+});
+
+it('distinguishes 255/256/257 rows, UTF-8 size, and denied journal storage', () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(1_700_000_000_000);
+  const journal = new RememberedEditJournal();
+  for (const size of [255, 256, 257, 401]) {
+    const cards = new Map(Array.from({ length: size }, (_, i) => [`simple:card${i}`, pin(i)]));
+    expect(fitsRememberedEditJournal(1, { cards })).toBe(size <= 256);
+    expect(journal.checkpoint(1, { cards })).toBe(size <= 256 ? 'protected' : 'oversized');
+  }
+  const row = pin(0);
+  const fixed = new TextEncoder().encode(JSON.stringify({ revision: 1, time: Date.now(), positions: [['', row]] })).byteLength;
+  const boundary = 128 * 1024 - fixed;
+  for (const key of ['a'.repeat(boundary), 'ü'.repeat(Math.floor(boundary / 2)) + 'a'.repeat(boundary % 2)]) {
+    expect(fitsRememberedEditJournal(1, { cards: new Map([[key, row]]) })).toBe(true);
+    expect(fitsRememberedEditJournal(1, { cards: new Map([[`${key}a`, row]]) })).toBe(false);
+  }
+  const denied = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new DOMException('Denied', 'SecurityError'); });
+  try { expect(journal.checkpoint(1, { cards: new Map([[a.key, row]]) })).toBe('unavailable'); }
+  finally { denied.mockRestore(); }
+});
+
+it('atomically includes prior positions and camera, retaining newer queued rows and excluding history', async () => {
+  const backing = createMemoryRememberedAdapter();
+  let release!: () => void;
+  let entered!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const store = new RememberedMapStore(scope, {
+    ...backing, async write(key, change, guard) {
+      entered();
+      await hold;
+      return backing.write(key, change, guard);
+    }
+  });
+  await store.read();
+  const acknowledged = vi.fn();
+  const writer = new RememberedMapWriter(store, 0, acknowledged, 10_000, 20_000);
+  const stage = (delta: Parameters<RememberedMapWriter['stage']>[1]) => writer.stage(writer.source.capture(), delta);
+  stage({ positions: new Map([[a.key, pin(1)], [b.key, pin(0)]]), camera, cards: cards(a, b) });
+  const batch = writer.commitPositions(new Map([[b.key, pin(2)]]), () => true);
+  await started;
+  expect(await writer.clear()).toEqual({ status: 'obsolete' });
+  expect(await writer.mergeLayout(0, { cards: new Map() })).toEqual({ status: 'obsolete' });
+  expect(await writer.forget({ key: a.key, check: () => true })).toEqual({ status: 'obsolete' });
+  stage({ positions: new Map([[a.key, pin(3)]]), camera: { ...camera, cx: 50 } });
+  release();
+  expect(await batch).toEqual({ status: 'committed', revision: 1 });
+  expect(acknowledged).toHaveBeenCalledExactlyOnceWith({ status: 'committed', revision: 1 }, 'batch', { positions: new Map([[b.key, pin(0)]]) });
+  const reader = new RememberedMapStore(scope, backing);
+  const first = await reader.read();
+  expect(first.layout).toEqual({ cards: new Map([[a.key, pin(1)], [b.key, pin(2)]]), camera });
+  expect(first.observations?.cards).toEqual([]);
+  await writer.flush();
+  const settled = await reader.read();
+  expect(settled.layout).toEqual({ cards: new Map([[a.key, pin(3)], [b.key, pin(2)]]), camera: { ...camera, cx: 50 } });
+  expect(settled.observations?.cards).toHaveLength(2);
+  writer.dispose();
+});
+
 it('reconciles deferred viewport history before a live handoff; clear never resurrects its tail', () => {
   const make = () => {
     const state = new RememberedViewState();
@@ -54,6 +144,85 @@ it('reconciles deferred viewport history before a live handoff; clear never resu
   cleared.finishHistory();
   expect(cleared.pending).toBe(false);
   expect(cleared.take(720, () => pin(0))).toEqual({ cards: [], wires: [] });
+});
+
+it('slices cached overlay work across an empty scan without losing cross-cut ports or event ownership', () => {
+  const state = new RememberedViewState();
+  state.pending.set(a.key, pin(10));
+  const project = new RememberedProjection(state, () => true);
+  project.observeFirstHistory({ cards: [a, b, c], assignments: [wire(), wire('Listen', c.key, 'event')] }, 1);
+  expect(project.take(720, () => pin(0)).cards.map(row => row.logicalKey)).toEqual([a.key]);
+  project.attach(noGraph(), [], 10);
+  expect(project.finishHistory(1)).toBe(false);
+  expect(project.finishHistory(2)).toBe(false);
+  expect(project.pending).toBe(true);
+  expect(project.finishHistory(1)).toBe(true);
+  const batch = project.take(720, () => pin(0));
+  const owner = batch.cards.find(row => row.logicalKey === a.key)!;
+  expect(owner.ports).toHaveLength(2);
+  expect(batch.wires).toHaveLength(2);
+  for (const { id, edge } of batch.wires) {
+    expect(edge).toMatchObject({ id, ownerId: owner.id, historical: true });
+    expect(edge?.bindingKind === 'event' ? edge.to.nodeId : edge?.from.nodeId).toBe(owner.id);
+  }
+  expect(project.pending).toBe(false);
+});
+
+it('keeps changed mounted cards in the frame budget, prioritizing near work without losing the tail', () => {
+  const state = new RememberedViewState();
+  const project = new RememberedProjection(state, point => point.x < 5);
+  const original = Array.from({ length: 20 }, (_, i) => card(`Card${i}`));
+  for (const [i, row] of original.entries()) state.pending.set(row.key, pin(i));
+  project.observeHistory({ cards: original, assignments: original.map((row, i) => ({ ...wire(), ownerKey: row.key,
+    targetKey: original[(i + 1) % original.length]!.key })) });
+  expect(project.take(720, () => pin(0), 20).cards).toHaveLength(20);
+  const added = card('New');
+  state.pending.set(added.key, pin(1));
+  project.observeHistory({ cards: [added], assignments: [] });
+  project.attach(noGraph(), original.map(row => ({ ownerKey: row.key, coverage: 'complete', assignments: [] })), 10);
+
+  const active = (limit: number, far: boolean) => project.take(720, () => pin(0), limit, 0, far).cards.map(row => row.logicalKey);
+  expect(active(3, false)).toHaveLength(3);
+  const otherNear = active(5, false);
+  expect(otherNear).toHaveLength(3);
+  expect(otherNear).toContain(added.key);
+  const remaining: (string | undefined)[] = [];
+  while (remaining.length < 15) {
+    const next = active(4, true);
+    expect(next.length).toBeGreaterThan(0);
+    expect(next.length).toBeLessThanOrEqual(4);
+    remaining.push(...next);
+  }
+  expect(remaining.sort()).toEqual(original.slice(5).map(row => row.key).sort());
+  project.take(720, () => pin(0), 0, 32);
+  expect(project.pending).toBe(false);
+});
+
+it('defers parallel wires until the ninth changed mounted card publishes its endpoints', () => {
+  const project = new RememberedProjection(new RememberedViewState(), () => true);
+  const original = Array.from({ length: 9 }, (_, i) => card(`Card ${i}`));
+  project.observeHistory({ cards: original, assignments: [] });
+  const place = () => pin(0);
+  const mounted = project.take(720, place, 9).cards;
+  const nodes = new Map(mounted.map(row => [row.id, row]));
+  const extra = ['First', 'Second'].map(alias => ({ ...wire(alias), ownerKey: original[0]!.key, targetKey: original[8]!.key, endpoint: alias }));
+  project.observeHistory({ cards: [], assignments: original.slice(1, 8).map((row, i) => ({ ...wire(`Update ${i}`), ownerKey: row.key, targetKey: original[0]!.key })) });
+  project.observeHistory({ cards: [], assignments: extra });
+  const first = project.take(720, place);
+  expect(first.cards).toHaveLength(8);
+  expect(first.cards.some(row => row.logicalKey === original[8]!.key)).toBe(false);
+  expect(first.wires).toHaveLength(7);
+  expect(project.pending).toBe(true);
+  const second = project.take(720, place);
+  expect(second.cards.map(row => row.logicalKey)).toEqual([original[8]!.key]);
+  expect(second.wires.map(row => row.edge?.bindingAlias)).toEqual(['First', 'Second']);
+  const pairs = new LocalWirePairs();
+  for (const batch of [first, second]) {
+    for (const row of batch.cards) nodes.set(row.id, row);
+    for (const row of batch.wires) pairs.add(row.edge!);
+    expect(() => pairs.update(batch.wires.map(({ id }) => id), nodes)).not.toThrow();
+  }
+  expect(project.pending).toBe(false);
 });
 
 it('refuses an otherwise complete terminal batch if the tracker missed any part of the stream', () => {

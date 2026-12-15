@@ -76,29 +76,78 @@
               <option value="local">Local configuration</option>
             </select>
           </label>
-          <label class="theme-control">Theme
-            <select aria-label="Theme" data-theme-select>
-              <option value="system">System</option>
-              <option value="light">Light</option>
-              <option value="dark">Dark</option>
-            </select>
-          </label>
+          <div class="view-preferences">
+            <button type="button" data-view-preferences aria-expanded="false" aria-controls="topology-view-popover" disabled>View</button>
+            <section id="topology-view-popover" class="view-popover" data-view-popover aria-label="View preferences" hidden>
+              <fieldset data-wire-preferences hidden>
+                <legend>Wire style</legend>
+                <label class="wire-choice"><input type="radio" name="wire-style" value="routed" data-wire-choice> <span class="wire-preview wire-preview-routed" aria-hidden="true"></span><span>Routed</span></label>
+                <label class="wire-choice"><input type="radio" name="wire-style" value="curved" data-wire-choice> <span class="wire-preview wire-preview-curved" aria-hidden="true"></span><span>Curved</span></label>
+                <label class="wire-choice"><input type="radio" name="wire-style" value="automatic" data-wire-choice> <span class="wire-preview wire-preview-auto" aria-hidden="true"></span><span>Automatic <small>Chooses per wire</small></span></label>
+                <label class="wire-choice" data-wire-comparison hidden><input type="radio" name="wire-style" value="whole-map" data-wire-choice> <span class="wire-preview wire-preview-routed" aria-hidden="true"></span><span data-whole-map-label>Automatic · whole map</span></label>
+                <p data-wire-comparison-note hidden>Preview only — wire preference not saved</p>
+              </fieldset>
+              <fieldset data-wire-visibility hidden>
+                <legend>Wire visibility</legend>
+                <label class="wire-choice"><input type="radio" name="wire-visibility" value="adaptive" data-wire-visibility-choice checked> <span>Adaptive</span></label>
+                <label class="wire-choice"><input type="radio" name="wire-visibility" value="full" data-wire-visibility-choice> <span>Full</span></label>
+                <label class="wire-choice"><input type="radio" name="wire-visibility" value="selected" data-wire-visibility-choice> <span>Selected connections only</span></label>
+                <label class="wire-choice"><input type="radio" name="wire-visibility" value="hidden" data-wire-visibility-choice> <span>Hidden</span></label>
+                <p data-wire-hidden-note hidden>Wires and wire hit targets are hidden. Restore a visibility mode to show connections.</p>
+              </fieldset>
+              <fieldset data-node-detail hidden>
+                <legend>Node detail</legend>
+                <label class="wire-choice"><input type="radio" name="node-detail" value="adaptive" data-node-detail-choice checked> <span>Adaptive</span></label>
+                <label class="wire-choice"><input type="radio" name="node-detail" value="full" data-node-detail-choice> <span>Full</span></label>
+              </fieldset>
+              <label class="theme-control">Theme
+                <select aria-label="Theme" data-theme-select>
+                  <option value="system">System</option>
+                  <option value="light">Light</option>
+                  <option value="dark">Dark</option>
+                </select>
+              </label>
+            </section>
+          </div>
           <button type="button" data-topology-show-all hidden>Show all discovered</button>
-          <button type="button" data-topology-arrange hidden>Arrange by connections</button>
+          <div class="arrange-split" data-arrange-split hidden>
+            <button type="button" data-topology-arrange>Arrange by connections</button>
+            <label class="arrange-policy-picker"><span class="topology-accessible-summary">Choose Arrange policy</span>
+              <select data-arrange-policy aria-label="Choose Arrange policy">
+                <option value="automatic">Automatic</option>
+                <option value="directional">Directional</option>
+                <option value="balanced">Balanced</option>
+              </select>
+            </label>
+          </div>
         </div>
       </header>
       <dialog data-topology-arrange-dialog aria-labelledby="topology-arrange-title" aria-describedby="topology-arrange-description">
         <form method="dialog" data-topology-arrange-form>
           <h2 id="topology-arrange-title">Arrange cards?</h2>
-          <p id="topology-arrange-description">Reposition the automatically placed cards? Manually pinned cards will stay where they are.</p>
+          <p id="topology-arrange-description">Reposition automatically placed cards using <span data-arrange-policy-label>Automatic</span>. Manually pinned cards will stay where they are.</p>
+          <div data-arrange-review hidden>
+            <label>Layout policy <select data-arrange-review-policy>
+              <option value="automatic">Automatic</option><option value="directional">Directional</option><option value="balanced">Balanced</option>
+            </select></label>
+            <div class="arrange-miniatures" data-arrange-miniatures hidden>
+              <figure><figcaption>Current</figcaption><canvas width="224" height="144" aria-hidden="true"></canvas><span data-arrange-before-size></span></figure>
+              <figure><figcaption>Proposed</figcaption><canvas width="224" height="144" aria-hidden="true"></canvas><span data-arrange-after-size></span></figure>
+            </div>
+            <p data-arrange-summary role="status"></p>
+          </div>
+          <p data-topology-arrange-status role="status" tabindex="-1"></p>
           <div class="dialog-actions">
             <button type="submit" value="cancel" data-topology-arrange-cancel autofocus>Cancel</button>
             <button type="submit" value="confirm" data-topology-arrange-confirm>Confirm</button>
+            <button type="submit" value="temporary" data-topology-arrange-temporary hidden>Apply without saving</button>
           </div>
         </form>
       </dialog>
+      <p data-topology-layout-status role="status"></p>
       <section id="diagram" class="diagram" aria-label="Room network diagram">
         <p data-move-status role="status" aria-live="polite" aria-atomic="true"></p>
+        <p data-topology-layout-saving role="status" aria-live="polite" aria-atomic="true"></p>
         <div class="topology-startup-scrim" data-topology-scrim>
           <div class="topology-startup-panel">
             <span class="topology-startup-bar" aria-hidden="true"></span>

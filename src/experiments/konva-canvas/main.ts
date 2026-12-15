@@ -2,15 +2,15 @@ import Konva from 'konva';
 import './style.css';
 import { getStoredTheme, getSystemThemeMediaQuery, isNodelTheme, storeTheme, THEME_STORAGE_KEY, type NodelTheme } from '../../theme/theme';
 import {
-  CARD_HEADER_HEIGHT, FIXTURE_NODE_COUNTS, OVERFLOW_RAIL_HEIGHT, OVERFLOW_ROLE_HIT_HEIGHT, OVERFLOW_SOCKET_RADIUS, cardHeight, createFixture, curveArrow, edgeCurves, overflowSocketOffset, portRowCenter, portWindowEdgeRoute,
-  type Curve, type FixtureEdge, type FixtureNode, type FixtureNodeCount, type Point, type PortSide
+  CARD_HEADER_HEIGHT, FIXTURE_NODE_COUNTS, OVERFLOW_RAIL_HEIGHT, OVERFLOW_ROLE_HIT_HEIGHT, OVERFLOW_SOCKET_RADIUS, cardHeight, createFixture, type curveArrow, edgeCurves, hasRouteSocket, overflowSocketOffset, portRowCenter, portWindowEdgeRoute,
+  portPoint, type Curve, type FixtureEdge, type FixtureNode, type FixtureNodeCount, type Point, type PortSide
 } from './fixture';
 import type { LocalGraph } from './local-graph';
 import type { PreviewCallbacks, PreviewRenderer, RememberedPreviewRenderer } from './preview-coordinator';
 import type { TopologyStartupShell } from './startup-shell';
 import type { LocalCardPatch, LocalEnrichmentProjection } from './local-enrichment-projection';
 import type { RemoteEnrichmentBatch } from './remote-enrichment';
-import { fittedCameraScale, graphBounds, sameSocket, traceChanges, traceConnections, type Selection, type SocketId, type TraceTarget } from './camera-selection';
+import { fittedCameraScale, graphBounds, sameSocket, traceChanges, traceConnections, traceWireSet, type Selection, type SocketId, type Trace, type TraceTarget } from './camera-selection';
 import { exceededPointerSlop, hitsSocket, SocketGesture, socketHitRadius } from './socket-gesture';
 import { cardsIntersecting, handleSelectionKey, normalizedRect, screenRectToWorld, SelectionController, type Rect } from './selection-controller';
 import { bindSelectionToolbar, createMarquee, createSelectionOutline, findSelectionToolbarElements, renderSelectionToolbar } from './selection-renderer';
@@ -22,24 +22,37 @@ import { localNodePath } from '../../utils/urls';
 import { isUsableNodeName } from '../../utils/node-name';
 import { networkNodeSearchHref } from '../../navigation/node-links';
 import { LocalLaneReservations } from './lane-reservations';
-import { OVERFLOW_DIRECTIONS, PORT_SIDES, canExpandFootprint, type OverflowDirection, type TakeoffRole } from './card-footprint';
+import { renderedWire, RetainedRouting, temporaryWire, type RenderedWire, type WireStyle } from './retained-routing';
+import { WirePicking, wireInkBounds, WIRE_HIT_WIDTH } from './wire-picking';
+import { ProgressiveRouteQueue } from './progressive-route-queue';
+import { WholeMapWirePolicy } from './whole-map-wire-policy';
+import { rectsTouch } from './route-spatial-index';
+import { OVERFLOW_DIRECTIONS, PORT_SIDES, canExpandFootprint, footprintHeight, type CardFootprint, type FootprintMode, type OverflowDirection, type TakeoffRole } from './card-footprint';
+import { getFootprintPreferences, readablePortsEnabled } from './footprint-preferences';
+import { readLayoutPolicy, saveLayoutPolicy } from './layout-policy';
+import { adaptiveWireOpacity, approximateLabelBarWidth, detailBand, labelTreatment, overflowControlsVisible, readViewPreferences, saveViewPreferences, selectedWireIds, type LabelTreatment, type NodeDetail, type WireVisibility } from './view-preferences';
 import { portLabelBounds, portLabelLayouts } from './port-label-layout';
-import { BindingChooser, bindingChoices, bindingEndpointMatches, type ChooserContext } from './binding-chooser';
+
+let currentLayoutPolicy: LayoutPolicy = readLayoutPolicy();
+import { BindingChooser, bindingChoices, bindingEndpointMatches, bindingIdentity, currentBinding, type ChooserContext } from './binding-chooser';
 import { PORT_WHEEL_BURST_QUIET_MS, portWheelStep, type PortWindowMode } from './port-wheel';
 import { EdgeNavigation } from './edge-navigation';
 import './binding-chooser.css';
-import { localTopologyProgressSummary, LocalWirePairs } from './local-projection';
+import { localTopologyProgressSummary, LocalWirePairs, retainedRoutingEnabled } from './local-projection';
+export { retainedRoutingEnabled } from './local-projection';
 import { rememberedCardId, REMEMBERED_PIN_RESERVE_HEIGHT, RememberedOccupancy, RememberedProjection } from './remembered-projection';
 import type { RememberedViewState } from './remembered-view-state';
 import { REMEMBERED_EVIDENCE_SCOPE, type RememberedOwnerEvidence, type RememberedScanEvidence } from './remembered-map-evidence';
 import { legacyLogicalKey, type RememberedLayout } from './remembered-map-model';
+import { fitsRememberedEditJournal } from './remembered-edit-journal';
 import type { RememberedCommit } from './remembered-map-store';
 import type { LocalCardRectangle } from './local-placement';
 import * as rememberedPlacement from './local-placement';
 import { arrangePositionChanged } from './arrange-position';
+import { layoutRestoreClear, proposeSceneArrangementProgressive, type ArrangementSnapshot, type LayoutCommandResult, type LayoutPolicy, type LayoutProposal, type LayoutReplayCard } from './layout-proposal';
 import {
   captureSessionCamera, mergeSessionCardPositions, readSessionLayout, sessionCameraPosition,
-  isSafeLayoutPoint, SESSION_LAYOUT_MIN_SCALE, SessionLayoutWriter, writeSessionLayout,
+  isSafeLayoutPoint, saveSessionLayout, SESSION_LAYOUT_MIN_SCALE, SessionLayoutWriter, writeSessionLayout,
   type SessionCamera, type SessionCardPosition
 } from './session-layout';
 
@@ -62,6 +75,10 @@ let colors = readColors();
 const requestedNodeCount = Number(query.get('nodes'));
 const nodeCount: FixtureNodeCount = FIXTURE_NODE_COUNTS.includes(requestedNodeCount as FixtureNodeCount) ? requestedNodeCount as FixtureNodeCount : 9;
 const localFraming = localMode ? new LocalFraming() : undefined;
+const orderedFansEnabled = retainedRoutingEnabled && readablePortsEnabled;
+const routing = retainedRoutingEnabled ? new RetainedRouting(orderedFansEnabled) : undefined;
+const wirePicking = orderedFansEnabled ? new WirePicking() : undefined;
+const routeFraming = localFraming ?? (routing ? new LocalFraming() : undefined);
 let previewFrozen = false;
 let pageDisposed = false;
 let nodes: FixtureNode[] = [];
@@ -72,8 +89,35 @@ const wireShapes = new Map<string, Konva.Shape>();
 const incidentEdges = new Map<string, Set<string>>();
 const portIncidentEdges = new Map<string, Map<string, Set<string>>>();
 const portLabels = new Map<string, Map<string, string>>();
-const wireGeometry = new Map<string, { curves: Curve[]; arrow: ReturnType<typeof curveArrow> }>();
+const wireGeometry = new Map<string, RenderedWire>();
+// Route confidence is a paint concern, never configured binding evidence.
+const provisionalInk = new Set<string>();
 const laneReservations = new LocalLaneReservations();
+const pendingFanUpdates = new Set<string>();
+const fanBlockerUpdates = new Set<string>();
+const progressiveRoutes = new ProgressiveRouteQueue();
+// IDs only: keep the published geometry, hit canvas and picker together until
+// the next commit. The planner already owns the replacement in routing.get().
+const preparedRoutes = new Set<string>();
+const promotionLimit = 48, promotionSliceLimit = 12;
+let preparedSlices = 0, visiblePromotionDue = true;
+let progressiveInfluenceVersion = 0;
+const urgentRoutes = new Set<string>();
+const pendingRouteCount = () => progressiveRoutes.size + urgentRoutes.size + preparedRoutes.size;
+let routeSettledAt: number | null = null;
+let routeDrawnAt: number | null = null;
+let routeRevision = 0;
+let routeReadyFrame: number | undefined;
+const reuseRouteTracks = new Set<string>();
+let routeFrame: number | undefined;
+let wireStyle: WireStyle = 'routed';
+let requestedWireStyle: WireStyle = wireStyle;
+let styleJob: { ids: MapIterator<string>; revisit: Set<string>; prepared: Map<string, RenderedWire> } | undefined;
+type WireDemandCause = 'geometry' | 'progressive' | 'arrange';
+const demandListeners = new Set<(cause: WireDemandCause) => void>();
+let demandDirty = false;
+let progressiveDemandDirty = false;
+let arrangeDemandPending = false;
 interface ActiveCardDrag {
   origin: Point;
   deferredEdgeIds: Set<string>;
@@ -96,20 +140,28 @@ let movementGeneration = Symbol();
 const movementObservers = new Set<(movement: CompletedCardMovement) => void>();
 const movementInvalidations = new Set<() => void>();
 interface ReplayableMovement {
+  readonly kind: 'move';
   readonly record: CompletedCardMovement;
   readonly members: readonly MoveMember[];
   readonly generationActive: () => boolean;
   before: readonly MovedCardPosition[];
   pendingPins: ReadonlyMap<string, string>;
 }
-let replayableMovement: ReplayableMovement | undefined;
+interface ReplayableArrange {
+  readonly kind: 'arrange';
+  readonly generationActive: () => boolean;
+  readonly members: readonly { member: MoveMember; before: LayoutReplayCard; after: LayoutReplayCard }[];
+}
+let layoutUndo: ReplayableMovement | ReplayableArrange | undefined;
+const moveUndo = () => layoutUndo?.kind === 'move' ? layoutUndo : undefined;
 let refreshMoveUndo: (() => void) | undefined;
+let announceLayoutUndo: ((message: string) => void) | undefined;
 let sceneGenerationActive = () => true;
 
 function invalidateCardMovement(): void {
   movementGeneration = Symbol();
-  if (!replayableMovement) return;
-  replayableMovement = undefined;
+  if (!layoutUndo) return;
+  layoutUndo = undefined;
   for (const listener of movementInvalidations) listener();
   refreshMoveUndo?.();
 }
@@ -129,7 +181,60 @@ let rememberedState: RememberedViewState | undefined;
 let rememberedScan: Pick<RememberedScanEvidence, 'eligibility' | 'permit'> | undefined;
 let requestForget: ((node: FixtureNode) => void) | undefined;
 let rememberedOccupancy: RememberedOccupancy | undefined;
+let resumeRememberedDrain: (() => void) | undefined;
 let guardedMapEdit: (() => boolean) | undefined;
+interface LayoutLease {
+  readonly queue: Array<() => void>;
+  invalid?: boolean;
+  viewport?: DrawableViewport;
+  resume?: () => void;
+}
+let layoutLease: LayoutLease | undefined;
+let sessionLayoutTemporary = false;
+
+function discardLayoutLease(): void {
+  const lease = layoutLease;
+  layoutLease = undefined;
+  lease?.resume?.();
+}
+
+function replayAfterLayout(patch: () => void): boolean {
+  if (!layoutLease) return false;
+  layoutLease.queue.push(patch);
+  return true;
+}
+
+async function runLayoutCommand(active: () => boolean, save: (check: () => boolean) => RememberedCommit | Promise<RememberedCommit>,
+  publish: (temporary: boolean) => void, temporary: boolean): Promise<LayoutCommandResult> {
+  if (layoutLease || guardedMapEdit?.() || !active() || previewFrozen) return { status: 'obsolete' };
+  const lease: LayoutLease = { queue: [] };
+  layoutLease = lease;
+  const owns = () => layoutLease === lease && active();
+  const check = () => owns() && !previewFrozen && !lease.invalid && !lease.viewport;
+  const finish = () => {
+    if (layoutLease !== lease) return;
+    layoutLease = undefined;
+    if (!active()) return;
+    for (const patch of lease.queue) patch();
+    if (stageHost) syncViewport(stageHost.getBoundingClientRect());
+    scheduleRouting();
+    resumePreviewControls?.();
+    resumeFootprintWork();
+    refreshMoveUndo?.();
+  };
+  refreshMoveUndo?.();
+  try {
+    let result: LayoutCommandResult;
+    try { result = temporary ? { status: 'temporary' } : await save(check); }
+    catch { result = { status: 'failed', warning: { section: 'storage', code: 'unavailable' } }; }
+    // A completed IDB write can outlive a freeze. Keep the lease and wait to
+    // publish and settle its UI together, or wake without publishing on disposal.
+    while (owns() && previewFrozen) await new Promise<void>(resolve => { lease.resume = resolve; });
+    if (!owns()) return { status: 'obsolete' };
+    if (result.status === 'committed' || result.status === 'temporary') publish(temporary);
+    return result;
+  } finally { finish(); }
+}
 sessionLayoutWriter?.setDiscovering(true);
 let writeWhenDrawable = false;
 let authoredWorldBounds: ReturnType<typeof graphBounds>;
@@ -138,16 +243,29 @@ let initialPreviewBounds: ReturnType<typeof graphBounds>;
 let stage: Konva.Stage | undefined;
 let edgeNavigation: EdgeNavigation | undefined;
 let wireLayer: TopologyLayer | undefined;
+let traceLayer: TopologyLayer | undefined;
 let tracePaint: Konva.Shape | undefined;
 let cardLayer: TopologyLayer | undefined;
 let selectedNode: string | undefined;
+// The committed trace drives inspection, port windows and hit visibility.
+// The chooser's preview can replace its ink without taking any of that state.
 let trace = traceConnections(undefined, edgeById, portIncidentEdges);
+let paintedTrace = trace;
+let overlapTrace: Trace | undefined;
 let traceDescription = '';
+let wireVisibility: WireVisibility = 'adaptive';
+let nodeDetail: NodeDetail = 'adaptive';
+let currentDetailBand: ReturnType<typeof detailBand> = 'detailed';
+let detailFrame: number | undefined;
+let activeVisibleWireIds: Set<string> | undefined;
+let traceGeometryDirty = false;
+let wheelZoomFrame: number | undefined;
+let pendingWheelZoom: { factor: number; anchor: Point } | undefined;
 let viewportWidth = 0;
 let viewportHeight = 0;
 let viewportDrawable = false;
 const cardGroups = new Map<string, Konva.Group>();
-interface PortRow { label: Konva.Text; socket: Konva.Circle; port: FixtureNode['ports'][number] }
+interface PortRow { label: Konva.Text; socket: Konva.Circle; port: FixtureNode['ports'][number]; barWidth: number; treatment: LabelTreatment }
 const socketRows = new Map<string, Map<string, PortRow>>();
 const socketRow = (nodeId: string, portId: string) => socketRows.get(nodeId)?.get(portId);
 const socketGesture = new SocketGesture<PortRow>();
@@ -161,6 +279,7 @@ let spacePress: { trace: { port: SocketId; slot: PortRow } | undefined; used: bo
 
 function focusCanvasFromPointer(): void {
   focusingPointer = true;
+  stage?.container().removeAttribute('title');
   try { stageHost.focus({ preventScroll: true }); } finally { focusingPointer = false; }
 }
 
@@ -177,7 +296,7 @@ function canvasGestureBusy(): boolean {
 }
 
 function canUseCanvasInput(): boolean {
-  return sceneGenerationActive() && !previewFrozen && !pageDisposed && !guardedMapEdit?.() && !document.querySelector('dialog[open]');
+  return sceneGenerationActive() && !previewFrozen && !pageDisposed && !layoutLease && !guardedMapEdit?.() && !document.querySelector('dialog[open]');
 }
 
 const fromCompatibilityTouch = (event: Event) =>
@@ -185,7 +304,7 @@ const fromCompatibilityTouch = (event: Event) =>
   (event as Event & { sourceCapabilities?: { firesTouchEvents?: boolean } }).sourceCapabilities?.firesTouchEvents === true;
 
 const footprintRowPools = new Map<string, Record<PortSide, PortRow[]>>();
-interface CardShapes { rect: Konva.Rect; header: Konva.Rect; divider: Konva.Line; dot?: Konva.Circle; title: Konva.Text; status: Konva.Text; host?: Konva.Group; bin?: Konva.Group }
+interface CardShapes { rect: Konva.Rect; header: Konva.Rect; divider: Konva.Line; dot?: Konva.Circle; title: Konva.Text; status: Konva.Text; titleTreatment: LabelTreatment; statusTreatment: LabelTreatment; titleBarWidth: number; statusBarWidth: number; host?: Konva.Group; bin?: Konva.Group }
 const cardShapes = new Map<string, CardShapes>();
 
 function edgeCamera() {
@@ -198,17 +317,176 @@ function syncEdgeCamera(moving = false): void {
   if (!camera) return;
   if (moving) edgeNavigation?.updateDuringCameraGesture(camera);
   else edgeNavigation?.updateViewport(camera);
+  scheduleViewPaint();
 }
 
 function syncEdgeCardGeometry(node?: FixtureNode): void {
   const origin = node && activeDrags.get(node.id)?.origin;
   if (node) rememberedOccupancy?.update(origin ? { ...node, ...origin } : node);
-  if (node && rememberedState) edgeNavigation?.updateCard({ id: node.id, x: origin?.x ?? node.x, y: origin?.y ?? node.y, width: node.width, height: cardHeight(node) });
+  if (node && (rememberedState || rememberedOccupancy)) edgeNavigation?.updateCard({ id: node.id, x: origin?.x ?? node.x, y: origin?.y ?? node.y, width: node.width, height: cardHeight(node) });
   else edgeNavigation?.markGeometryDirty();
+}
+
+let footprintFrame: number | undefined;
+const pendingFootprints = new Set<string>();
+const FOOTPRINT_BATCH_SIZE = 8;
+const FOOTPRINT_LOOKAHEAD = 32;
+const footprintBlockers = new Map<string, ReadonlySet<string>>();
+const blockedByCard = new Map<string, Set<string>>();
+const restoredWindows = new Map<string, { mode: FootprintMode; ports: FixtureNode['ports']; height: number; room: number | undefined; blockers: readonly string[] }>();
+const minimumFootprintHeight = footprintHeight({ left: 0, right: 0 });
+
+function rememberFootprintBlockers(id: string, next?: ReadonlySet<string>): void {
+  for (const blocker of footprintBlockers.get(id) ?? []) {
+    const waiters = blockedByCard.get(blocker);
+    waiters?.delete(id);
+    if (!waiters?.size) blockedByCard.delete(blocker);
+  }
+  if (!next?.size) { footprintBlockers.delete(id); return; }
+  footprintBlockers.set(id, next);
+  for (const blocker of next) {
+    const waiters = blockedByCard.get(blocker) ?? new Set<string>();
+    waiters.add(id); blockedByCard.set(blocker, waiters);
+  }
+}
+
+function footprintObstructionChanged(id: string): void {
+  for (const blocked of blockedByCard.get(id) ?? []) pendingFootprints.add(blocked);
+  if (footprintBlockers.has(id)) pendingFootprints.add(id);
+  scheduleFootprints();
+}
+
+function footprintModeFor(node: FixtureNode): FootprintMode {
+  return node.logicalKey ? getFootprintPreferences().get(node.logicalKey) : 'auto';
+}
+
+function inspectedPorts(node: FixtureNode): string[] {
+  const target = trace.target;
+  const ids = target && 'edgeId' in target && target.preservePortWindows
+    ? [] : [...(trace.ports.get(node.id) ?? [])].filter(id => socketRow(node.id, id));
+  if (target && 'port' in target && target.port.nodeId === node.id) ids.push(target.port.portId);
+  if (activePortId && keyboardCardId === node.id) ids.push(activePortId);
+  return ids;
+}
+
+function footprintDecision(node: FixtureNode, mode: FootprintMode, height = viewportHeight, mounted = true,
+  occupancy = rememberedOccupancy) {
+  const footprint = node.footprint!;
+  const keep = mounted ? inspectedPorts(node) : [];
+  const desired = footprint.sized(mode, height, Infinity, keep, mounted) ?? footprint;
+  const start = mounted ? footprint.height : minimumFootprintHeight;
+  const room = desired.height > start ? occupancy?.growthLimit(node, start, desired.height) : undefined;
+  const next = room?.blockers.size ? footprint.sized(mode, height, room.height, keep, mounted) ?? footprint : desired;
+  return { next, blockers: room?.blockers };
+}
+
+function applyFootprint(node: FixtureNode, next: CardFootprint, edges: Set<string>, progressive = false): boolean {
+  if (next === node.footprint) return false;
+  const group = cardGroups.get(node.id)!;
+  const resized = next.height !== node.footprint?.height;
+  node.footprint = next;
+  if (resized) {
+    cardShapes.get(node.id)?.rect.height(next.height);
+    selectionOutlines.get(node.id)?.height(next.height - 6);
+    localFraming?.updateCard(node);
+    syncEdgeCardGeometry(node);
+    indexRoutingCard(node, progressive);
+  }
+  syncFootprintRows(node, group);
+  for (const id of incidentEdges.get(node.id) ?? []) edges.add(id);
+  return true;
+}
+
+function finishFootprints(dirty: Set<string>, repaintCards = true, progressive = false): void {
+  for (const id of sceneWirePairs?.update(dirty, nodeById) ?? []) dirty.add(id);
+  settleSceneWires(dirty, progressive);
+  if (!routing && dirty.size) wireLayer?.batchDraw();
+  localFraming?.bounds();
+  refreshActiveCardDescription();
+  syncPortsControl();
+  if (repaintCards) cardLayer?.batchDraw();
+}
+
+function footprintBusy(): boolean {
+  return !canUseCanvasInput() || canvasGestureBusy() || !!canvasInput?.hasPress();
+}
+
+function scheduleFootprints(): void {
+  if (!pendingFootprints.size || footprintFrame !== undefined || !viewportDrawable || footprintBusy() || rememberedState?.loading) return;
+  footprintFrame = requestAnimationFrame(() => {
+    footprintFrame = undefined;
+    if (!stage || !pendingFootprints.size || !viewportDrawable || footprintBusy() || rememberedState?.loading) return;
+    const camera = edgeCamera()!;
+    const view = { x: -camera.x / camera.scale, y: -camera.y / camera.scale, width: camera.width / camera.scale, height: camera.height / camera.scale };
+    const first = pendingFootprints.values().next().value!;
+    const near: string[] = [], far: string[] = [];
+    // Reserve one FIFO seat so offscreen work always progresses. Prioritize
+    // onscreen cards within bounded lookahead, not by rescanning the backlog.
+    let checked = 0;
+    for (const id of pendingFootprints) {
+      if (id === first) continue;
+      if (checked++ === FOOTPRINT_LOOKAHEAD) break;
+      const card = nodeById.get(id);
+      if (card && rectsTouch(view, { ...card, height: cardHeight(card) })) near.push(id); else far.push(id);
+      if (near.length === FOOTPRINT_BATCH_SIZE - 1) break;
+    }
+    const dirty = new Set<string>();
+    const inspectedCards = new Set<string>();
+    // Automatic growth during hydration belongs to the same progressive cut.
+    // Otherwise a resize promotes provisional incident paths (and their fan
+    // siblings) to urgent and repaints both wire buffers per compute slice.
+    // Manual resizing and already urgent operator changes retain priority.
+    const progressive = progressiveRoutes.size > 0;
+    let changed = false;
+    let repaint = false;
+    for (const id of [first, ...near, ...far].slice(0, FOOTPRINT_BATCH_SIZE)) {
+      pendingFootprints.delete(id);
+      const node = nodeById.get(id);
+      if (!node?.footprint) continue;
+      const restored = restoredWindows.get(id);
+      if (restored) {
+        const room = restoredWindowRoom(node);
+        if (restored.height === viewportHeight && restored.mode === footprintModeFor(node) && restored.ports === node.ports &&
+          restored.room === room?.height && restored.blockers.join('\n') === [...room?.blockers ?? []].sort().join('\n')) continue;
+        restoredWindows.delete(id);
+      }
+      const { next, blockers } = footprintDecision(node, footprintModeFor(node));
+      rememberFootprintBlockers(id, blockers);
+      inspectedCards.add(id);
+      if (next === node.footprint) continue;
+      changed = true;
+      if (cardLayer && outsideViewport(node.x, node.y, node.width, Math.max(node.footprint.height, next.height))) {
+        cardLayer.withoutAutoDraw(() => applyFootprint(node, next, dirty, progressive));
+      } else {
+        applyFootprint(node, next, dirty, progressive);
+        repaint = true;
+      }
+    }
+    if (changed) finishFootprints(dirty, repaint, progressive);
+    bindingChooser?.refreshIf(context => !context.overlap && !context.binding && inspectedCards.has(context.nodeId));
+    scheduleFootprints();
+  });
+}
+
+function restoredWindowRoom(node: FixtureNode) {
+  return rememberedOccupancy?.growthLimit(node, cardHeight(node), footprintHeight({ left: 16, right: 16 }));
+}
+
+function resumeFootprintWork(): void {
+  scheduleFootprints();
+  resumeRememberedDrain?.();
+}
+
+function fitSavedFootprint(node: FixtureNode, point: Point, height: number): void {
+  if (!readablePortsEnabled || !node.footprint) return;
+  const { next, blockers } = footprintDecision({ ...node, ...point }, footprintModeFor(node), height, false);
+  node.footprint = next;
+  rememberFootprintBlockers(node.id, blockers);
 }
 interface OverflowRail {
   group: Konva.Group;
   label: Konva.Text;
+  countHit: Konva.Rect;
   chevron: Konva.Line;
   pageHit: Konva.Rect;
   sockets: Record<TakeoffRole, Konva.Circle>;
@@ -230,7 +508,7 @@ let keyboardPortSide: PortSide | undefined;
 let hoveredRail: { nodeId: string; side: PortSide; direction: OverflowDirection } | undefined;
 
 function persistSessionLayout(): void {
-  if (!stage || !nodes.length) return;
+  if (!stage || !nodes.length || sessionLayoutTemporary || layoutLease) return;
   const rect = stageHost.getBoundingClientRect();
   if (!viewportDrawable || !positiveViewport(rect)) {
     writeWhenDrawable = true;
@@ -243,6 +521,10 @@ function persistSessionLayout(): void {
     (id, point) => activeDrags.get(id)?.origin ?? point);
   const saved = writeSessionLayout(getSessionStorage, cards, lastValidSessionCamera, pendingSessionMoveIds);
   if (saved) pendingSessionMoveIds.clear();
+  syncSessionSaveWarning(saved);
+}
+
+function syncSessionSaveWarning(saved: boolean): void {
   const warning = document.querySelector<HTMLElement>('[data-session-save-warning]');
   if (warning) {
     warning.hidden = saved;
@@ -276,6 +558,8 @@ function saveCamera(operator = true): void {
 function setPersistenceGesture(active: boolean): void {
   sessionLayoutWriter?.setGestureActive(active);
   rememberedState?.setGesture(active);
+  if (active) invalidateRouteReady();
+  else scheduleRouting();
 }
 
 function readColors() {
@@ -322,6 +606,7 @@ function setMarqueeInk(rect?: Rect): void {
   const shape = marqueeShape, layer = cardLayer;
   if (!shape || !layer || (!rect && !shape.visible())) return;
   layer.editSceneOnly(() => {
+    if (rect && !shape.visible()) shape.moveToTop();
     if (rect) shape.setAttrs({ x: rect.left, y: rect.top, width: rect.right - rect.left, height: rect.bottom - rect.top });
     shape.visible(!!rect);
   });
@@ -383,7 +668,113 @@ function updateCanvasColors(): void {
     }
   });
   wireLayer?.batchDraw();
+  traceLayer?.batchDraw();
   cardLayer?.batchDraw();
+}
+
+function visibleWireIds(): Set<string> | undefined {
+  if (wireVisibility !== 'selected') return undefined;
+  const selected = moveSelection.snapshot.selected;
+  const activeCard = keyboardCardId ?? hoveredCardId ?? selectedNode;
+  // The overlap preview is paint-only: it cannot add its own candidates to hit testing.
+  return selectedWireIds(selected, activeCard, incidentEdges, trace.target ? trace.edgeIds : undefined);
+}
+
+function wireHitEnabled(id: string): boolean {
+  if (wireVisibility === 'hidden') return false;
+  return !activeVisibleWireIds || activeVisibleWireIds.has(id);
+}
+
+function syncWireOpacity(): void {
+  // Canvas-element opacity composites the completed wire scene once; Konva
+  // layer opacity would multiply alpha into every child and darken crossings.
+  if (wireLayer) {
+    wireLayer.getNativeCanvasElement().style.opacity = String(wireVisibility === 'adaptive' ? adaptiveWireOpacity(stage?.scaleX() ?? 1) : 1);
+  }
+}
+
+function syncWirePresentation(): void {
+  const previous = activeVisibleWireIds;
+  activeVisibleWireIds = visibleWireIds();
+  const filterChanged = previous?.size !== activeVisibleWireIds?.size ||
+    !!previous && [...previous].some(id => !activeVisibleWireIds?.has(id));
+  const hidden = wireVisibility === 'hidden';
+  syncWireOpacity();
+  let hitChanged = false;
+  if (wireLayer && wireLayer.listening() === hidden) {
+    wireLayer.listening(!hidden);
+    hitChanged = true;
+  }
+  if (filterChanged || hitChanged) for (const [id, shape] of wireShapes) {
+    const listening = wireHitEnabled(id);
+    if (shape.listening() !== listening) {
+      shape.listening(listening);
+      hitChanged = true;
+    }
+  }
+  if (filterChanged || hitChanged) wireLayer?.batchDraw();
+  if (traceLayer && traceLayer.isVisible() === hidden) traceLayer.visible(!hidden);
+}
+
+function updateNodeDetailForScale(scale: number, force = false): void {
+  if (!readablePortsEnabled) return;
+  const next = nodeDetail === 'full' ? 'detailed' : detailBand(scale, currentDetailBand);
+  const bandChanged = next !== currentDetailBand;
+  if (!bandChanged && !force && labelTreatmentsAtScale === scale) return;
+  currentDetailBand = next;
+  labelTreatmentsAtScale = scale;
+  for (const [id, card] of cardShapes) {
+    card.titleTreatment = nodeDetail === 'full' ? 'text' : labelTreatment('title', scale, card.titleTreatment, card.title.width());
+    card.statusTreatment = nodeDetail === 'full' ? 'text' : labelTreatment('status', scale, card.statusTreatment, card.status.width());
+    card.title.visible(card.titleTreatment === 'text');
+    card.status.visible(card.statusTreatment === 'text' && !!card.status.text());
+    for (const row of socketRows.get(id)?.values() ?? []) {
+      row.treatment = nodeDetail === 'full' ? 'text' : labelTreatment('port', scale, row.treatment, row.label.width());
+      row.label.visible(row.treatment === 'text');
+    }
+    card.rect.shadowEnabled(next === 'detailed');
+    card.header.visible(next === 'detailed');
+    card.divider.visible(next !== 'network');
+    if (card.dot) card.dot.visible(next !== 'network');
+    const rails = overflowRails.get(id);
+    if (rails) for (const side of PORT_SIDES) for (const direction of OVERFLOW_DIRECTIONS) {
+      const rail = rails[side]?.[direction];
+      if (!rail) continue;
+      const controls = overflowControlsVisible(next, nodeDetail);
+      rail.group.visible(controls && !!nodeById.get(id)?.footprint?.overflowCount(side, direction));
+      rail.group.listening(controls);
+      syncOverflowCountVisibility(rail, scale, controls);
+    }
+  }
+  if (keyboardCardId || hoveredCardId) refreshActiveCardDescription();
+  refreshCanvasCursorAtPointer();
+  cardLayer?.batchDraw();
+}
+
+let labelTreatmentsAtScale = Number.NaN;
+
+function scheduleViewPaint(): void {
+  if (detailFrame !== undefined) return;
+  detailFrame = requestAnimationFrame(() => {
+    detailFrame = undefined;
+    if (!stage) return;
+    if (wireVisibility === 'selected') syncWirePresentation();
+    else syncWireOpacity();
+    updateNodeDetailForScale(stage.scaleX());
+  });
+}
+
+function queueWheelZoom(inward: boolean, anchor: Point): void {
+  const factor = inward ? 1.07 : 1 / 1.07;
+  pendingWheelZoom = { factor: (pendingWheelZoom?.factor ?? 1) * factor, anchor };
+  if (wheelZoomFrame !== undefined) return;
+  wheelZoomFrame = requestAnimationFrame(() => {
+    wheelZoomFrame = undefined;
+    const pending = pendingWheelZoom;
+    pendingWheelZoom = undefined;
+    if (!pending || !stage || !canUseCanvasInput() || canvasInput?.blocksCamera() || activeDrags.size) return;
+    if (applyCameraAction(pending.factor, pending.anchor)) saveCamera();
+  });
 }
 
 function initializeTheme(): void {
@@ -393,6 +784,156 @@ function initializeTheme(): void {
     updateCanvasColors();
   });
   const selector = document.querySelector<HTMLSelectElement>('[data-theme-select]');
+  const viewButton = document.querySelector<HTMLButtonElement>('[data-view-preferences]');
+  const popover = document.querySelector<HTMLElement>('[data-view-popover]');
+  const wireOptions = document.querySelector<HTMLFieldSetElement>('[data-wire-preferences]');
+  const visibilityOptions = document.querySelector<HTMLFieldSetElement>('[data-wire-visibility]');
+  const detailOptions = document.querySelector<HTMLFieldSetElement>('[data-node-detail]');
+  const hiddenNote = document.querySelector<HTMLElement>('[data-wire-hidden-note]');
+  const wholeMapOption = document.querySelector<HTMLElement>('[data-wire-comparison]');
+  const wholeMapPreview = wholeMapOption?.querySelector<HTMLElement>('.wire-preview');
+  const comparisonNote = document.querySelector<HTMLElement>('[data-wire-comparison-note]');
+  const wholeMapLabel = document.querySelector<HTMLElement>('[data-whole-map-label]');
+  const compareWires = new URLSearchParams(window.location.search).get('compareWires') === '1';
+  const wirePreferenceKey = `nodel.konva.wire-style.v1:${window.location.origin}${window.location.pathname}`;
+  const viewPrefs = readViewPreferences();
+  wireVisibility = viewPrefs.wireVisibility;
+  nodeDetail = viewPrefs.nodeDetail;
+  if (visibilityOptions) visibilityOptions.hidden = !readablePortsEnabled;
+  if (detailOptions) detailOptions.hidden = !readablePortsEnabled;
+  const renderViewChoices = () => {
+    document.querySelectorAll<HTMLInputElement>('[data-wire-visibility-choice]').forEach(input => { input.checked = input.value === wireVisibility; });
+    document.querySelectorAll<HTMLInputElement>('[data-node-detail-choice]').forEach(input => { input.checked = input.value === nodeDetail; });
+    if (hiddenNote) hiddenNote.hidden = wireVisibility !== 'hidden';
+  };
+  renderViewChoices();
+  document.querySelectorAll<HTMLInputElement>('[data-wire-visibility-choice]').forEach(input => input.addEventListener('change', () => {
+    if (!input.checked || !readablePortsEnabled) return;
+    wireVisibility = input.value as WireVisibility;
+    if (!compareWires) saveViewPreferences({ wireVisibility, nodeDetail });
+    syncWirePresentation();
+    renderViewChoices();
+  }));
+  document.querySelectorAll<HTMLInputElement>('[data-node-detail-choice]').forEach(input => input.addEventListener('change', () => {
+    if (!input.checked || !readablePortsEnabled) return;
+    nodeDetail = input.value as NodeDetail;
+    if (!compareWires) saveViewPreferences({ wireVisibility, nodeDetail });
+    if (nodeDetail !== 'full') currentDetailBand = detailBand(stage?.scaleX() ?? 1);
+    updateNodeDetailForScale(stage?.scaleX() ?? 1, true);
+    renderViewChoices();
+  }));
+  const readWirePreference = (): WireStyle => {
+    try {
+      const value = window.localStorage.getItem(wirePreferenceKey);
+      return value === 'curved' || value === 'automatic' ? value : 'routed';
+    } catch { return 'routed'; }
+  };
+  const saveWirePreference = (style: WireStyle) => {
+    try { window.localStorage.setItem(wirePreferenceKey, style); } catch { /* Preference storage is optional. */ }
+  };
+  let wirePreference: WireStyle = readWirePreference();
+  let compareChoice: 'routed' | 'curved' | 'automatic' | 'whole-map' = wirePreference;
+  const wholeMapPolicy = new WholeMapWirePolicy();
+  const applyWireChoice = (choice: typeof compareChoice) => {
+    compareChoice = choice;
+    const effective = choice === 'whole-map' ? wholeMapPolicy.evaluate(wireRoutingDemand()) : choice;
+    if (wholeMapLabel) {
+      wholeMapLabel.textContent = choice === 'whole-map'
+        ? `Automatic · whole map · using ${effective === 'routed' ? 'Routed' : 'Curved'}`
+        : 'Automatic · whole map';
+    }
+    if (choice === 'whole-map') {
+      wholeMapPreview?.classList.toggle('wire-preview-routed', effective === 'routed');
+      wholeMapPreview?.classList.toggle('wire-preview-curved', effective === 'curved');
+    }
+    setWireStyle(effective);
+    document.querySelectorAll<HTMLInputElement>('[data-wire-choice]').forEach(input => { input.checked = input.value === choice; });
+  };
+  const styleStorageEvent = (event: StorageEvent) => {
+    if (compareWires || (event.key !== wirePreferenceKey && event.key !== null)) return;
+    wirePreference = readWirePreference();
+    applyWireChoice(wirePreference);
+  };
+  if (wireOptions) wireOptions.hidden = !retainedRoutingEnabled;
+  if (wholeMapOption) wholeMapOption.hidden = !compareWires;
+  if (comparisonNote) comparisonNote.hidden = !compareWires;
+  if (viewButton && popover) {
+    const closePopover = (restoreFocus = false) => {
+      popover.hidden = true;
+      viewButton.setAttribute('aria-expanded', 'false');
+      if (restoreFocus) viewButton.focus();
+    };
+    const isViewFocus = (target: EventTarget | null) => target instanceof Element && !!target.closest('.view-preferences');
+    viewButton.addEventListener('click', () => {
+      const open = popover.hidden;
+      popover.hidden = !open;
+      viewButton.setAttribute('aria-expanded', String(open));
+      if (open) {
+        const bounds = viewButton.getBoundingClientRect();
+        const width = popover.getBoundingClientRect().width;
+        const height = popover.getBoundingClientRect().height;
+        popover.style.left = `${Math.max(12, Math.min(bounds.right - width, window.innerWidth - width - 12))}px`;
+        popover.style.top = `${Math.max(12, Math.min(bounds.bottom + 7, window.innerHeight - height - 12))}px`;
+        popover.querySelector<HTMLElement>('input:checked, select')?.focus();
+      }
+    });
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && !popover.hidden) {
+        event.preventDefault();
+        event.stopPropagation();
+        closePopover(true);
+      }
+    }, true);
+    document.addEventListener('focusin', event => {
+      if (!popover.hidden && !isViewFocus(event.target)) closePopover();
+    });
+    document.addEventListener('pointerdown', event => {
+      if (!popover.hidden && event.target instanceof Node && !popover.contains(event.target) && !viewButton.contains(event.target)) closePopover();
+    });
+    window.addEventListener('resize', () => {
+      if (popover.hidden) return;
+      const bounds = viewButton.getBoundingClientRect();
+      const width = popover.getBoundingClientRect().width;
+      const height = popover.getBoundingClientRect().height;
+      popover.style.left = `${Math.max(12, Math.min(bounds.right - width, window.innerWidth - width - 12))}px`;
+      popover.style.top = `${Math.max(12, Math.min(bounds.bottom + 7, window.innerHeight - height - 12))}px`;
+    });
+  }
+  document.querySelectorAll<HTMLInputElement>('[data-wire-choice]').forEach(input => {
+    input.addEventListener('change', () => {
+      if (!input.checked) return;
+      const choice = input.value as typeof compareChoice;
+      if (choice === 'whole-map' && !compareWires) return;
+      if (!compareWires && (choice === 'routed' || choice === 'curved' || choice === 'automatic')) {
+        wirePreference = choice;
+        saveWirePreference(choice);
+      }
+      applyWireChoice(choice);
+    });
+  });
+  if (retainedRoutingEnabled) {
+    applyWireChoice(wirePreference);
+    observeWireRoutingDemand(cause => {
+      if (compareChoice !== 'whole-map') return;
+      if (cause === 'arrange') { applyWireChoice('whole-map'); return; }
+      if (cause !== 'progressive') return;
+      // Progressive discovery may move a sparse map above a busy threshold.
+      // Never downgrade from intermediate demand dips; only an explicit map
+      // or Arrange evaluation may choose Curved again.
+      const promoted = wholeMapPolicy.promoteWhenBusy(wireRoutingDemand());
+      if (!promoted) return;
+      if (wholeMapLabel) wholeMapLabel.textContent = 'Automatic · whole map · using Routed';
+      wholeMapPreview?.classList.add('wire-preview-routed');
+      wholeMapPreview?.classList.remove('wire-preview-curved');
+      setWireStyle(promoted);
+    });
+    const reevaluateWholeMap = () => {
+      if (compareChoice !== 'whole-map') return;
+      applyWireChoice('whole-map');
+    };
+    document.addEventListener('topology-graph-mounted', reevaluateWholeMap);
+  }
+  window.addEventListener('storage', styleStorageEvent);
   // data-theme is the resolved color (including before first paint), not the user's choice.
   let preference: NodelTheme | 'system';
   const setPreference = (next: NodelTheme | 'system') => {
@@ -419,6 +960,7 @@ function initializeTheme(): void {
       setPreference(selector.value);
     }
   });
+  if (viewButton) viewButton.disabled = false;
 }
 
 function drawCurve(context: Konva.Context, curve: Curve): void {
@@ -426,6 +968,25 @@ function drawCurve(context: Konva.Context, curve: Curve): void {
   context.moveTo(curve.start.x, curve.start.y);
   context.bezierCurveTo(curve.control1.x, curve.control1.y, curve.control2.x, curve.control2.y, curve.end.x, curve.end.y);
 }
+
+function drawWirePath(context: Konva.Context, curves: readonly Curve[], dashed = false): void {
+  const { start } = curves[0]!;
+  context.beginPath();
+  context.moveTo(start.x, start.y);
+  for (const { start, control1, control2, end } of curves) {
+    // A retained run is represented by a cubic even when exactly straight.
+    // Native lines avoid flattening long dashed cubics at every drag sample.
+    // Keep actual bends, reversals, and the canonical hit path untouched.
+    if (dashed && ((start.x === control1.x && start.x === control2.x && start.x === end.x &&
+        monotone(start.y, control1.y, control2.y, end.y)) ||
+        (start.y === control1.y && start.y === control2.y && start.y === end.y &&
+        monotone(start.x, control1.x, control2.x, end.x)))) context.lineTo(end.x, end.y);
+    else context.bezierCurveTo(control1.x, control1.y, control2.x, control2.y, end.x, end.y);
+  }
+}
+
+const monotone = (a: number, b: number, c: number, d: number) =>
+  (a <= b && b <= c && c <= d) || (a >= b && b >= c && c >= d);
 
 function drawArrow(context: Konva.Context, { tip, left, right }: NonNullable<ReturnType<typeof curveArrow>>): void {
   context.beginPath();
@@ -436,14 +997,326 @@ function drawArrow(context: Konva.Context, { tip, left, right }: NonNullable<Ret
 }
 
 function updateWireGeometry(edge: FixtureEdge, curves = edgeCurves(edge, nodeById)): boolean {
-  const socket = curves.at(-1)!.end;
-  let arrow: ReturnType<typeof curveArrow>;
-  for (let i = curves.length - 1; i >= 0 && !arrow; i -= 1) arrow = curveArrow(curves[i]!, socket);
-  const previous = wireGeometry.get(edge.id);
-  if (previous && sameWireGeometry(previous.curves, curves) && sameArrow(previous.arrow, arrow)) return false;
-  wireGeometry.set(edge.id, { curves, arrow });
-  localFraming?.updateRoute(edge.id, curves, arrow);
+  return publishWire(edge.id, renderedWire(curves));
+}
+
+function routingInkBounds(id: string) {
+  const geometry = wireGeometry.get(id);
+  return wirePicking?.bounds(id) ?? (geometry && wireInkBounds(geometry));
+}
+
+function publishWire(id: string, geometry: RenderedWire, provisional = false): boolean {
+  const previous = wireGeometry.get(id);
+  const opacityChanged = provisionalInk.has(id) !== provisional;
+  if (opacityChanged) {
+    if (provisional) provisionalInk.add(id); else provisionalInk.delete(id);
+  }
+  if (previous === geometry) return opacityChanged;
+  wireGeometry.set(id, geometry);
+  if (styleJob) {
+    styleJob.prepared.delete(id);
+    styleJob.revisit.add(id);
+  }
+  if (previous && sameWireGeometry(previous.curves, geometry.curves) && sameArrow(previous.arrow, geometry.arrow)) return opacityChanged;
+  wirePicking?.update(id, geometry);
+  if (!activeDrags.size && progressiveRoutes.has(id)) progressiveRoutes.updateInk(id, routingInkBounds(id));
+  routeFraming?.updateRoute(id, geometry.curves, geometry.arrow);
+  if (paintedTrace.edgeIds.has(id)) traceGeometryDirty = true;
   return true;
+}
+
+function wireOutsideViewport(id: string): boolean {
+  const box = wirePicking?.bounds(id);
+  if (!box) return false;
+  if (outsideViewport(box.x, box.y, box.width, box.height)) return true;
+  // A long dogleg often encloses the entire viewport without painting a
+  // single pixel there. Cull only if every cubic hull misses the padded view.
+  const view = paintWindow, path = wireGeometry.get(id);
+  if (!viewportDrawable || !view || !path || path.curves.length < 2) return false;
+  for (const { start: a, control1: b, control2: c, end: d } of path.curves) {
+    if (Math.max(a.x, b.x, c.x, d.x) >= view.left && Math.min(a.x, b.x, c.x, d.x) <= view.right &&
+        Math.max(a.y, b.y, c.y, d.y) >= view.top && Math.min(a.y, b.y, c.y, d.y) <= view.bottom) return false;
+  }
+  return true;
+}
+
+/** Always replace both picking and framing geometry. Only skip repainting if
+ * neither the old nor the new path can touch either on-screen buffer. */
+function publishSettlement(id: string, geometry: RenderedWire, provisional = false): boolean {
+  const outside = !wireGeometry.has(id) || wireOutsideViewport(id);
+  return publishWire(id, geometry, provisional) && wireHitEnabled(id) && (!outside || !wireOutsideViewport(id));
+}
+
+function flushTraceGeometry(): void {
+  if (!traceGeometryDirty) return;
+  traceGeometryDirty = false;
+  traceLayer?.drawScene();
+}
+
+/** Transient rendering choice only. The caller owns preference and Automatic policy. */
+export function setWireStyle(style: WireStyle): void {
+  if (!routing || pageDisposed || requestedWireStyle === style) return;
+  requestedWireStyle = style;
+  styleJob = undefined;
+  if (!stage && !wireGeometry.size) wireStyle = style;
+  scheduleRouting();
+}
+
+export function wireRoutingDemand(): { connectedCards: number; wires: number; peakTracks: number } {
+  return { connectedCards: incidentEdges.size, wires: edgeById.size, peakTracks: routing?.peakTracks() ?? 0 };
+}
+
+/** Mounted routes only: remote discovery can enqueue another generation. */
+export function wireRoutingStatus() {
+  const queued = pendingRouteCount();
+  const pending = queued + Number(!queued && hasPendingFans());
+  const stylePending = wireStyle !== requestedWireStyle;
+  const gesture = !!layoutLease || canvasGestureBusy() || canvasInput?.hasPress() === true;
+  return { ready: !!routing && routeSettledAt !== null && !previewFrozen && !pageDisposed && !pending && !stylePending && !gesture,
+    pending, stylePending, gesture, revision: routeRevision, readyAtMs: routeSettledAt, lastRouteDrawAtMs: routeDrawnAt, mounted: edgeById.size,
+    failures: { ...routing?.failures }, style: wireStyle };
+}
+
+function publishRouteStatus(): void {
+  if (!routing) return;
+  const status = wireRoutingStatus();
+  const ready = String(status.ready), detail = JSON.stringify(status);
+  if (stageHost.dataset.routeReady !== ready) stageHost.dataset.routeReady = ready;
+  if (stageHost.dataset.routeStatus !== detail) stageHost.dataset.routeStatus = detail;
+}
+
+function invalidateRouteReady(): void {
+  if (!routing) return;
+  if (routeSettledAt !== null) routeRevision++;
+  routeSettledAt = null;
+  publishRouteStatus();
+}
+
+function finishRouteReady(): void {
+  if (!routing || routeReadyFrame !== undefined || routeSettledAt !== null) return;
+  routeReadyFrame = requestAnimationFrame(() => {
+    routeReadyFrame = undefined;
+    const { pending, stylePending, gesture } = wireRoutingStatus();
+    if (previewFrozen || pageDisposed || !sceneGenerationActive() || !wireLayer?.getStage() || pending || stylePending || gesture || demandDirty || arrangeDemandPending) return;
+    // If release/restoration queued a draw after this RAF, consume it now.
+    // Both buffers must be current and there must be no duplicate queued draw.
+    if (wireLayer.flushPendingDraw()) routeDrawnAt = performance.now();
+    flushTraceGeometry();
+    routeSettledAt = performance.now();
+    publishRouteStatus();
+  });
+}
+
+function drawFinishedRoutes(): void {
+  if (!wireLayer) return;
+  wireLayer.draw();
+  flushTraceGeometry();
+  routeDrawnAt = performance.now();
+}
+
+function publishPreparedRoutes(): boolean {
+  let changed = false;
+  for (const id of preparedRoutes) {
+    const retained = routing?.get(id);
+    if (retained) changed = publishSettlement(id, retained.styles[wireStyle]) || changed;
+  }
+  preparedRoutes.clear();
+  preparedSlices = 0;
+  if (changed) visiblePromotionDue = false;
+  return changed;
+}
+
+export function observeWireRoutingDemand(listener: (cause: WireDemandCause) => void): () => void {
+  demandListeners.add(listener);
+  return () => { demandListeners.delete(listener); };
+}
+
+function stopRoutingWork(clear = false): void {
+  if (routeFrame !== undefined) cancelAnimationFrame(routeFrame);
+  if (routeReadyFrame !== undefined) cancelAnimationFrame(routeReadyFrame);
+  routeReadyFrame = undefined;
+  routeFrame = undefined; styleJob = undefined;
+  invalidateRouteReady();
+  if (clear) {
+    preparedRoutes.clear(); preparedSlices = 0; visiblePromotionDue = true;
+    routing?.clear(); progressiveRoutes.clear(); urgentRoutes.clear(); provisionalInk.clear(); reuseRouteTracks.clear(); demandListeners.clear();
+    pendingFanUpdates.clear(); fanBlockerUpdates.clear(); wirePicking?.clear();
+    sceneWirePairs?.fans.clear();
+    demandDirty = progressiveDemandDirty = arrangeDemandPending = false;
+    publishRouteStatus();
+  }
+}
+
+function hasPendingFans(): boolean {
+  return orderedFansEnabled && !!(pendingFanUpdates.size || fanBlockerUpdates.size || sceneWirePairs?.fans.pending);
+}
+
+function updateOrderedFans(): void {
+  const fans = sceneWirePairs?.fans;
+  if (!routing || !fans || !hasPendingFans()) return;
+  const edges = function* () {
+    for (const id of pendingFanUpdates) {
+      const edge = edgeById.get(id);
+      if (edge) yield edge;
+    }
+  };
+  const dirty = fans.update(edges(), nodeById);
+  for (const id of fanBlockerUpdates) fans.collectSiblings(id, dirty);
+  pendingFanUpdates.clear(); fanBlockerUpdates.clear();
+  // Release every stale sibling track before resolving any one replacement.
+  // Do not feed these siblings back into the membership/invalidations queue.
+  const progressive = !urgentRoutes.size && progressiveRoutes.size > 0;
+  for (const id of dirty) {
+    if (!edgeById.has(id)) continue;
+    routing.releaseTracks(id);
+    // A mixed update can include one operator move and hundreds of unrelated
+    // newly mounted branches. Preserve each queued branch's own priority;
+    // inherit batch urgency only for previously settled siblings.
+    enqueueRoute(id, progressive || progressiveRoutes.has(id));
+  }
+}
+
+function scheduleRouting(): void {
+  if (!routing || previewFrozen || pageDisposed || !sceneGenerationActive() || !wireLayer?.getStage()) return;
+  if (!pendingRouteCount() && !hasPendingFans() && !demandDirty && !arrangeDemandPending && wireStyle === requestedWireStyle) { finishRouteReady(); return; }
+  invalidateRouteReady();
+  routeFrame ??= requestAnimationFrame(() => {
+    routeFrame = undefined;
+    if (!routing || previewFrozen || pageDisposed || layoutLease || !sceneGenerationActive() || canvasGestureBusy() || canvasInput?.hasPress()) return;
+    // The release may queue both route work and a footprint pass. Settle
+    // against the final sockets once rather than planning against the old
+    // windows and immediately invalidating those plans in the footprint RAF.
+    if (readablePortsEnabled && footprintFrame !== undefined && !footprintBusy()) { scheduleRouting(); return; }
+    updateOrderedFans();
+    if (demandDirty || (arrangeDemandPending && !pendingRouteCount())) {
+      const cause: WireDemandCause = arrangeDemandPending && !pendingRouteCount() ? 'arrange' : progressiveDemandDirty ? 'progressive' : 'geometry';
+      if (cause === 'arrange') arrangeDemandPending = false;
+      demandDirty = progressiveDemandDirty = false;
+      for (const listener of demandListeners) listener(cause);
+    }
+    if (wireStyle !== requestedWireStyle) {
+      const job = styleJob ??= { ids: edgeById.keys(), revisit: new Set<string>(), prepared: new Map<string, RenderedWire>() };
+      for (let i = 0; i < 160; i++) {
+        // A gesture may replace an already-visited path with temporary ink
+        // and then restore it. Revisit before the atomic paint/hit commit.
+        const id = job.ids.next().value ?? job.revisit.values().next().value;
+        if (id === undefined) {
+          styleJob = undefined;
+          wireStyle = requestedWireStyle;
+          let changed = false;
+          for (const [id, geometry] of job.prepared) changed = publishWire(id, geometry, provisionalInk.has(id)) || changed;
+          changed = publishPreparedRoutes() || changed;
+          // Paint and hit buffers change in the same callback as the scene's
+          // path references. The stage and selection geometry are untouched.
+          if (changed) drawFinishedRoutes();
+          break;
+        }
+        job.revisit.delete(id);
+        if (preparedRoutes.has(id)) continue; // Already prepared for all styles.
+        const retained = routing.get(id);
+        if (retained && wireGeometry.get(id) === retained.styles[wireStyle]) job.prepared.set(id, retained.styles[requestedWireStyle]);
+        else if (progressiveRoutes.has(id) || urgentRoutes.has(id)) {
+          const edge = edgeById.get(id);
+          if (edge && hasMountedRouteSockets(edge)) job.prepared.set(id, renderedWire(temporaryWire(edge, nodeById, requestedWireStyle)));
+        }
+      }
+    } else {
+      const camera = edgeCamera();
+      const visible = camera && progressiveInfluenceVersion === routing.influenceVersion
+        ? { x: -camera.x / camera.scale, y: -camera.y / camera.scale, width: camera.width / camera.scale, height: camera.height / camera.scale } : undefined;
+      const progressiveBatch = !urgentRoutes.size;
+      const next = progressiveBatch ? progressiveRoutes.batch(visible, wireHitEnabled) : urgentRouteBatch();
+      let changed = false;
+      const start = performance.now();
+      // Keep operator work separate so it cannot trigger a progressive
+      // Whole map promotion. Operator work always commits in this frame.
+      for (const id of next) {
+        urgentRoutes.delete(id);
+        const reuse = reuseRouteTracks.delete(id);
+        const edge = edgeById.get(id);
+        if (edge && hasMountedRouteSockets(edge)) {
+          const retained = routing.settle(edge, nodeById, reuse, orderedFansEnabled ? sceneWirePairs?.fans.bend(id) : undefined);
+          if (progressiveBatch) preparedRoutes.add(id);
+          else changed = publishSettlement(id, retained.styles[wireStyle]) || changed;
+          demandDirty = true;
+          if (progressiveBatch) progressiveDemandDirty = true;
+        }
+        if (preparedRoutes.size >= promotionLimit || performance.now() - start >= (progressiveBatch ? 7 : 5)) break;
+      }
+      // Re-rasterizing hundreds of long historical dash patterns costs far
+      // more than a planning slice. Publish the first visible slice now, then
+      // amortize dense bursts across bounded slices, never the whole queue.
+      if (preparedRoutes.size && (visiblePromotionDue || !progressiveBatch || !progressiveRoutes.size || edgeById.size < 2 * promotionLimit ||
+          wireLayer?.drawPending || preparedRoutes.size >= promotionLimit || ++preparedSlices >= promotionSliceLimit)) {
+        changed = publishPreparedRoutes() || changed;
+      }
+      if (changed) drawFinishedRoutes();
+    }
+    publishRouteStatus();
+    scheduleRouting();
+  });
+}
+
+function* urgentRouteBatch(): IterableIterator<string> {
+  let count = 0;
+  for (const id of urgentRoutes) {
+    yield id;
+    if (++count === 32) break;
+  }
+}
+
+function hasMountedRouteSockets(edge: FixtureEdge): boolean {
+  return hasRouteSocket(nodeById.get(edge.from.nodeId), edge.from.portId) && hasRouteSocket(nodeById.get(edge.to.nodeId), edge.to.portId);
+}
+
+function enqueueRoute(id: string, progressive: boolean): void {
+  if (preparedRoutes.delete(id)) styleJob?.revisit.add(id);
+  if (progressive) {
+    const edge = edgeById.get(id);
+    if (routing && edge && !urgentRoutes.has(id)) {
+      if (!progressiveRoutes.size) {
+        progressiveInfluenceVersion = routing.influenceVersion;
+        visiblePromotionDue = true;
+      }
+      progressiveRoutes.add(id, routingInkBounds(id), routing.reservationInfluence(edge));
+    }
+  }
+  else { progressiveRoutes.delete(id); urgentRoutes.add(id); }
+}
+
+function queueRoutes(ids: Iterable<string>, refreshTakeoffs = false, reuse = false, progressive = false): boolean {
+  if (!routing) return false;
+  let changed = false;
+  for (const id of ids) {
+    const edge = edgeById.get(id);
+    if (edge && orderedFansEnabled) pendingFanUpdates.add(id);
+    if (!edge || !hasMountedRouteSockets(edge)) continue;
+    const from = activeDrags.get(edge.from.nodeId), to = activeDrags.get(edge.to.nodeId);
+    // Pending incident geometry uses live sockets, but the settled owner still
+    // points to the drag origins; commit only once the gesture has ended.
+    if (from || to) { from?.deferredEdgeIds.add(id); to?.deferredEdgeIds.add(id); }
+    const firstInk = !wireGeometry.has(id);
+    if (firstInk || from || to || (refreshTakeoffs && routing.takeoffsChanged(edge, nodeById))) {
+      changed = publishSettlement(id, renderedWire(temporaryWire(edge, nodeById, wireStyle)),
+        firstInk || provisionalInk.has(id) || (progressive && !from && !to && !urgentRoutes.has(id))) || changed;
+    }
+    enqueueRoute(id, progressive);
+    if (reuse) reuseRouteTracks.add(id); else reuseRouteTracks.delete(id);
+  }
+  scheduleRouting();
+  return changed;
+}
+
+function indexRoutingCard(node: FixtureNode, progressive = false): void {
+  if (!routing) return;
+  const origin = activeDrags.get(node.id)?.origin;
+  const affected = new Set<string>();
+  routing.updateCard(origin ? { ...node, ...origin } : node, affected);
+  for (const id of affected) {
+    if (orderedFansEnabled) fanBlockerUpdates.add(id);
+    enqueueRoute(id, progressive);
+  }
+  scheduleRouting();
 }
 
 function sameWireGeometry(a: Curve[], b: Curve[]): boolean {
@@ -468,9 +1341,10 @@ function sameArrow(a: ReturnType<typeof curveArrow>, b: ReturnType<typeof curveA
 const inkWidth = (width: number, min: number, max: number, scale: number) =>
   Math.min(max, Math.max(min, width * scale)) / scale;
 
-function paintCurves(context: Konva.Context, curves: readonly Curve[], color: string, width: number): void {
+function paintCurves(context: Konva.Context, curves: readonly Curve[], color: string, width: number, dashed = false): void {
   context.strokeStyle = color;
   context.lineWidth = width;
+  if (routing) { drawWirePath(context, curves, dashed); context.stroke(); return; }
   for (const curve of curves) {
     drawCurve(context, curve);
     context.stroke();
@@ -481,15 +1355,17 @@ function paintWire(context: Konva.Context, edge: FixtureEdge, selected = false):
   const geometry = wireGeometry.get(edge.id);
   if (!geometry) return;
   const core = wireColor(edge);
+  const faint = !selected && provisionalInk.has(edge.id) && !activeDrags.has(edge.from.nodeId) && !activeDrags.has(edge.to.nodeId);
   let coreWidth = 1.6;
   if (edge.historical) {
     context.save();
     const scale = stage?.scaleX() ?? 1;
     context.setLineDash([inkWidth(6, 4, 18, scale), inkWidth(4, 3, 12, scale)]);
-    context.globalAlpha *= selected ? 0.9 : 0.56;
+    // Keep last-known dash gaps legible beneath the composited Adaptive fade.
+    context.globalAlpha *= selected ? 0.9 : faint ? 0.56 * 0.5 : 0.56;
     context.lineCap = 'butt';
-    if (selected) paintCurves(context, geometry.curves, colors.selection, inkWidth(6, 3, 8, scale));
-    paintCurves(context, geometry.curves, core, selected ? inkWidth(2, 1.1, 3, scale) : coreWidth);
+    if (selected) paintCurves(context, geometry.curves, colors.selection, inkWidth(6, 3, 8, scale), true);
+    paintCurves(context, geometry.curves, core, selected ? inkWidth(2, 1.1, 3, scale) : coreWidth, true);
     if (geometry.arrow) {
       context.setLineDash([]);
       drawArrow(context, geometry.arrow);
@@ -499,6 +1375,7 @@ function paintWire(context: Konva.Context, edge: FixtureEdge, selected = false):
     context.restore();
     return;
   }
+  if (faint) { context.save(); context.globalAlpha *= 0.36; }
   context.lineCap = 'round';
   if (selected) {
     const scale = stage?.scaleX() ?? 1;
@@ -519,23 +1396,105 @@ function paintWire(context: Konva.Context, edge: FixtureEdge, selected = false):
     context.fillStyle = core;
     context.fill();
   }
+  if (faint) context.restore();
+}
+
+let paintWindow: (Rect & { width: number; height: number }) | undefined;
+const broadPadding = 80, inkPadding = 20;
+
+// Skip traversal, not membership: offscreen cards must still be selectable,
+// draggable, and discoverable. Use the current transform even on native pans,
+// and never clip exports or cached draws against the on-screen viewport.
+function outsideViewport(x: number, y: number, width: number, height: number): boolean {
+  if (!stage || !viewportDrawable) return false;
+  // Stage._resizeDOM may synchronously draw before our change listener runs.
+  if (!paintWindow || paintWindow.width !== stage.width() || paintWindow.height !== stage.height()) {
+    const scale = stage.scaleX();
+    if (!(scale > 0) || scale !== stage.scaleY() || stage.rotation() || stage.skewX() || stage.skewY() || stage.offsetX() || stage.offsetY()) return false;
+    // Allow for shadows, external socket hit disks, stroke joins and rounding.
+    const pad = broadPadding * scale + 12;
+    paintWindow = { width: stage.width(), height: stage.height(), left: (-stage.x() - pad) / scale, top: (-stage.y() - pad) / scale,
+      right: (stage.width() - stage.x() + pad) / scale, bottom: (stage.height() - stage.y() + pad) / scale };
+  }
+  return x > paintWindow.right || y > paintWindow.bottom || x + width < paintWindow.left || y + height < paintWindow.top;
+}
+
+type BoundsOptions = NonNullable<Parameters<Konva.Group['getClientRect']>[0]>;
+
+/** makeCard keeps the header, glyph, divider and single-line text inside the
+ * body. Only socket circles extend beyond it. Use those boundaries directly
+ * instead of walking every descendant and allocating a matrix per child.
+ * Complex cards use Konva. Never retain stale bounds across port edits. */
+class ViewportCard extends Konva.Group {
+  override getClientRect(options: BoundsOptions = {}) {
+    const id = this.id(), card = cardShapes.get(id), rows = socketRows.get(id);
+    if (!card?.rect.visible() || card.rect.parent !== this || overflowRails.has(id) ||
+        this.children.length !== 6 + 2 * (rows?.size ?? 0) || card.title.text().includes('\n') ||
+        card.status.text().includes('\n')) return super.getClientRect(options);
+    const box = card.rect.getClientRect({ ...options, skipTransform: true });
+    let right = box.x + box.width;
+    if (rows) for (const { socket, label } of rows.values()) {
+      if (label.text().includes('\n')) return super.getClientRect(options);
+      if (!socket.visible()) continue;
+      const radius = socket.radius() + (!options.skipStroke && socket.hasStroke() ? socket.strokeWidth() / 2 : 0);
+      box.x = Math.min(box.x, socket.x() - radius);
+      right = Math.max(right, socket.x() + radius);
+    }
+    box.width = right - box.x;
+    return options.skipTransform ? box : this._transformedRect(box, options.relativeTo);
+  }
+
+  private outside(): boolean {
+    const body = cardShapes.get(this.id())?.rect;
+    if (!body) return false;
+    const x = this.x(), y = this.y();
+    if (outsideViewport(x, y, body.width(), body.height())) return true;
+    const view = paintWindow;
+    if (!viewportDrawable || !view) return false;
+    // Only measure edge candidates. Keep 20 world units plus 12 screen pixels
+    // around the ink for socket hits, selection rings and shadow falloff.
+    const inset = broadPadding - inkPadding;
+    const left = view.left + inset, top = view.top + inset;
+    const right = view.right - inset, bottom = view.bottom - inset;
+    if (x <= right && y <= bottom && x + body.width() >= left && y + body.height() >= top) return false;
+    const box = this.getClientRect({ skipTransform: true });
+    return x + box.x > right || y + box.y > bottom || x + box.x + box.width < left || y + box.y + box.height < top;
+  }
+
+  override drawScene(...args: Parameters<Konva.Group['drawScene']>): this {
+    return args[0] && args[0] === cardLayer?.getCanvas() && this.outside() ? this : super.drawScene(...args);
+  }
+
+  override drawHit(...args: Parameters<Konva.Group['drawHit']>): this {
+    return args[0] && args[0] === cardLayer?.getHitCanvas() && this.outside() ? this : super.drawHit(...args);
+  }
+}
+
+class ViewportWire extends Konva.Shape {
+  override drawScene(...args: Parameters<Konva.Shape['drawScene']>): this {
+    return args[0] && args[0] === wireLayer?.getCanvas() && wireOutsideViewport(this.id()) ? this : super.drawScene(...args);
+  }
+
+  override drawHit(...args: Parameters<Konva.Shape['drawHit']>): this {
+    return args[0] && args[0] === wireLayer?.getHitCanvas() && wireOutsideViewport(this.id()) ? this : super.drawHit(...args);
+  }
 }
 
 function makeWire(edge: FixtureEdge): Konva.Shape {
-  const shape = new Konva.Shape({
+  const Shape = wirePicking ? ViewportWire : Konva.Shape;
+  const shape = new Shape({
     id: edge.id,
     name: 'topology-wire',
-    listening: true,
+    listening: wireHitEnabled(edge.id),
     stroke: wireColor(edge),
     strokeWidth: 1.6,
-    hitStrokeWidth: 14,
-    sceneFunc(context) {
-      if (!trace.edgeIds.has(edge.id)) paintWire(context, edge);
-    },
+    hitStrokeWidth: WIRE_HIT_WIDTH,
+    sceneFunc(context) { if (wireHitEnabled(edge.id)) paintWire(context, edge); },
     hitFunc(context, self) {
       const geometry = wireGeometry.get(edge.id);
       if (!geometry) return;
-      for (const curve of geometry.curves) {
+      if (routing) { drawWirePath(context, geometry.curves); context.strokeShape(self); }
+      else for (const curve of geometry.curves) {
         drawCurve(context, curve);
         context.strokeShape(self);
       }
@@ -549,10 +1508,14 @@ function makeWire(edge: FixtureEdge): Konva.Shape {
   if (edge.bindingAlias) shape.setAttr('bindingAlias', edge.bindingAlias);
   if (edge.ownerId) shape.setAttr('ownerId', edge.ownerId);
   if (edge.historical) shape.setAttr('historical', true);
-  if (rememberedState) wireShapes.set(edge.id, shape);
+  wireShapes.set(edge.id, shape);
   shape.on('click tap', (event: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => {
     event.cancelBubble = true;
-    if (canvasInput?.allowsClick(event.evt) && ((event.evt as MouseEvent).button ?? 0) === 0) setSelection({ trace: { edgeId: edge.id } });
+    // Physical input belongs to the press/release picker (including shared
+    // branches). An explicit Konva activation names an exact shape instead.
+    if (event.evt.isTrusted || canvasInput?.hasPress()) return;
+    if (canUseCanvasInput() && wireHitEnabled(edge.id) && canvasInput?.allowsClick(event.evt) &&
+        ((event.evt as MouseEvent).button ?? 0) === 0) setSelection({ trace: { edgeId: edge.id } });
   });
   return shape;
 }
@@ -597,10 +1560,10 @@ function makePortRow(group: Konva.Group, node: FixtureNode, port: FixtureNode['p
   const label = new Konva.Text({
     x: bounds.x, y: y - 7, width: bounds.width,
     align: side === 'left' ? 'left' : 'right', text: port.label,
-    fontFamily: 'system-ui, sans-serif', fontSize: 11, fill: colors.muted, listening: false, ellipsis: true, wrap: 'none'
+    fontFamily: 'system-ui, sans-serif', fontSize: 11, fill: colors.muted, listening: false, ellipsis: true, wrap: 'none', name: 'topology-port-label'
   });
   const socket = new Konva.Circle({ x: side === 'left' ? 0 : node.width, y, radius: 4, strokeWidth: 1.5, listening: false, sceneFunc: paintSocket });
-  const row = { label, socket, port };
+  const row: PortRow = { label, socket, port, barWidth: approximateLabelBarWidth(port.label, bounds.width, 11), treatment: labelTreatment('port', stage?.scaleX() ?? 1) };
   bindPortRow(node, row, port);
   group.add(label, socket);
   return row;
@@ -610,14 +1573,23 @@ function bindPortRow(node: FixtureNode, row: PortRow, port: FixtureNode['ports']
   if (row.port.id !== port.id) socketGesture.cancelSlot(row);
   row.port = port;
   row.label.text(port.label);
+  row.barWidth = approximateLabelBarWidth(port.label, row.label.width(), 11);
+  row.label.setAttr('adaptiveBarWidth', row.barWidth);
+  row.treatment = labelTreatment('port', stage?.scaleX() ?? 1, row.treatment, row.label.width());
+  row.label.visible(nodeDetail === 'full' || row.treatment === 'text');
   row.socket.name(`socket-${node.id}-${port.id}`);
   row.socket.setAttrs({ localKind: port.localKind, portId: port.id, accessibleDescription: port.label });
   const appearance = socketColor(port);
   row.socket.fill(appearance.fill).stroke(appearance.stroke);
-  setSocketSelection(row.socket, trace.ports.get(node.id)?.has(port.id) ?? false);
+  setSocketSelection(row.socket, paintedTrace.ports.get(node.id)?.has(port.id) ?? false);
   let rows = socketRows.get(node.id);
   if (!rows) socketRows.set(node.id, rows = new Map<string, PortRow>());
   rows.set(port.id, row);
+}
+
+function footprintPortY(footprint: CardFootprint, port: FixtureNode['ports'][number], row: number): number {
+  const attachment = footprint.attachment(port.id);
+  return attachment && 'compact' in attachment && attachment.compact ? footprint.compactRowCenter() : portRowCenter(row);
 }
 
 function positionRows(node: FixtureNode, visit: (port: FixtureNode['ports'][number], y: number) => void): void {
@@ -625,7 +1597,7 @@ function positionRows(node: FixtureNode, visit: (port: FixtureNode['ports'][numb
   if (footprint) {
     for (const side of PORT_SIDES) {
       let row = 0;
-      for (const port of footprint.visible(side)) visit(port, portRowCenter(row++));
+      for (const port of footprint.visible(side)) visit(port, footprintPortY(footprint, port, row++));
     }
     return;
   }
@@ -658,15 +1630,30 @@ function socketAtLocalPoint(nodeId: string, local: Point): PortRow | undefined {
   return undefined;
 }
 
-type CanvasPressKind = 'native' | 'socket' | 'control' | 'card' | 'marquee' | 'pan' | 'blocked';
+type CanvasPressKind = 'native' | 'socket' | 'wire' | 'control' | 'card' | 'marquee' | 'pan' | 'blocked';
+type WireHit = { edge: FixtureEdge; ink: RenderedWire; historical: boolean; identity: string };
+
+function wireTargets(point: Point, target: Konva.Shape | null): WireHit[] | undefined {
+  if (!stage || !target?.hasName('topology-wire')) return;
+  const world = stage.getAbsoluteTransform().copy().invert().point(point);
+  const ids = wirePicking?.at(world, id => wireHitEnabled(id) ? wireGeometry.get(id) : undefined) ?? [target.id()];
+  return ids.flatMap(id => {
+    const edge = edgeById.get(id), ink = wireGeometry.get(id);
+    return edge && ink && wireHitEnabled(id) ? [{ edge, ink, historical: !!edge.historical, identity: bindingIdentity(edge) }] : [];
+  });
+}
 interface CanvasPress {
   readonly kind: CanvasPressKind;
   readonly origin: PointerEvent;
   readonly start: Point;
   readonly additive: boolean;
   readonly target?: Konva.Shape | null;
+  readonly wireHits?: readonly WireHit[] | undefined;
   readonly cardId?: string;
+  readonly titleHref?: string | undefined;
+  readonly camera: Readonly<Konva.Transform>;
   readonly selectedAtStart?: ReadonlySet<string>;
+  readonly socket?: NonNullable<ReturnType<typeof socketAtPoint>>;
   compatibilityOrigin?: MouseEvent | TouchEvent;
   nativeDrag?: Konva.Group | Konva.Stage;
   nativePosition?: Point;
@@ -702,21 +1689,26 @@ function installCanvasInput(beginMove: BeginSelectionMove) {
     }
     const target = stage.getIntersection(point);
     const socket = event.button === 0 ? socketAtPoint(point, target) : undefined;
+    const wireHits = event.button === 0 && !socket ? wireTargets(point, target) : undefined;
     const group = target?.findAncestor('.topology-card') as Konva.Group | undefined;
-    const kind = socket ? 'socket' : event.button === 0 && isCanvasControl(target) ? 'control' : !select ? 'native'
+    const kind = socket ? 'socket' : wireHits ? 'wire' : event.button === 0 && isCanvasControl(target) ? 'control' : !select ? 'native'
       : group ? 'card' : !target ? spacePress ? 'pan' : 'marquee' : 'blocked';
     suppressNative = kind !== 'native';
     socketGesture.begin(event, socket);
-    press = { kind, origin: event, start: point, additive: event.shiftKey, target,
-      ...(group ? { cardId: group.id() } : {}),
+    press = { kind, origin: event, start: point, additive: event.shiftKey, target, wireHits,
+      camera: stage.getAbsoluteTransform().copy(),
+      ...(kind === 'native' && group ? { titleHref: cardTitleAt(group, point)?.href } : {}),
+      ...(socket ? { socket, cardId: socket.nodeId } : group ? { cardId: group.id() } : {}),
       ...(kind === 'card' || kind === 'marquee' ? { selectedAtStart: moveSelection.snapshot.selected } : {}), moved: false };
+    invalidateRouteReady();
     if (kind === 'native' || (kind === 'socket' && !select)) {
       const nativeDrag = group ?? stage;
       press.nativeDrag = nativeDrag;
       press.nativePosition = nativeDrag.position();
       if (group) press.inverse = stage.getAbsoluteTransform().copy().invert();
     }
-    if (group) {
+    if (socket) press.inverse = stage.getAbsoluteTransform().copy().invert();
+    if (group || socket || kind === 'pan') {
       const rect = stage.getContent().getBoundingClientRect();
       press.clientScale = { x: stage.width() / rect.width, y: stage.height() / rect.height };
     }
@@ -741,7 +1733,7 @@ function installCanvasInput(beginMove: BeginSelectionMove) {
     if (press && !press.compatibilityOrigin && (press.origin.pointerType === 'touch') === touch &&
       (touch ? event.touches.length === 1 : event.button === press.origin.button)) {
       press.compatibilityOrigin = event;
-      if (press.kind === 'native') return;
+      if (press.kind === 'native' && press.origin.button !== 0) return;
     } else if (!press && !suppressNative && !touch && !fromCompatibilityTouch(event)) return;
     // Block native ready drags, secondary presses and compatibility mouse
     // events from a touch already handled as a tap. Ready drags rebuild hit ink.
@@ -798,25 +1790,42 @@ function installCanvasInput(beginMove: BeginSelectionMove) {
     const start = owner.inverse!.point(owner.start), end = owner.inverse!.point(cardPointer(owner, event));
     return { x: end.x - start.x, y: end.y - start.y };
   };
+  const socketInPressBasis = (owner: CanvasPress, event = owner.origin): CanvasPress['socket'] => {
+    const hit = owner.socket;
+    const group = hit && cardGroups.get(hit.nodeId);
+    if (!hit || !group?.isVisible() || !owner.inverse || !owner.clientScale || socketRow(hit.nodeId, hit.portId) !== hit.slot) return;
+    const world = owner.inverse.point(cardPointer(owner, event));
+    return socketAtLocalPoint(hit.nodeId, group.getTransform().copy().invert().point(world)) === hit.slot ? hit : undefined;
+  };
   const move = (event: PointerEvent) => {
     const owner = press;
     if (!owner || owner.origin.pointerId !== event.pointerId) return;
     if (owner.nativeDrag && owner.inverse && owner.clientScale) owner.nativeDelta = nativeDelta(owner, event);
-    if (owner.kind === 'socket') {
-      const hit = socketGesture.move(event);
+    const startNative = () => {
       const origin = owner.compatibilityOrigin;
-      if (!hit || !origin || !owner.nativeDrag || !stage || Konva.isDragging()) return;
-      // Preserve Pan's existing socket-to-single-card handoff. Select never
-      // gives controls a native drag candidate.
+      if (!origin || !owner.nativeDrag || !stage || Konva.isDragging()) return;
       const pointerId = 'changedTouches' in origin ? origin.changedTouches[0]?.identifier : undefined;
       stage.setPointersPositions(origin);
       owner.nativeDrag.startDrag({ evt: origin, pointerId });
+    };
+    if (owner.kind === 'socket') {
+      if (socketGesture.isArmed && !socketInPressBasis(owner)) socketGesture.cancel();
+      const hit = socketGesture.move(event);
+      // Preserve Pan's existing socket-to-single-card handoff. Select never
+      // gives controls a native drag candidate.
+      if (hit) startNative();
       return;
     }
-    if (owner.kind === 'native') return;
+    if (owner.kind === 'native') {
+      if (!owner.moved && exceededPointerSlop(owner.origin, event)) {
+        owner.moved = true;
+        if (owner.origin.button === 0) startNative();
+      }
+      return;
+    }
     crossThreshold(owner, event);
     if (!owner.moved || (!owner.move && owner.kind !== 'pan' && owner.kind !== 'marquee')) return;
-    owner.pending = owner.kind === 'card' ? cardPointer(owner, event) : canvasPoint(event);
+    owner.pending = owner.kind === 'card' || owner.kind === 'pan' ? cardPointer(owner, event) : canvasPoint(event);
     frame ??= requestAnimationFrame(() => {
       frame = undefined;
       if (press === owner && owner.pending) renderMove(owner, owner.pending);
@@ -825,6 +1834,7 @@ function installCanvasInput(beginMove: BeginSelectionMove) {
 
   const release = (owner: CanvasPress) => {
     press = undefined;
+    scheduleRouting();
     if (frame !== undefined) cancelAnimationFrame(frame);
     frame = undefined;
     if (stageHost.hasPointerCapture?.(owner.origin.pointerId)) stageHost.releasePointerCapture(owner.origin.pointerId);
@@ -843,20 +1853,54 @@ function installCanvasInput(beginMove: BeginSelectionMove) {
     const owner = press;
     if (!owner || owner.origin.pointerId !== event.pointerId || !stage) return;
     const point = canvasPoint(event) ?? owner.pending ?? owner.start;
-    const releasePoint = owner.kind !== 'native' ? canvasPoint(event, true) : undefined;
+    const content = stage.getContent();
+    const releasePoint = content.contains(document.elementFromPoint(event.clientX, event.clientY)) ? canvasPoint(event, true) : undefined;
     const target = releasePoint ? stage.getIntersection(releasePoint) : null;
     if (canUseCanvasInput()) crossThreshold(owner, event);
     else { cancel(event); return; }
+    const camera = stage.getAbsoluteTransform().getMatrix();
+    const sameCamera = owner.camera.getMatrix().every((value, index) => value === camera[index]);
+    const clicked = !owner.moved && !Konva.isDragging() && sameCamera && owner.origin.button === event.button ? releasePoint : undefined;
     release(owner);
+    queueMicrotask(resumeFootprintWork);
     const native = activeCardMovement;
     if (owner.inverse && native?.native && owner.cardId === native.anchorId) {
       native.finish(nativeDelta(owner, event));
     }
-    if (owner.kind === 'native') return;
+    if (owner.kind === 'native') {
+      if (!clicked || target !== owner.target) return;
+      if (!target && event.button === 0) { bindingChooser?.close(false); setSelection({}); return; }
+      const node = owner.cardId ? nodeById.get(owner.cardId) : undefined;
+      const group = owner.cardId ? cardGroups.get(owner.cardId) : undefined;
+      if (!node || !group || target?.findAncestor('.topology-card') !== group || socketAtPoint(clicked, target)) return;
+      const title = cardTitleAt(group, clicked);
+      if (title?.href !== owner.titleHref) return;
+      if (title && (event.button === 0 || event.button === 1)) { navigateToTitle(node, event); return; }
+      if (event.button !== 0) return;
+      setSelection({ nodeId: node.id }, 'pointer');
+      refreshActiveCardDescription();
+      openBindingInspector({ nodeId: node.id });
+      bindingChooser?.clearBindingHighlight();
+      return;
+    }
     if (owner.kind === 'socket') {
-      const hit = socketGesture.finish(event, () => releasePoint && socketAtPoint(releasePoint, target));
-      if (hit) setTrace({ port: { nodeId: hit.nodeId, portId: hit.portId }, label: hit.slot.port.label });
-    } else if (owner.kind === 'control' && !owner.moved && target && target === owner.target) {
+      const hit = socketGesture.finish(event, () => socketInPressBasis(owner, event));
+      // Socket ownership has its own press-time coordinate basis so unrelated
+      // resize/enrichment cannot move the logical port out from under a tap.
+      if (hit && releasePoint) tracePort({ nodeId: hit.nodeId, portId: hit.portId }, hit.slot.port.label);
+    } else if (owner.kind === 'wire' && clicked) {
+      const hits = wireTargets(clicked, target);
+      if (hits?.length && hits.length === owner.wireHits?.length && hits.every(({ edge, ink, historical, identity }, i) => {
+        const before = owner.wireHits![i]!;
+        return edge === before.edge && ink === before.ink && historical === before.historical && identity === before.identity;
+      })) {
+        const first = hits[0]!.edge;
+        if (hits.length === 1) {
+          setTrace({ edgeId: first.id });
+          openBindingInspector({ nodeId: first.ownerId ?? first.from.nodeId, binding: { id: first.id, identity: hits[0]!.identity } });
+        } else openBindingChooser({ nodeId: first.from.nodeId, overlap: new Map(hits.map(({ edge, identity }) => [edge.id, identity])) });
+      }
+    } else if (owner.kind === 'control' && clicked && target && target === owner.target) {
       controlEvent = event;
       try { target.fire('click', { evt: event, target }, true); } finally { controlEvent = undefined; }
     } else if (owner.kind === 'marquee') {
@@ -865,20 +1909,25 @@ function installCanvasInput(beginMove: BeginSelectionMove) {
       if (owner.moved) moveSelection.finishMarquee(event.pointerId, marquee(owner, point).hits);
       else {
         moveSelection.finishGesture(event.pointerId);
-        if (releasePoint && !target && !owner.additive) { moveSelection.clear(); setSelection({}); }
+        if (clicked && !target) {
+          bindingChooser?.close(false);
+          if (!owner.additive) { moveSelection.clear(); setSelection({}); }
+        }
       }
     } else if (owner.kind === 'card') {
       if (owner.move) owner.move.finish(owner.inverse!.point(cardPointer(owner, event)));
       moveSelection.finishGesture(event.pointerId);
-      if (!owner.moved && owner.cardId && target?.findAncestor('.topology-card')?.id() === owner.cardId && !isCanvasControl(target)) {
+      if (clicked && owner.cardId && target === owner.target && target?.findAncestor('.topology-card')?.id() === owner.cardId && !socketAtPoint(clicked, target)) {
         moveSelection.clickCard(owner.cardId, owner.additive);
         setSelection({ nodeId: owner.cardId, trace: trace.target }, 'keyboard');
         refreshActiveCardDescription();
+        if (!owner.additive && bindingChooser?.inspecting) openBindingInspector({ nodeId: owner.cardId });
       }
     } else if (owner.kind === 'pan') {
-      if (owner.moved) renderMove(owner, point);
+      if (owner.moved) renderMove(owner, cardPointer(owner, event));
       settlePan(false);
       moveSelection.finishGesture(event.pointerId);
+      if (clicked && !target) bindingChooser?.close(false);
     }
   };
   const cancel = (event?: PointerEvent) => {
@@ -889,6 +1938,7 @@ function installCanvasInput(beginMove: BeginSelectionMove) {
     if (!owner) return false;
     suppressNative = true;
     release(owner);
+    queueMicrotask(resumeFootprintWork);
     owner.move?.cancel();
     if (owner.kind === 'pan') settlePan(true);
     if (owner.nativeDrag && owner.nativePosition) {
@@ -916,6 +1966,12 @@ function installCanvasInput(beginMove: BeginSelectionMove) {
   stageHost.addEventListener('blur', blur);
   return {
     cancel,
+    bindingChanged(edge: FixtureEdge) {
+      const socket = press?.socket;
+      // A slot may retain its identity while its binding is removed, added,
+      // or retargeted. Disarm its tap/handoff without releasing pointer ownership.
+      if (socket && (sameSocket(socket, edge.from) || sameSocket(socket, edge.to))) socketGesture.cancel();
+    },
     blocksCamera: () => !!press && (press.kind === 'card' || press.kind === 'marquee' || press.kind === 'pan'),
     ownsCard: (id: string) => press?.cardId === id || activeDrags.has(id),
     hasPress: () => press !== undefined,
@@ -946,7 +2002,22 @@ function syncPortLabelBounds(node: FixtureNode): void {
     const bounds = layouts.get(port.id)!;
     row.label.position({ x: bounds.x, y: y - 7 });
     row.label.width(bounds.width);
+    row.barWidth = approximateLabelBarWidth(port.label, bounds.width, row.label.fontSize());
+    row.label.setAttr('adaptiveBarWidth', row.barWidth);
   }
+}
+
+function refreshCanvasCursorAtPointer(): void {
+  if (!stage) return;
+  const pointer = stage.getPointerPosition();
+  const content = stage.container();
+  if (!pointer) { content.style.cursor = ''; return; }
+  const target = stage.getIntersection(pointer);
+  const group = target?.findAncestor('.topology-card') as Konva.Group | undefined;
+  if (!group) { content.style.cursor = ''; return; }
+  const local = group.getAbsoluteTransform().copy().invert().point(pointer);
+  const isLink = moveSelection.tool === 'pan' && Boolean(cardTitleAt(group, pointer));
+  content.style.cursor = isLink || Boolean(socketAtLocalPoint(group.id(), local)) ? 'pointer' : '';
 }
 
 function positionPortAtPoint(node: FixtureNode, x: number, y: number): FixtureNode['ports'][number] | undefined {
@@ -977,6 +2048,17 @@ function refreshHoveredPortAfterGeometryChange(node: FixtureNode, group: Konva.G
 }
 
 const roles = ['alias', 'local'] as const;
+
+function overflowSocketLayout(footprint: CardFootprint): string {
+  return JSON.stringify(PORT_SIDES.flatMap(side => OVERFLOW_DIRECTIONS.flatMap(direction => roles.flatMap(role =>
+    footprint.overflowCount(side, direction, role) > 0
+      ? [[side, direction, role, footprint.overflowSocketOffset(side, direction, role)]] : []))));
+}
+
+function portsNeedingWindowGeometry(node: FixtureNode, moved: readonly string[], before: string): string[] {
+  if (!moved.length) return [];
+  return node.footprint && before !== overflowSocketLayout(node.footprint) ? node.ports.map(({ id }) => id) : [...moved];
+}
 
 function ensureOverflowRails(group: Konva.Group, node: FixtureNode): void {
   const footprint = node.footprint!;
@@ -1024,7 +2106,7 @@ function ensureOverflowRails(group: Konva.Group, node: FixtureNode): void {
       }
     });
     group.add(rail);
-    return { group: rail, label, chevron, pageHit, sockets, socketHits };
+    return { group: rail, label, countHit: hit, chevron, pageHit, sockets, socketHits };
   };
   for (const side of PORT_SIDES) {
     if (!rails[side] && footprint.overflowCount(side)) rails[side] = { above: makeRail(side, 'above'), below: makeRail(side, 'below') };
@@ -1036,6 +2118,12 @@ function ensureOverflowRails(group: Konva.Group, node: FixtureNode): void {
 const hiddenPortDescription = (count: number, side: PortSide, direction: OverflowDirection) =>
   `${count} hidden ${side} ${count === 1 ? 'port' : 'ports'} ${direction} the window`;
 
+function syncOverflowCountVisibility(rail: OverflowRail, scale: number, controls: boolean): void {
+  const show = controls && (nodeDetail === 'full' || labelTreatment('port', scale, rail.label.visible() ? 'text' : 'bar', rail.label.width()) === 'text');
+  rail.label.visible(show);
+  rail.countHit.listening(show);
+}
+
 function repaintOverflowRails(node: FixtureNode): void {
   const footprint = node.footprint;
   const rails = overflowRails.get(node.id);
@@ -1045,18 +2133,24 @@ function repaintOverflowRails(node: FixtureNode): void {
       const rail = rails[side]?.[direction];
       if (!rail) continue;
       const count = footprint.overflowCount(side, direction);
-      rail.group.visible(count > 0);
+      const detailControlsVisible = overflowControlsVisible(currentDetailBand, nodeDetail);
+      rail.group.visible(count > 0 && detailControlsVisible);
+      rail.group.listening(detailControlsVisible);
       if (!count) continue;
       rail.group.y(footprint.railTop(direction));
       const description = hiddenPortDescription(count, side, direction);
       rail.group.setAttr('accessibleDescription', `${description}. Open bindings.`);
-      rail.group.findOne('.overflow-rail-hit')?.setAttr('accessibleDescription', `${description}. Open bindings.`);
+      rail.countHit.setAttr('accessibleDescription', `${description}. Open bindings.`);
       rail.pageHit.setAttr('accessibleDescription', footprint.canScroll(side) ? `${description}. ${direction === 'above' ? 'Previous' : 'Next'} page.` : `${description}. Open bindings.`);
       rail.label.text(String(count)).fill(colors.muted);
+      syncOverflowCountVisibility(rail, stage?.scaleX() ?? 1, detailControlsVisible);
       rail.chevron.stroke(colors.muted);
       for (const role of roles) {
         const socket = rail.sockets[role];
         const hidden = footprint.overflowCount(side, direction, role);
+        const offset = footprint.overflowSocketOffset(side, direction, role);
+        socket.y(offset);
+        rail.socketHits[role].y(offset - OVERFLOW_ROLE_HIT_HEIGHT / 2);
         socket.visible(hidden > 0);
         rail.socketHits[role].visible(hidden > 0);
         rail.socketHits[role].setAttr('accessibleDescription', `${hidden} hidden ${side} ${role === 'alias' ? 'remote aliases' : 'local endpoints'} ${direction} the window. Open bindings.`);
@@ -1071,7 +2165,7 @@ function paintRailSelection(node: FixtureNode): boolean {
   const rails = overflowRails.get(node.id);
   if (!rails || !node.footprint) return false;
   const selected = new Set<Konva.Circle>();
-  for (const portId of trace.ports.get(node.id) ?? []) {
+  for (const portId of paintedTrace.ports.get(node.id) ?? []) {
     const attachment = node.footprint.attachment(portId);
     if (!attachment || !('role' in attachment)) continue;
     const takeoff = rails[attachment.side]?.[attachment.direction].sockets[attachment.role];
@@ -1094,11 +2188,16 @@ function syncFootprintRows(node: FixtureNode, group: Konva.Group): void {
     const pool = pools[side];
     let slot = 0;
     for (const port of footprint.visible(side)) {
-      const y = portRowCenter(slot);
+      const y = footprintPortY(footprint, port, slot);
       let row = pool[slot];
       if (!row) { row = makePortRow(group, node, port, y); pool.push(row); }
       else {
         bindPortRow(node, row, port);
+        if (row.socket.y() !== y) {
+          socketGesture.cancelSlot(row);
+          row.label.y(y - 7);
+          row.socket.y(y);
+        }
         if (!row.label.getParent()) group.add(row.label, row.socket);
       }
       slot++;
@@ -1137,7 +2236,8 @@ function updatePortWindows(changes: ReadonlyMap<string, readonly string[]>, refr
     cardLayer?.batchDraw();
   }
   let wireChanged = false;
-  for (const edgeId of dirty) {
+  if (routing) wireChanged = queueRoutes(dirty, true, true);
+  else for (const edgeId of dirty) {
     const edge = edgeById.get(edgeId)!;
     const sourceDrag = activeDrags.get(edge.from.nodeId);
     const targetDrag = activeDrags.get(edge.to.nodeId);
@@ -1151,21 +2251,26 @@ function updatePortWindows(changes: ReadonlyMap<string, readonly string[]>, refr
       laneReservations.replaceRenderedRail(edge, nodeById, rail, offset);
     }
   }
-  if (wireChanged) wireLayer?.batchDraw();
-  if (refreshChooser && changes.size) bindingChooser?.refresh();
+  if (wireChanged) {
+    wireLayer?.batchDraw();
+    flushTraceGeometry();
+  }
+  if (refreshChooser && changes.size) bindingChooser?.refreshIf(context => !context.overlap && !context.binding && changes.has(context.nodeId));
 }
 
 function flushPortWheel(): void {
   portWheelFrame = undefined;
   const changes = new Map<string, string[]>();
   for (const [id, windows] of pendingPortWindows) {
-    const footprint = nodeById.get(id)?.footprint;
-    if (!footprint) continue;
+    const node = nodeById.get(id);
+    const footprint = node?.footprint;
+    if (!node || !footprint) continue;
+    const beforeLayout = overflowSocketLayout(footprint);
     const moved = PORT_SIDES.flatMap(side => {
       const next = windows[side];
       return next === undefined ? [] : footprint.move(side, next);
     });
-    if (moved.length) changes.set(id, moved);
+    if (moved.length) changes.set(id, portsNeedingWindowGeometry(node, moved, beforeLayout));
   }
   pendingPortWindows.clear();
   updatePortWindows(changes);
@@ -1216,20 +2321,21 @@ function scrollPortsAtPointer(target: Konva.Node, event: WheelEvent, pointer: Po
 }
 
 function turnPortPage(nodeId: string, side: PortSide, direction: OverflowDirection, byRow = false): void {
-  const footprint = nodeById.get(nodeId)?.footprint;
-  if (!footprint?.canScroll(side) || canvasGestureBusy()) return;
+  const node = nodeById.get(nodeId);
+  const footprint = node?.footprint;
+  if (!node || !footprint?.canScroll(side) || canvasGestureBusy()) return;
   finishPortWheel();
+  const beforeLayout = overflowSocketLayout(footprint);
   const delta = (direction === 'above' ? -1 : 1) * (byRow ? 1 : footprint.rows[side]);
   const moved = footprint.move(side, footprint.start(side) + delta);
-  if (!moved.length) return;
-  updatePortWindows(new Map([[nodeId, moved]]));
+  if (moved.length) updatePortWindows(new Map([[nodeId, portsNeedingWindowGeometry(node, moved, beforeLayout)]]));
 }
 
 function placeMovedCard(node: FixtureNode, group: Konva.Group, { x, y }: Point): void {
   if (group.x() !== x || group.y() !== y) group.position({ x, y });
   if (node.x === x && node.y === y) return;
   node.x = x; node.y = y;
-  localFraming?.updateCard(node);
+  routeFraming?.updateCard(node);
 }
 
 function movementMember(id: string): MoveMember | undefined {
@@ -1242,19 +2348,34 @@ function sameMountedMember({ node, group }: MoveMember): boolean {
   return nodeById.get(node.id) === node && cardGroups.get(node.id) === group && group.getStage() === stage;
 }
 
-function redrawMovementWires(ids: ReadonlySet<string>, phase: 'frame' | 'drop' | 'restore' | 'replay', settlements = 0): void {
+function redrawMovementWires(ids: ReadonlySet<string>, phase: 'frame' | 'drop' | 'restore' | 'replay', settlements = 0,
+  deferred?: ReadonlySet<string>): void {
   let changed = false;
   for (const id of ids) {
     const edge = edgeById.get(id);
-    if (edge) changed = updateWireGeometry(edge) || changed;
+    if (!edge) continue;
+    if (!routing) changed = updateWireGeometry(edge) || changed;
+    else if (hasMountedRouteSockets(edge)) {
+      const retained = routing.get(id);
+      if (phase === 'restore' && retained && !deferred?.has(id) && !provisionalInk.has(id)) {
+        changed = publishWire(id, retained.styles[wireStyle]) || changed;
+      } else {
+        const provisional = provisionalInk.has(id);
+        changed = publishWire(id, renderedWire(temporaryWire(edge, nodeById, wireStyle)), provisional) || changed || provisional;
+      }
+    }
   }
-  if (changed) wireLayer?.batchDraw();
+  if (changed) {
+    wireLayer?.batchDraw();
+    flushTraceGeometry();
+  }
   if ((import.meta as ImportMeta & { env: { MODE: string } }).env.MODE === 'konva-preview-test') {
     performance.mark('topology:card-movement', { detail: { phase, wireIds: [...ids], settlements } });
   }
 }
 
 function settleMovementWires(ids: Iterable<string>): number {
+  if (routing) { queueRoutes(ids); return 0; }
   if (!localMode) return 0;
   const affected = [...ids].flatMap(id => {
     const edge = edgeById.get(id);
@@ -1270,7 +2391,7 @@ function settleMovedCards(members: readonly MoveMember[], positions: readonly Mo
   members.forEach(({ node }, i) => {
     const { x, y, pinned } = positions[i]!;
     if (pinned) pinnedCardIds.add(node.id); else pinnedCardIds.delete(node.id);
-    if (rememberedState) syncEdgeCardGeometry(node);
+    if (rememberedOccupancy) syncEdgeCardGeometry(node);
     if (node.logicalKey) durable.set(node.logicalKey, { x, y, pinned });
   });
   if (!rememberedState) syncEdgeCardGeometry();
@@ -1279,6 +2400,80 @@ function settleMovedCards(members: readonly MoveMember[], positions: readonly Mo
     for (const { id } of positions) pendingSessionMoveIds.add(id);
     sessionLayoutWriter.schedule();
   }
+}
+
+function recordSettledMove(members: readonly MoveMember[], before: readonly MovedCardPosition[], after: readonly MovedCardPosition[],
+  pendingPins = new Map<string, string>()): void {
+  const completed: ReplayableMovement = {
+    kind: 'move',
+    record: Object.freeze({ generation: movementGeneration, get before() { return completed.before; }, after }),
+    members, before, pendingPins, generationActive: sceneGenerationActive
+  };
+  layoutUndo = completed;
+  for (const listener of movementObservers) listener(completed.record);
+}
+
+const snapshotMove = (rows: readonly MovedCardPosition[]) => Object.freeze(rows.map(row => Object.freeze(row)));
+
+function sessionMoveNeedsSave(points: readonly MovedCardPosition[]): boolean {
+  if (!sessionLayoutWriter || sessionLayoutTemporary) return false;
+  const cards = new Map<string, SessionCardPosition>();
+  for (const id of pendingSessionMoveIds) {
+    const node = nodeById.get(id);
+    if (node) {
+      const { x, y } = activeDrags.get(id)?.origin ?? node;
+      cards.set(node.logicalKey ?? id, { x, y, pinned: pinnedCardIds.has(id) });
+    }
+  }
+  for (const { id, x, y, pinned } of points) cards.set(nodeById.get(id)?.logicalKey ?? id, { x, y, pinned });
+  return !fitsRememberedEditJournal(0, { cards, ...(lastValidSessionCamera ? { camera: lastValidSessionCamera } : {}) });
+}
+
+function commitSessionPositions(positions: ReadonlyMap<string, SessionCardPosition>, check: () => boolean): RememberedCommit {
+  if (!check() || !stage) return { status: 'obsolete' };
+  if (sessionLayoutTemporary) return { status: 'failed', warning: { section: 'storage', code: 'unavailable' } };
+  const camera = captureSessionCamera(stage.position(), stage.scaleX(), { width: viewportWidth, height: viewportHeight }) ?? lastValidSessionCamera;
+  const pins = new Set(pinnedCardIds);
+  for (const [id, point] of positions) {
+    if (point.pinned) pins.add(id); else pins.delete(id);
+  }
+  const rows = new Map(mergeSessionCardPositions(nodeById, pins, pendingLayoutCards, (id, point) => positions.get(id) ?? point));
+  const saved = saveSessionLayout(getSessionStorage, rows, camera, new Set(rows.keys()));
+  if (saved !== 'saved') return { status: 'failed', warning: { section: 'storage', code: saved } };
+  sessionLayoutWriter?.cancel();
+  pendingSessionMoveIds.clear();
+  lastValidSessionCamera = camera;
+  syncSessionSaveWarning(true);
+  return { status: 'committed', revision: 0 };
+}
+
+function useTemporarySessionLayout(): void {
+  sessionLayoutTemporary = true;
+  sessionLayoutWriter?.cancel();
+}
+
+function saveOversizedMove(state: RememberedViewState | undefined, members: readonly MoveMember[], points: readonly MovedCardPosition[],
+  positions: ReadonlyMap<string, SessionCardPosition>, publish: () => void): void {
+  const shell = window.topologyStartupShell;
+  if (!shell) return;
+  const generation = movementGeneration;
+  const active = sceneGenerationActive;
+  const current = () => active === sceneGenerationActive && active() && generation === movementGeneration &&
+    !activeCardMovement && members.every((member) => sameMountedMember(member) && !arrangePositionChanged(member.node, member.before));
+  shell.saveGroupLayout(temporary => {
+    if (!current() || previewFrozen || state?.conflicted) return Promise.resolve({ status: state?.conflicted ? 'conflict' : 'obsolete' });
+    return runLayoutCommand(active, check => {
+      const ownsMove = () => check() && current();
+      if (state) return state.waitForRead().then(() => state.commitPositions(positions, ownsMove));
+      return commitSessionPositions(new Map(points.map(point => [point.id, point])), ownsMove);
+    }, unsaved => {
+      const before = snapshotMove(members.map(({ before, node }) => ({ ...before, pinned: pinnedCardIds.has(node.id) })));
+      publish();
+      if (state) state.publishPositions(positions, unsaved);
+      else if (unsaved) useTemporarySessionLayout();
+      recordSettledMove(members, before, points);
+    }, temporary);
+  });
 }
 
 function beginSceneMovement(anchorId: string, ids: readonly string[], native: boolean): SceneMovement | undefined {
@@ -1294,6 +2489,7 @@ function beginSceneMovement(anchorId: string, ids: readonly string[], native: bo
   const frameWires = incidentMovementEdges(ids, incidentEdges);
   const deferredEdgeIds = new Set<string>(); // One lifetime shared by every moving endpoint.
   let delta = { x: 0, y: 0 };
+  let paintedMovementFrame = false;
   let pending: Point | undefined;
   let frame: number | undefined;
   finishPortWheel();
@@ -1313,7 +2509,19 @@ function beginSceneMovement(anchorId: string, ids: readonly string[], native: bo
     if (frame !== undefined) cancelAnimationFrame(frame);
     const next = clampMovementDelta(raw ?? pending ?? delta, range);
     const moved = !canceled && valid() && positiveViewport(stageHost.getBoundingClientRect()) && arrangePositionChanged({ x: 0, y: 0 }, next);
-    const final = moved ? next : { x: 0, y: 0 };
+    const pointAtDrop = snapshotMove(mounted.map(({ before }) => ({ id: before.id, x: next.x ? before.x + next.x : before.x,
+      y: next.y ? before.y + next.y : before.y, pinned: true })));
+    const durable = new Map<string, SessionCardPosition>();
+    const state = rememberedState;
+    if (moved && readablePortsEnabled && state) for (let i = 0; i < mounted.length; i++) {
+      const key = mounted[i]!.node.logicalKey;
+      const { x, y, pinned } = pointAtDrop[i]!;
+      if (key) durable.set(key, { x, y, pinned });
+    }
+    const transactional = moved && readablePortsEnabled && (state
+      ? durable.size === mounted.length && state.needsPositionTransaction(durable)
+      : sessionMoveNeedsSave(pointAtDrop));
+    const final = moved && !transactional ? next : { x: 0, y: 0 };
     applyDelta(final);
     activeCardMovement = undefined;
     for (const { node } of mounted) activeDrags.delete(node.id);
@@ -1323,16 +2531,31 @@ function beginSceneMovement(anchorId: string, ids: readonly string[], native: bo
       syncEdgeCamera();
     }
     const affected = incidentMovementEdges(ids, incidentEdges);
+    if (moved && !transactional) for (const { node } of mounted) indexRoutingCard(node);
     for (const id of deferredEdgeIds) affected.add(id);
-    const settlements = settleMovementWires(moved ? affected : deferredEdgeIds);
-    if (moved || delta.x !== 0 || delta.y !== 0 || deferredEdgeIds.size) redrawMovementWires(affected, moved ? 'drop' : 'restore', settlements);
-    let record: CompletedCardMovement | undefined;
-    if (moved) {
-      const snapshot = (positions: readonly MovedCardPosition[]) => Object.freeze(positions.map(position => Object.freeze(position)));
+    const settled = moved && !transactional;
+    const settlements = settleMovementWires(settled ? affected : deferredEdgeIds);
+    // A frame at the origin still drew provisional ink. Restore ownership of
+    // the displayed geometry even when the last painted delta is exactly zero.
+    if (settled || paintedMovementFrame || deferredEdgeIds.size) redrawMovementWires(affected, settled ? 'drop' : 'restore', settlements, deferredEdgeIds);
+    if (transactional) {
+      setPersistenceGesture(!!panOrigin);
+      saveOversizedMove(state, mounted, pointAtDrop, durable, () => {
+        applyDelta(next);
+        for (const { node } of mounted) { pinnedCardIds.add(node.id); indexRoutingCard(node); if (rememberedOccupancy) syncEdgeCardGeometry(node); }
+        if (!state) syncEdgeCardGeometry();
+        const affected = incidentMovementEdges(ids, incidentEdges);
+        redrawMovementWires(affected, 'drop', settleMovementWires(affected));
+        localFraming?.bounds();
+        cardLayer?.batchDraw();
+      });
+      return;
+    }
+    if (settled) {
       // The origin coordinates never change. A late durable baseline can
       // reconcile the pre-move pin while the gesture is still in flight.
-      const before = snapshot(mounted.map(member => ({ ...member.before, pinned: pinnedCardIds.has(member.node.id) })));
-      const after = snapshot(mounted.map(({ node }) => ({ id: node.id, x: node.x, y: node.y, pinned: true })));
+      const before = snapshotMove(mounted.map(member => ({ ...member.before, pinned: pinnedCardIds.has(member.node.id) })));
+      const after = pointAtDrop;
       const pendingPins = new Map<string, string>();
       for (const { node: { id, logicalKey } } of mounted) {
         if (logicalKey && rememberedState?.awaitingInitialPin(logicalKey)) pendingPins.set(id, logicalKey);
@@ -1341,16 +2564,12 @@ function beginSceneMovement(anchorId: string, ids: readonly string[], native: bo
       if (!rememberedState?.conflicted) {
         // A stable completion identity with immutable snapshots. If the first
         // drop beat readback, only its pre-edit pin metadata may be reconciled.
-        const completed: ReplayableMovement = {
-          record: Object.freeze({ generation: movementGeneration, get before() { return completed.before; }, after }),
-          members: mounted, before, pendingPins, generationActive: sceneGenerationActive
-        };
-        replayableMovement = completed;
-        record = completed.record;
+        setPersistenceGesture(!!panOrigin);
+        recordSettledMove(mounted, before, after, pendingPins);
+        return;
       }
     }
     setPersistenceGesture(!!panOrigin);
-    if (record) for (const listener of movementObservers) listener(record);
   };
   const movement: SceneMovement = {
     anchorId, before: anchor.before, native, frameWires,
@@ -1361,6 +2580,7 @@ function beginSceneMovement(anchorId: string, ids: readonly string[], native: bo
       if (next.x === delta.x && next.y === delta.y) return;
       applyDelta(next);
       delta = next;
+      paintedMovementFrame = true;
       redrawMovementWires(frameWires, 'frame');
     },
     queue(raw) {
@@ -1403,26 +2623,95 @@ function matchesMovementAfter({ record, members, generationActive }: ReplayableM
 }
 
 export function canReplayCardMovement(record: CompletedCardMovement): boolean {
-  const movement = replayableMovement;
+  const movement = moveUndo();
   return movement?.record === record && !rememberedState?.conflicted &&
     canUseCanvasInput() && viewportDrawable && !canvasInput?.hasPress() && !canvasGestureBusy() &&
     matchesMovementAfter(movement) && movement.members.every(({ group }) => group.isVisible());
 }
 
 /** Replay precisely this move's before-state. No history, camera or selection side effects. */
-export function replayCardMovement(record: CompletedCardMovement): boolean {
+export function replayCardMovement(record: CompletedCardMovement, done?: () => void): boolean {
   if (!canReplayCardMovement(record)) return false;
-  const { members, pendingPins } = replayableMovement!;
-  members.forEach(({ node, group }, i) => placeMovedCard(node, group, record.before[i]!));
-  const ids = incidentMovementEdges(record.before.map(({ id }) => id), incidentEdges);
-  redrawMovementWires(ids, 'replay', settleMovementWires(ids));
+  const movement = moveUndo()!;
+  if (localMode && readablePortsEnabled && !moveRestoreClear(movement)) {
+    announceLayoutUndo?.('Cannot undo move: the original space is now occupied.');
+    return false;
+  }
+  const { members, pendingPins } = movement;
+  const publish = () => {
+    members.forEach(({ node, group }, i) => placeMovedCard(node, group, record.before[i]!));
+    for (const { node } of members) indexRoutingCard(node);
+    const ids = incidentMovementEdges(record.before.map(({ id }) => id), incidentEdges);
+    redrawMovementWires(ids, 'replay', settleMovementWires(ids));
+  };
+  const state = rememberedState;
+  const shell = window.topologyStartupShell;
+  if (readablePortsEnabled && state && shell) {
+    const capture = () => {
+      const positions = new Map<string, SessionCardPosition>();
+      for (const [i, { node }] of members.entries()) if (node.logicalKey) {
+        const { x, y, pinned } = record.before[i]!;
+        positions.set(node.logicalKey, { x, y, pinned });
+      }
+      return positions;
+    };
+    const candidate = capture();
+    // Before readback, a small inverse can still be journaled without guessing
+    // unresolved pins. Once ready, don't publish any durable inverse until its
+    // transaction succeeds, regardless of whether it would fit the journal.
+    const resolved = !state.loading && !movement.pendingPins.size;
+    if (candidate.size === members.length && (resolved || state.needsPositionTransaction(candidate))) {
+      const current = () => layoutUndo === movement && matchesMovementAfter(movement) && moveRestoreClear(movement);
+      return shell.saveGroupLayout(temporary => {
+        if (state.conflicted) return Promise.resolve({ status: 'conflict' });
+        if (!current()) return Promise.resolve({ status: 'obsolete' });
+        if ((temporary || state.temporaryLayout) && movement.pendingPins.size) return Promise.resolve({ status: 'obsolete' });
+        let positions = capture();
+        return runLayoutCommand(movement.generationActive, async check => {
+          await state.waitForRead();
+          if (!check() || !current() || movement.pendingPins.size) return { status: 'obsolete' };
+          positions = capture();
+          return state.commitPositions(positions, () => check() && current());
+        }, unsaved => {
+          publish();
+          for (const [i, { node }] of members.entries()) {
+            if (record.before[i]!.pinned) pinnedCardIds.add(node.id); else pinnedCardIds.delete(node.id);
+            syncEdgeCardGeometry(node);
+          }
+          state.publishPositions(positions, unsaved);
+          invalidateCardMovement();
+          done?.();
+        }, temporary || state.temporaryLayout);
+      }, 'move');
+    }
+  }
+  if (readablePortsEnabled && !state && shell && sessionLayoutWriter) {
+    const current = () => layoutUndo === movement && matchesMovementAfter(movement) && moveRestoreClear(movement);
+    const positions = new Map(record.before.map(point => [point.id, point]));
+    return shell.saveGroupLayout(temporary => {
+      if (!current()) return Promise.resolve({ status: 'obsolete' });
+      return runLayoutCommand(movement.generationActive, check => commitSessionPositions(positions, () => check() && current()), unsaved => {
+        publish();
+        for (const [i, { node }] of members.entries()) {
+          if (record.before[i]!.pinned) pinnedCardIds.add(node.id); else pinnedCardIds.delete(node.id);
+          if (rememberedOccupancy) syncEdgeCardGeometry(node);
+        }
+        syncEdgeCardGeometry();
+        if (unsaved) useTemporarySessionLayout();
+        invalidateCardMovement();
+        done?.();
+      }, temporary || sessionLayoutTemporary);
+    }, 'move');
+  }
+  publish();
   settleMovedCards(members, record.before, pendingPins.size ? new Set(pendingPins.values()) : undefined);
   invalidateCardMovement();
+  done?.();
   return true;
 }
 
 function reconcileUndoPins(previousPin: ((key: string) => boolean | undefined) | undefined): void {
-  const movement = replayableMovement;
+  const movement = moveUndo();
   if (!movement?.pendingPins.size) return;
   if (!previousPin) return; // Failed read: the scene can still undo, without saving guessed pins.
   movement.before = Object.freeze(movement.before.map(row => {
@@ -1431,6 +2720,78 @@ function reconcileUndoPins(previousPin: ((key: string) => boolean | undefined) |
     return pinned === undefined ? row : Object.freeze({ ...row, pinned });
   }));
   movement.pendingPins = new Map();
+}
+
+/** Validate the whole inverse against the latest mounted and reserved space. */
+function restoreSpaceClear(targets: ReadonlyMap<string, LocalCardRectangle>): boolean {
+  return layoutRestoreClear(nodes.map(rememberedPlacement.localCardRectangle), targets, pendingSavedAnchors?.() ?? []);
+}
+
+function moveRestoreClear(movement: ReplayableMovement): boolean {
+  const targets = new Map(movement.members.map(({ node }, i) => [node.id,
+    { ...rememberedPlacement.localCardRectangle(node), ...movement.before[i]! }]));
+  return restoreSpaceClear(targets);
+}
+
+function rememberArrangement(proposal: LayoutProposal): void {
+  const members = proposal.affectedIds.flatMap(id => {
+    const member = movementMember(id);
+    return member ? [{ member, before: proposal.replay.before.get(id)!, after: proposal.replay.after.get(id)! }] : [];
+  });
+  if (members.length !== proposal.affectedIds.length || !members.length) return;
+  layoutUndo = { kind: 'arrange', members, generationActive: sceneGenerationActive };
+  refreshMoveUndo?.();
+  announceLayoutUndo?.('Layout arranged · Undo');
+}
+
+function undoArrangement(undo: ReplayableArrange, done: () => void): boolean {
+  const state = rememberedState;
+  const shell = window.topologyStartupShell;
+  if (!shell || !undo.generationActive()) return false;
+  const readTargets = () => {
+    if (layoutUndo !== undo || state?.loading || undo.generationActive !== sceneGenerationActive || !undo.generationActive()) return;
+    const positions = new Map<string, SessionCardPosition>();
+    const changed = new Map<string, Point>();
+    const sizes = new Map<string, CardFootprint>();
+    const targets = new Map<string, LocalCardRectangle>();
+    for (const { member, before, after } of undo.members) {
+      const { node, group } = member;
+      if (!sameMountedMember(member) || arrangePositionChanged(node, after) || arrangePositionChanged(group.position(), after) ||
+        pinnedCardIds.has(node.id) !== after.pinned || node.width !== after.width || cardHeight(node) !== after.height ||
+        node.footprint?.rows.left !== after.rows?.left || node.footprint?.rows.right !== after.rows?.right) return;
+      if (before.rows && before.starts && before.visible && node.footprint &&
+        (before.rows.left !== after.rows?.left || before.rows.right !== after.rows.right ||
+          before.starts.left !== after.starts?.left || before.starts.right !== after.starts.right)) {
+        sizes.set(node.id, node.footprint.restoreWindow(before.rows, before.starts, before.visible));
+      }
+      if (arrangePositionChanged(before, after)) {
+        const key = state ? node.logicalKey : node.id;
+        if (!key || positions.has(key)) return;
+        const { x, y, pinned } = before;
+        positions.set(key, { x, y, pinned });
+        changed.set(node.id, { x, y });
+      }
+      targets.set(node.id, { id: node.id, ...before });
+    }
+    if (restoreSpaceClear(targets)) return { positions, changed, sizes };
+    return undefined;
+  };
+  if (!readTargets()) { announceLayoutUndo?.('Cannot undo Arrange: cards or available space changed.'); return false; }
+  return shell.saveGroupLayout(temporary => {
+    if (state?.conflicted) return Promise.resolve({ status: 'conflict' });
+    const target = readTargets();
+    if (!target) return Promise.resolve({ status: 'obsolete' });
+    return runLayoutCommand(undo.generationActive, check => {
+      const ownsTargets = () => check() && readTargets() !== undefined;
+      return state ? state.commitPositions(target.positions, ownsTargets) : commitSessionPositions(target.positions, ownsTargets);
+    }, unsaved => {
+      arrangeScene({ positions: target.changed, sizes: target.sizes }, true, true);
+      if (state) state.publishPositions(target.positions, unsaved);
+      else if (unsaved) useTemporarySessionLayout();
+      invalidateCardMovement();
+      done();
+    }, temporary || (state ? state.temporaryLayout : sessionLayoutTemporary));
+  }, 'arrange');
 }
 
 function updateHostGlyphKind(glyph: Konva.Group, kind: NonNullable<FixtureNode['hostKind']>): void {
@@ -1524,8 +2885,11 @@ function refreshActiveCardDescription(): void {
     const rail = !keyboardCardId && hoveredRail?.nodeId === node.id ? hoveredRail : undefined;
     const railCount = rail && node.footprint?.overflowCount(rail.side, rail.direction);
     const container = stage?.container();
-    if (node.tooltip) {
-      container?.setAttribute('title', rail && railCount ? `${hiddenPortDescription(railCount, rail.side, rail.direction)}. Open bindings.` : port ? `${port.label} — ${node.tooltip}` : headerTooltip(node.tooltip, linkLabel));
+    const titleTreatment = cardShapes.get(node.id)?.titleTreatment;
+    const fullName = titleTreatment && titleTreatment !== 'text' ? `Name: ${node.name}.` : '';
+    if (node.tooltip || fullName) {
+      container?.setAttribute('title', rail && railCount ? `${hiddenPortDescription(railCount, rail.side, rail.direction)}. Open bindings.` :
+        port && node.tooltip ? `${port.label} — ${node.tooltip}` : [fullName, node.tooltip ? headerTooltip(node.tooltip, linkLabel) : linkLabel].filter(Boolean).join(' '));
     } else container?.removeAttribute('title');
     stageHost.setAttribute('aria-label', description);
     group.getAttrs().accessibleDescription = description;
@@ -1564,6 +2928,19 @@ function titleDestination(node: FixtureNode): TitleDestination | undefined {
   return undefined;
 }
 
+function cardTitleAt(group: Konva.Group, screen: Point): TitleDestination | undefined {
+  const node = nodeById.get(group.id());
+  const shapes = cardShapes.get(group.id());
+  const title = shapes?.title;
+  if (!node || !title?.isVisible() || shapes?.titleTreatment !== 'text') return;
+  const destination = titleDestination(node);
+  if (!destination) return;
+  const { x, y } = group.getAbsoluteTransform().copy().invert().point(screen);
+  if (x >= title.x() && x <= title.x() + Math.min(title.width(), title.getTextWidth()) &&
+      y >= title.y() && y <= title.y() + title.height()) return destination;
+  return undefined;
+}
+
 function navigateToTitle(node: FixtureNode, event?: MouseEvent): void {
   const destination = titleDestination(node);
   if (!destination) return;
@@ -1584,12 +2961,25 @@ function syncTitleLink(node: FixtureNode, shapes: CardShapes): void {
 
 function makeCard(node: FixtureNode): Konva.Group {
   const height = cardHeight(node);
-  const group = new Konva.Group({ x: node.x, y: node.y, draggable: moveSelection.tool === 'pan', id: node.id, name: 'topology-card' });
+  const Group = readablePortsEnabled ? ViewportCard : Konva.Group;
+  const group = new Group({ x: node.x, y: node.y, draggable: moveSelection.tool === 'pan', id: node.id, name: 'topology-card' });
   const cardSurface = isMutedLocalCard(node) ? colors.background : colors.surface;
   // Konva otherwise composites a full stage-sized shadow buffer per filled,
   // stroked card per repaint. The fill already provides the card shadow.
   const rect = new Konva.Rect({ x: 0, y: 0, width: node.width, height, fill: cardSurface, stroke: colors.border, strokeWidth: 1, cornerRadius: 10, shadowColor: '#142536', shadowBlur: 11, shadowOpacity: 0.1, shadowOffsetY: 3, ...(localMode || nodes.length > 9 ? { shadowForStrokeEnabled: false } : {}) });
   const drawCard = rect.sceneFunc();
+  rect.sceneFunc((context, shape) => {
+    drawCard?.call(rect, context, shape);
+    if (nodeDetail === 'full') return;
+    const native = context._context;
+    native.fillStyle = colors.muted;
+    const shapes = cardShapes.get(node.id);
+    if (shapes?.titleTreatment === 'bar') native.fillRect(shapes.title.x() + 1, shapes.title.y() + 5, shapes.titleBarWidth, 2.5);
+    if (shapes?.statusTreatment === 'bar') native.fillRect(shapes.status.x() + 1, shapes.status.y() + 4, shapes.statusBarWidth, 2);
+    for (const row of socketRows.get(node.id)?.values() ?? []) {
+      if (row.treatment === 'bar') native.fillRect(row.label.x() + (row.label.align() === 'right' ? row.label.width() - row.barWidth : 0), row.label.y() + 4, row.barWidth, 2);
+    }
+  });
   // The card remains the only listening shape for its ordinary sockets.
   // Add just their hit disks to its normal rounded body, including outside ink.
   rect.hitFunc((context, shape) => {
@@ -1616,25 +3006,37 @@ function makeCard(node: FixtureNode): Konva.Group {
   const hostGlyph = realNode ? makeHostGlyph(node) : undefined;
   if (hostGlyph) positionHostGlyph(hostGlyph, node, title);
   const divider = new Konva.Line({ points: [0, CARD_HEADER_HEIGHT, node.width, CARD_HEADER_HEIGHT], stroke: colors.border, strokeWidth: 1, listening: false });
-  group.add(...(dot ? [dot] : []), title, status, ...(hostGlyph ? [hostGlyph] : []));
-  if (realNode) {
-    if (node.tooltip) group.setAttr('accessibleDescription', node.tooltip);
-    group.on('mouseenter', () => {
-      hoveredCardId = node.id;
-      if (!keyboardCardId) activePortId = undefined;
-      refreshActiveCardDescription();
-    });
-    group.on('mouseleave', () => {
-      if (hoveredCardId === node.id) hoveredCardId = undefined;
-      if (hoveredRail?.nodeId === node.id) hoveredRail = undefined;
-      if (!keyboardCardId) activePortId = undefined;
-      if (stage) stage.container().style.cursor = '';
-      refreshActiveCardDescription();
-    });
+  if (currentDetailBand !== 'detailed') {
+    rect.shadowEnabled(false); header.hide(); status.hide();
+    if (currentDetailBand === 'network') { divider.hide(); dot?.hide(); }
   }
-  cardShapes.set(node.id, { rect, header, divider, ...(dot ? { dot } : {}), title, status, ...(hostGlyph ? { host: hostGlyph } : {}) });
+  group.add(...(dot ? [dot] : []), title, status, ...(hostGlyph ? [hostGlyph] : []));
+  if (node.tooltip) group.setAttr('accessibleDescription', node.tooltip);
+  group.on('mouseenter', () => {
+    hoveredCardId = node.id;
+    if (wireVisibility === 'selected' && !keyboardCardId) syncWirePresentation();
+    if (!keyboardCardId) activePortId = undefined;
+    refreshActiveCardDescription();
+  });
+  group.on('mouseleave', () => {
+    if (hoveredCardId === node.id) hoveredCardId = undefined;
+    if (wireVisibility === 'selected' && !keyboardCardId) syncWirePresentation();
+    if (hoveredRail?.nodeId === node.id) hoveredRail = undefined;
+    if (!keyboardCardId) activePortId = undefined;
+    if (stage) stage.container().style.cursor = '';
+    refreshActiveCardDescription();
+  });
+  const initialScale = stage?.scaleX() ?? 1;
+  cardShapes.set(node.id, { rect, header, divider, ...(dot ? { dot } : {}), title, status,
+    titleTreatment: nodeDetail === 'full' ? 'text' : labelTreatment('title', initialScale),
+    statusTreatment: nodeDetail === 'full' ? 'text' : labelTreatment('status', initialScale),
+    titleBarWidth: approximateLabelBarWidth(node.name, title.width(), title.fontSize()),
+    statusBarWidth: approximateLabelBarWidth(status.text(), status.width(), status.fontSize()),
+    ...(hostGlyph ? { host: hostGlyph } : {}) });
+  const initialShapes = cardShapes.get(node.id)!;
+  title.visible(initialShapes.titleTreatment === 'text');
+  status.visible(initialShapes.statusTreatment === 'text' && Boolean(status.text()));
   syncTitleLink(node, cardShapes.get(node.id)!);
-  const visibleTitleWidth = () => Math.min(title.width(), title.getTextWidth());
   group.add(divider);
   // Keep the existing left-then-right child order on the initial mount.
   if (node.footprint) {
@@ -1648,42 +3050,18 @@ function makeCard(node: FixtureNode): Konva.Group {
     }
     syncPortLabelBounds(node);
   }
-  group.on('click tap', (event: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => {
-    const mouseEvent = event.evt as MouseEvent;
-    if (!canvasInput?.allowsClick(event.evt) || moveSelection.tool === 'select') { event.cancelBubble = true; return; }
-    if (mouseEvent.button === 2) {
-      mouseEvent.preventDefault();
-      event.cancelBubble = true;
-      return;
-    }
-    if (stage && titleDestination(node)) {
-      const pointer = stage.getPointerPosition();
-      if (pointer) {
-        const point = group.getAbsoluteTransform().copy().invert().point(pointer);
-        const titleEndX = title.x() + visibleTitleWidth();
-        const titleEndY = title.y() + title.height();
-        if (point.x >= title.x() && point.x <= titleEndX && point.y >= title.y() && point.y <= titleEndY) {
-          event.cancelBubble = true;
-          navigateToTitle(node, mouseEvent);
-          return;
-        }
-      }
-    }
-    event.cancelBubble = true;
-    setSelection({ nodeId: node.id }, 'pointer');
-    refreshActiveCardDescription();
-  });
   group.on('mousemove', () => {
     if (!stage) return;
     // Hover must not displace an explicit keyboard selection. A pointer
     // click changes selection through setSelection and releases that priority.
     const pointer = stage.getPointerPosition();
     const point = pointer ? group.getAbsoluteTransform().copy().invert().point(pointer) : undefined;
-    const inTitle = Boolean(point && titleDestination(node) && point.x >= title.x() && point.x <= title.x() + visibleTitleWidth() && point.y >= title.y() && point.y <= title.y() + title.height());
+    const inTitle = pointer && cardTitleAt(group, pointer);
     stage.container().style.cursor = (moveSelection.tool === 'pan' && inTitle) || (point && socketAtLocalPoint(node.id, point)) ? 'pointer' : '';
     refreshHoveredPortAfterGeometryChange(node, group);
   });
   group.on('dragstart', () => {
+    stage?.container().removeAttribute('title');
     socketGesture.cancel();
     const selected = moveSelection.snapshot.selected;
     const memberIds = selected.has(node.id) ? [...selected].filter(id => cardGroups.get(id)?.isVisible()) : [node.id];
@@ -1723,7 +3101,7 @@ function makeCard(node: FixtureNode): Konva.Group {
   return group;
 }
 
-function patchCard(patch: LocalCardPatch, reconcile = false): Iterable<string> {
+function patchCard(patch: LocalCardPatch, reconcile = false, progressive = true): Iterable<string> {
   const { id } = patch;
   const node = nodeById.get(id)!;
   const group = cardGroups.get(id)!;
@@ -1731,6 +3109,8 @@ function patchCard(patch: LocalCardPatch, reconcile = false): Iterable<string> {
   if (node.name !== patch.name) {
     node.name = patch.name;
     shapes.title.text(patch.name);
+    shapes.titleBarWidth = approximateLabelBarWidth(patch.name, shapes.title.width(), shapes.title.fontSize());
+    shapes.title.visible(nodeDetail === 'full' || shapes.titleTreatment === 'text');
   }
   if (node.origin !== patch.origin) node.origin = patch.origin;
   if (node.localPathName !== patch.localPathName) {
@@ -1746,7 +3126,10 @@ function patchCard(patch: LocalCardPatch, reconcile = false): Iterable<string> {
   if (shapes.header.fill() !== cardSurface) shapes.header.fill(cardSurface);
   const subtitle = statusText(node);
   if (shapes.status.text() !== subtitle) shapes.status.text(subtitle);
-  shapes.status.visible(Boolean(subtitle));
+  shapes.statusBarWidth = approximateLabelBarWidth(subtitle, shapes.status.width(), shapes.status.fontSize());
+  const labelScale = stage?.scaleX() ?? 1;
+  shapes.statusTreatment = nodeDetail === 'full' ? 'text' : labelTreatment('status', labelScale, shapes.statusTreatment, shapes.status.width());
+  shapes.status.visible((nodeDetail === 'full' || shapes.statusTreatment === 'text') && Boolean(subtitle));
   if (node.statusKind !== patch.statusKind) {
     node.statusKind = patch.statusKind;
     const dot = statusDot(node);
@@ -1780,6 +3163,10 @@ function patchCard(patch: LocalCardPatch, reconcile = false): Iterable<string> {
     shapes.title.x(30).width(node.width - 44).fontSize(14);
     shapes.status.x(30).width(node.width - 44);
   }
+  shapes.titleBarWidth = approximateLabelBarWidth(node.name, shapes.title.width(), shapes.title.fontSize());
+  shapes.statusBarWidth = approximateLabelBarWidth(subtitle, shapes.status.width(), shapes.status.fontSize());
+  shapes.titleTreatment = nodeDetail === 'full' ? 'text' : labelTreatment('title', labelScale, shapes.titleTreatment, shapes.title.width());
+  shapes.title.visible(nodeDetail === 'full' || shapes.titleTreatment === 'text');
   syncTitleLink(node, shapes);
   refreshActiveCardDescription();
   if (!patch.ports) return [];
@@ -1789,20 +3176,29 @@ function patchCard(patch: LocalCardPatch, reconcile = false): Iterable<string> {
     // Append only the first time an ID is seen. Inventory ordering and new
     // references never change previously visible or overflow attachments.
     let geometryChanged = false;
+    const prior = node.footprint.counts;
+    const priorRailLayout = overflowSocketLayout(node.footprint);
     const ids = new Set(patch.ports.map(port => port.id));
     if (reconcile && node.ports.some(port => !ids.has(port.id))) {
-      socketGesture.cancel();
       if (keyboardCardId === id && activePortId && !ids.has(activePortId)) activePortId = undefined;
-      const keep = [...(trace.ports.get(id) ?? [])].filter(portId => ids.has(portId) && node.footprint?.attachment(portId) && socketRow(id, portId));
+      const target = trace.target;
+      const keep = target && 'edgeId' in target && target.preservePortWindows ? []
+        : [...(trace.ports.get(id) ?? [])].filter(portId => ids.has(portId) && node.footprint?.attachment(portId) && socketRow(id, portId));
       if (keyboardCardId === id && activePortId) keep.push(activePortId);
       node.footprint = node.footprint.reconcile(patch.ports, keep);
       geometryChanged = true;
     } else node.footprint.append(patch.ports);
     node.ports = patch.ports;
+    if (readablePortsEnabled && (geometryChanged || node.footprint.counts.left > prior.left || node.footprint.counts.right > prior.right)) {
+      pendingFootprints.add(id);
+      scheduleFootprints();
+    }
     syncFootprintRows(node, group);
+    if (geometryChanged) localFraming?.updateCard(node);
     refreshActiveCardDescription();
     if (selectedNode === id) syncPortsControl();
-    return geometryChanged ? incidentEdges.get(id) ?? [] : [];
+    return geometryChanged || priorRailLayout !== overflowSocketLayout(node.footprint)
+      ? incidentEdges.get(id) ?? [] : [];
   }
 
   // Keep the node and each native row in place. Replace only the immutable layout input.
@@ -1814,6 +3210,7 @@ function patchCard(patch: LocalCardPatch, reconcile = false): Iterable<string> {
     shapes.rect.height(height);
     selectionOutlines.get(id)?.height(height - 6);
     localFraming?.updateCard(node);
+    indexRoutingCard(node, progressive);
     syncEdgeCardGeometry(node);
   }
   positionRows(node, (port, y) => {
@@ -1842,6 +3239,7 @@ function patchCard(patch: LocalCardPatch, reconcile = false): Iterable<string> {
 }
 
 function rememberWire(edge: FixtureEdge): void {
+  canvasInput?.bindingChanged(edge);
   if (activeDrags.has(edge.from.nodeId) || activeDrags.has(edge.to.nodeId)) activeCardMovement?.frameWires.add(edge.id);
   edgeById.set(edge.id, edge);
   for (const { nodeId, portId } of [edge.from, edge.to]) {
@@ -1854,6 +3252,7 @@ function rememberWire(edge: FixtureEdge): void {
     ports.set(portId, wires);
     portIncidentEdges.set(nodeId, ports);
   }
+  if (routing) demandDirty = progressiveDemandDirty = true; // Only initial mount or progressive wire insertion calls this.
 }
 
 function indexPortLabels(nodeId: string, ports: FixtureNode['ports']): void {
@@ -1862,15 +3261,18 @@ function indexPortLabels(nodeId: string, ports: FixtureNode['ports']): void {
   portLabels.set(nodeId, labels);
 }
 
-function addCardShape(node: FixtureNode): void {
+function addCardShape(node: FixtureNode, progressive = false): void {
   indexPortLabels(node.id, node.ports);
   const group = makeCard(node);
   cardGroups.set(node.id, group);
-  cardLayer?.add(group);
-  marqueeShape?.moveToTop();
-  localFraming?.updateCard(node);
-  syncEdgeCardGeometry(node);
   if (node.lastSeenAt !== undefined) syncSavedCard(node);
+  if (readablePortsEnabled && progressive && outsideViewport(node.x, node.y, node.width, cardHeight(node))) {
+    cardLayer?.withoutAutoDraw(() => cardLayer?.add(group));
+  } else cardLayer?.add(group);
+  if (marqueeShape?.visible()) marqueeShape.moveToTop();
+  routeFraming?.updateCard(node);
+  indexRoutingCard(node, progressive);
+  syncEdgeCardGeometry(node);
 }
 
 function canForgetCard(node: FixtureNode): boolean {
@@ -1897,7 +3299,10 @@ function syncSavedCard(node: FixtureNode): void {
     node.displayStatus = node.displayQualifier = notFound ? 'Not found in this scan' : 'Unconfirmed / last seen';
     node.tooltip = savedCardExplanation(node);
     group.setAttr('accessibleDescription', node.tooltip);
-    shapes.status.text(node.displayQualifier).visible(true);
+    shapes.status.text(node.displayQualifier);
+    shapes.statusBarWidth = approximateLabelBarWidth(node.displayQualifier, shapes.status.width(), shapes.status.fontSize());
+    shapes.statusTreatment = nodeDetail === 'full' ? 'text' : labelTreatment('status', stage?.scaleX() ?? 1, shapes.statusTreatment, shapes.status.width());
+    shapes.status.visible((nodeDetail === 'full' || shapes.statusTreatment === 'text') && Boolean(node.displayQualifier));
   }
   if (!available) { shapes.bin?.destroy(); delete shapes.bin; return; }
   if (shapes.bin) return;
@@ -1916,6 +3321,7 @@ function syncSavedCard(node: FixtureNode): void {
 }
 
 function removeSceneWire(edge: FixtureEdge, dirty: Set<string>): void {
+  canvasInput?.bindingChanged(edge);
   activeCardMovement?.frameWires.delete(edge.id);
   for (const id of sceneWirePairs?.remove(edge) ?? []) dirty.add(id);
   for (const { nodeId, portId } of [edge.from, edge.to]) {
@@ -1930,17 +3336,41 @@ function removeSceneWire(edge: FixtureEdge, dirty: Set<string>): void {
     activeDrags.get(nodeId)?.deferredEdgeIds.delete(edge.id);
   }
   laneReservations.remove(edge.id); // Also drops any drag-origin reservation before an ID can be reused.
+  routing?.removeWire(edge.id);
+  pendingFanUpdates.delete(edge.id);
+  fanBlockerUpdates.delete(edge.id);
+  progressiveRoutes.delete(edge.id);
+  preparedRoutes.delete(edge.id);
+  urgentRoutes.delete(edge.id);
+  provisionalInk.delete(edge.id);
+  reuseRouteTracks.delete(edge.id);
+  styleJob?.prepared.delete(edge.id);
+  styleJob?.revisit.delete(edge.id);
+  if (routing) { demandDirty = true; scheduleRouting(); }
   wireGeometry.delete(edge.id);
+  wirePicking?.remove(edge.id);
   edgeById.delete(edge.id);
   wireShapes.get(edge.id)?.destroy();
   wireShapes.delete(edge.id);
-  localFraming?.removeRoute(edge.id);
+  routeFraming?.removeRoute(edge.id);
 }
 
-function removeSceneCard(id: string): void {
+function removeSceneCard(id: string, onRemoveWire?: (edge: FixtureEdge) => void): void {
   if (activeDrags.has(id) || canvasInput?.ownsCard(id)) cancelCanvasInput();
-  if (replayableMovement?.record.after.some(position => position.id === id)) invalidateCardMovement();
-  socketGesture.cancel();
+  if (routing) {
+    const dirty = new Set<string>();
+    for (const edgeId of incidentEdges.get(id) ?? []) {
+      const edge = edgeById.get(edgeId)!;
+      removeSceneWire(edge, dirty);
+      onRemoveWire?.(edge);
+    }
+    for (const edgeId of sceneWirePairs?.update(dirty, nodeById) ?? []) dirty.add(edgeId);
+    settleSceneWires(dirty);
+    if (trace.target && ('edgeId' in trace.target ? !edgeById.has(trace.target.edgeId) : trace.target.port.nodeId === id)) setTrace(undefined);
+    if (onRemoveWire) wireLayer?.batchDraw();
+  }
+  if (moveUndo()?.record.after.some(position => position.id === id)) invalidateCardMovement();
+  restoredWindows.delete(id);
   if (selectedNode === id) setSelection({});
   if (hoveredCardId === id) hoveredCardId = undefined;
   cardGroups.get(id)?.destroy();
@@ -1956,11 +3386,20 @@ function removeSceneCard(id: string): void {
   nodeById.delete(id);
   nodes = nodes.filter(node => node.id !== id);
   rememberedOccupancy?.remove(id);
-  localFraming?.removeCard(id);
+  pendingFootprints.delete(id);
+  rememberFootprintBlockers(id);
+  routeFraming?.removeCard(id);
+  if (routing) {
+    const dirty = new Set<string>();
+    routing.removeCard(id, dirty);
+    if (orderedFansEnabled) for (const wire of dirty) fanBlockerUpdates.add(wire);
+    queueRoutes(dirty);
+  }
   if (rememberedState) edgeNavigation?.removeCard(id); else syncEdgeCardGeometry();
 }
 
-function settleSceneWires(ids: Iterable<string>): void {
+function settleSceneWires(ids: Iterable<string>, progressive = false): void {
+  if (routing) { if (queueRoutes(ids, true, false, progressive)) wireLayer?.batchDraw(); return; }
   const settle: FixtureEdge[] = [];
   const affected: FixtureEdge[] = [];
   for (const id of ids) {
@@ -1975,6 +3414,7 @@ function settleSceneWires(ids: Iterable<string>): void {
   }
   if (settle.length) laneReservations.settle(settle, nodeById);
   for (const edge of affected) updateWireGeometry(edge);
+  flushTraceGeometry();
 }
 
 function occupiedCards(excludeDragOriginOf?: string): FixtureNode[] {
@@ -1992,56 +3432,36 @@ function occupiedCards(excludeDragOriginOf?: string): FixtureNode[] {
   return occupied;
 }
 
-function resizeCardPorts({ nodeId }: ChooserContext, mode: 'expand' | 'compact'): string {
-  if (!canUseCanvasInput() || canvasGestureBusy()) return '';
+function resizeCardPorts({ nodeId }: ChooserContext, mode: FootprintMode): string {
+  if (footprintBusy()) return '';
   finishPortWheel();
   const node = nodeById.get(nodeId);
   const group = cardGroups.get(nodeId);
   const shapes = cardShapes.get(nodeId);
   const oldFootprint = node?.footprint;
-  const keepVisible = trace.target && 'port' in trace.target && trace.target.port.nodeId === nodeId
-    ? [trace.target.port.portId] : [...(trace.ports.get(nodeId) ?? [])];
-  if (activePortId && keyboardCardId === nodeId) keepVisible.unshift(activePortId);
-  const proposed = oldFootprint?.resize(mode, keepVisible);
-  if (!node || !group || !shapes || !oldFootprint || !proposed) return '';
-  if (mode === 'expand') {
-    const occupied = occupiedCards(nodeId);
-    const current = { ...node, x: group.x(), y: group.y() };
-    const drag = activeDrags.get(nodeId);
-    if (!canExpandFootprint(current, proposed, occupied) || pendingAnchorOverlaps?.(current, proposed.height) ||
-      (drag && (!canExpandFootprint({ ...node, ...drag.origin }, proposed, occupied) ||
-        pendingAnchorOverlaps?.({ ...node, ...drag.origin }, proposed.height)))) {
+  if (!node || !group || !shapes || !oldFootprint) return '';
+  let proposed: CardFootprint | undefined;
+  if (readablePortsEnabled) {
+    if (node.logicalKey) getFootprintPreferences().set(node.logicalKey, mode, oldFootprint.compactBaseline);
+    pendingFootprints.delete(nodeId);
+    if (rememberedState?.loading) {
+      pendingFootprints.add(nodeId);
+      return 'Port sizing will apply after saved positions are checked.';
+    }
+    const { next, blockers } = footprintDecision(node, mode);
+    rememberFootprintBlockers(nodeId, blockers);
+    proposed = next;
+  } else {
+    proposed = mode === 'auto' ? undefined : oldFootprint.resize(mode, inspectedPorts(node));
+    if (proposed && mode === 'expand' && (!canExpandFootprint(node, proposed, occupiedCards(nodeId)) || pendingAnchorOverlaps?.(node, proposed.height))) {
       return 'Not enough room to expand. Move this card away from its neighbours and try again.';
     }
   }
-
-  node.footprint = proposed;
-  shapes.rect.height(proposed.height);
-  selectionOutlines.get(nodeId)?.height(proposed.height - 6);
-  syncFootprintRows(node, group);
-  localFraming?.updateCard(node);
-  syncEdgeCardGeometry(node);
-  const incident = incidentEdges.get(nodeId) ?? [];
-  const affected = new Set([...incident, ...(sceneWirePairs?.update(incident, nodeById) ?? [])]);
-  const settle: FixtureEdge[] = [];
-  for (const id of affected) {
-    const edge = edgeById.get(id)!;
-    const sourceDrag = activeDrags.get(edge.from.nodeId);
-    const targetDrag = activeDrags.get(edge.to.nodeId);
-    if (sourceDrag || targetDrag) {
-      sourceDrag?.deferredEdgeIds.add(id);
-      targetDrag?.deferredEdgeIds.add(id);
-      delete edge.routeOffset;
-      delete edge.routeOffsetFamily;
-    } else settle.push(edge);
-  }
-  if (settle.length) laneReservations.settle(settle, nodeById);
-  for (const id of affected) updateWireGeometry(edgeById.get(id)!);
-  if (affected.size) wireLayer?.batchDraw();
-  cardLayer?.batchDraw();
-  localFraming?.bounds();
-  refreshActiveCardDescription();
-  syncPortsControl();
+  const dirty = new Set<string>();
+  const changed = proposed && applyFootprint(node, proposed, dirty);
+  if (changed) finishFootprints(dirty);
+  if (mode === 'auto') return 'Automatic port sizing restored.';
+  if (readablePortsEnabled && (footprintBlockers.has(nodeId) || !changed)) return `${mode === 'expand' ? 'Expand' : 'Compact'} preference saved.`;
   return mode === 'expand' ? 'Ports expanded.' : 'Ports compacted.';
 }
 
@@ -2050,8 +3470,7 @@ function syncPortsControl(): void {
   const card = selectedNode ? nodeById.get(selectedNode) : undefined;
   const footprint = card?.footprint;
   const overflow = footprint ? footprint.overflowCount('left') + footprint.overflowCount('right') : 0;
-  const bindings = card ? incidentEdges.get(card.id)?.size : 0;
-  portsControl.hidden = !footprint || !(bindings || footprint.canCompact || overflow || card?.lastSeenAt !== undefined);
+  portsControl.hidden = !card;
   portsControl.textContent = overflow ? `Ports and bindings (+${overflow})` : 'Ports and bindings';
   if (card) portsControl.setAttribute('aria-label', `${card.name}: Ports and bindings${overflow ? `, ${overflow} hidden ${overflow === 1 ? 'port' : 'ports'}` : ''}`);
   let hasPages = false;
@@ -2067,15 +3486,20 @@ function syncPortsControl(): void {
   if (pageControls) pageControls.hidden = !hasPages;
 }
 
-function openBindingChooser(context: ChooserContext): void {
+function openBindingChooser(context: ChooserContext, focus = false): void {
   if (!canUseCanvasInput() || canvasGestureBusy()) return;
   finishPortWheel();
-  if (context.side && selectedNode !== context.nodeId) setSelection({ nodeId: context.nodeId, trace: trace.target });
-  bindingChooser?.open(context);
+  bindingChooser?.choose(context, focus);
+}
+
+function openBindingInspector(context: ChooserContext, focus = false): void {
+  if (!canUseCanvasInput() || canvasGestureBusy()) return;
+  finishPortWheel();
+  bindingChooser?.inspect(context, focus);
 }
 
 function focusPortsStage(nodeId?: string): void {
-  if (!nodeId) return;
+  if (!nodeId || !cardGroups.has(nodeId)) { focusCanvasFromPointer(); return; }
   // Restoring DOM focus must not replace the exact binding selection.
   restoreCardFocus = nodeId;
   stageHost.focus({ preventScroll: true });
@@ -2092,7 +3516,7 @@ function installBindingChooser(host: HTMLElement): void {
   portsControl.className = 'canvas-ports-control';
   portsControl.setAttribute('aria-haspopup', 'dialog');
   portsControl.setAttribute('aria-controls', 'topology-binding-chooser');
-  portsControl.addEventListener('click', () => { if (selectedNode) openBindingChooser({ nodeId: selectedNode }); });
+  portsControl.addEventListener('click', () => { if (selectedNode) openBindingInspector({ nodeId: selectedNode }, true); });
   host.append(portsControl);
   pageControls = document.createElement('div');
   pageControls.className = 'canvas-port-page-controls';
@@ -2111,55 +3535,122 @@ function installBindingChooser(host: HTMLElement): void {
   host.append(pageControls);
   syncPortsControl();
   bindingChooser = new BindingChooser(host, {
-    read(context) {
-      const { nodeId, side, direction, role } = context;
+    read(context, temporary) {
+      const { nodeId, side, direction, role, overlap, binding } = context;
+      const emptyControls = { overflowBySide: { left: 0, right: 0 }, canExpand: false, canCompact: false };
+      if (overlap) {
+        // The press/release hit set is already filtered. On refresh only
+        // revalidate captured identities, not visibility or route geometry.
+        const wires = [...overlap].flatMap(([id, identity]) => {
+          const edge = currentBinding(edgeById, id, identity);
+          return edge ? [edge] : [];
+        });
+        if (!wires.length) return;
+        return { name: 'Choose an exact binding', choices: bindingChoices(undefined, wires, nodeById), ...emptyControls };
+      }
       const node = nodeById.get(nodeId);
-      if (!node?.footprint) return;
-      const wires = [...(incidentEdges.get(nodeId) ?? [])].map(id => edgeById.get(id)!).filter(Boolean);
+      if (!node) return;
+      if (binding) {
+        const edge = currentBinding(edgeById, binding.id, binding.identity);
+        if (!edge || !nodeById.has(edge.from.nodeId) || !nodeById.has(edge.to.nodeId)) return;
+        return { name: node.name, choices: bindingChoices(undefined, [edge], nodeById), ...emptyControls };
+      }
+      const wires = [...(incidentEdges.get(nodeId) ?? [])].flatMap(id => {
+        const edge = edgeById.get(id);
+        return edge ? [edge] : [];
+      });
       const choices = bindingChoices(node, wires, nodeById, context);
-       return { name: node.name, choices, ...(side ? {
-        overflowPorts: node.footprint.overflowCount(side, direction, role),
-        overflowDirections: { above: node.footprint.overflowCount(side, 'above'), below: node.footprint.overflowCount(side, 'below') },
-        overflowRoles: { alias: node.footprint.overflowCount(side, direction, 'alias'), local: node.footprint.overflowCount(side, direction, 'local') }
+      const footprint = node.footprint;
+      if (!footprint) return { name: node.name, choices, ...emptyControls };
+      if (temporary && !choices.length) return;
+      return { name: node.name, choices, ...(side ? {
+        overflowPorts: footprint.overflowCount(side, direction, role),
+        overflowDirections: { above: footprint.overflowCount(side, 'above'), below: footprint.overflowCount(side, 'below') },
+        overflowRoles: { alias: footprint.overflowCount(side, direction, 'alias'), local: footprint.overflowCount(side, direction, 'local') }
       } : {}),
-        overflowBySide: { left: node.footprint.overflowCount('left'), right: node.footprint.overflowCount('right') },
-        canExpand: node.footprint.canExpand, canCompact: node.footprint.canCompact,
-        ...(node.lastSeenAt === undefined ? {} : { savedMap: {
+        overflowBySide: { left: footprint.overflowCount('left'), right: footprint.overflowCount('right') },
+        canExpand: !temporary && footprint.canExpand, canCompact: !temporary && footprint.canCompact,
+        ...(!temporary && readablePortsEnabled ? { footprintMode: footprintModeFor(node),
+          ...(footprintBlockers.has(nodeId) ? { footprintConstraint: 'More ports will fit when there is room below this card. Hidden ports are available here.' } : {}) } : {}),
+        ...(temporary || node.lastSeenAt === undefined ? {} : { savedMap: {
           canRemove: canForgetCard(node), detail: savedCardExplanation(node)
         } }) };
     },
     resize: resizeCardPorts,
     forget(context) { const node = nodeById.get(context.nodeId); if (node) requestForget?.(node); },
-    select(context, edgeId) {
-      const node = nodeById.get(context.nodeId);
-      const edge = edgeById.get(edgeId);
-      if (!node?.footprint || !edge) return;
-      const ports = [edge.from, edge.to].filter(point => bindingEndpointMatches(node, point, context));
-      if (!ports.length) return;
-      const moved = ports.flatMap(({ portId }) => node.footprint!.reveal(portId));
-      if (moved.length) updatePortWindows(new Map([[node.id, moved]]), false);
-      setSelection({ nodeId: node.id, trace: { edgeId } });
-      keyboardPortSide = context.side ?? node.footprint.attachment(ports[0]!.portId)?.side;
-      activePortId = ports.find(({ portId }) => socketRow(node.id, portId))?.portId;
+    isTraced({ id, identity }) {
+      const target = trace.target;
+      return !!(target && 'edgeId' in target && target.edgeId === id && currentBinding(edgeById, id, identity));
     },
-    restoreFocus: ({ nodeId }) => focusPortsStage(nodeId)
+    previewOverlap(choices) {
+      overlapTrace = choices ? traceWireSet(choices.map(({ id }) => id), edgeById) : undefined;
+      applyTracePaint();
+    },
+    select(context, { id: edgeId, identity }, temporary) {
+      if (!canUseCanvasInput() || canvasGestureBusy() || canvasInput?.hasPress()) return false;
+      const node = nodeById.get(context.nodeId);
+      const edge = currentBinding(edgeById, edgeId, identity);
+      if (!edge) return false;
+      if (context.overlap) {
+        if (context.overlap.get(edgeId) !== identity) return false;
+        // Unlike a rail choice this is inspection, not a port-window reveal.
+        setTrace({ edgeId, preservePortWindows: true });
+        return true;
+      }
+      if (!node) return false;
+      const ports = [edge.from, edge.to].filter(point => bindingEndpointMatches(node, point, context));
+      if (!ports.length) return false;
+      const beforeLayout = node.footprint ? overflowSocketLayout(node.footprint) : '';
+      const moved = ports.flatMap(({ portId }) => node.footprint?.reveal(portId) ?? []);
+      if (moved.length) updatePortWindows(new Map([[node.id, portsNeedingWindowGeometry(node, moved, beforeLayout)]]), false);
+      if (temporary) {
+        // Overflow choices keep keyboard access to the newly revealed port;
+        // neither this focus nor tracing mutates the move selection set.
+        setSelection({ nodeId: node.id, trace: { edgeId } }, 'keyboard');
+        keyboardPortSide = context.side ?? node.footprint?.attachment(ports[0]!.portId)?.side;
+        activePortId = ports.find(({ portId }) => socketRow(node.id, portId))?.portId;
+        refreshActiveCardDescription();
+      } else setTrace({ edgeId });
+      return true;
+    },
+    restoreFocus: previous => {
+      if (previous && previous !== stageHost && previous.isConnected && !previous.hidden) previous.focus({ preventScroll: true });
+      else if (keyboardCardId) focusPortsStage(keyboardCardId);
+      else focusCanvasFromPointer();
+    }
   });
 }
 
-function localSceneChanges(newWires: Set<string>, changedGeometryWires: Set<string>) {
+function refreshBindingDetails(cards: ReadonlySet<string>, wires: ReadonlySet<string>): void {
+  const edgeAffected = (id: string) => {
+    if (wires.has(id)) return true;
+    const edge = edgeById.get(id);
+    return !!edge && (cards.has(edge.from.nodeId) || cards.has(edge.to.nodeId));
+  };
+  bindingChooser?.refreshIf(({ nodeId, binding, overlap }) => {
+    if (cards.has(nodeId)) return true;
+    if (binding) return edgeAffected(binding.id);
+    for (const id of overlap?.keys() ?? incidentEdges.get(nodeId) ?? []) if (edgeAffected(id)) return true;
+    return false;
+  });
+}
+
+function localSceneChanges(newWires: Set<string>, changedGeometryWires: Set<string>, changedCards?: Set<string>) {
   return {
     nodes: nodeById,
     occupiedNodes: () => occupiedCards(),
     patchCard(card: LocalCardPatch) {
+      changedCards?.add(card.id);
       const incident = [...patchCard(card)];
       for (const edgeId of incident) changedGeometryWires.add(edgeId);
       return incident;
     },
     addCard(node: FixtureNode) {
+      changedCards?.add(node.id);
       restoreLateCard?.(node);
       nodes.push(node);
       nodeById.set(node.id, node);
-      addCardShape(node);
+      addCardShape(node, true);
     },
     addWire(edge: FixtureEdge) {
       edges.push(edge);
@@ -2182,15 +3673,16 @@ function drainPendingPlacement(projection: LocalEnrichmentProjection): boolean {
   return more;
 }
 
-function arrangeScene(makePositions: (
-  current: ReadonlyMap<string, Point>, pinned: ReadonlySet<string>, footprints: ReadonlyMap<string, { width: number; height: number }>
-) => ReadonlyMap<string, Point>): boolean {
-  if (pageDisposed || !stage || !localFraming || canvasGestureBusy()) return false;
-  const current = new Map(nodes.map(({ id, x, y }) => [id, { x, y }]));
-  const footprints = new Map(nodes.map(node => [node.id, { width: node.width, height: cardHeight(node) }]));
+interface SceneArrangement {
+  positions: ReadonlyMap<string, Point>;
+  sizes: ReadonlyMap<string, CardFootprint>;
+}
+
+function arrangeScene({ positions, sizes }: SceneArrangement, saved = false, restoring = false): boolean {
+  if (pageDisposed || !stage || !localFraming || (!saved && canvasGestureBusy())) return false;
   const affected = new Set<string>();
   let moved = false;
-  for (const [id, point] of makePositions(current, pinnedCardIds, footprints)) {
+  for (const [id, point] of positions) {
     const node = nodeById.get(id);
     const group = cardGroups.get(id);
     if (!node || !group || pinnedCardIds.has(id) || !arrangePositionChanged(node, point)) continue;
@@ -2198,25 +3690,43 @@ function arrangeScene(makePositions: (
     node.y = point.y;
     group.position(point);
     localFraming.updateCard(node);
-    if (rememberedState) syncEdgeCardGeometry(node);
-    saveCardPosition(node, true);
+    if (rememberedOccupancy) syncEdgeCardGeometry(node);
+    indexRoutingCard(node);
+    if (!saved) saveCardPosition(node, true);
     moved = true;
     for (const edgeId of incidentEdges.get(id) ?? []) affected.add(edgeId);
   }
-  if (affected.size) {
-    const changed = [...affected].map(id => edgeById.get(id)!);
-    laneReservations.settle(changed, nodeById);
-    for (const edge of changed) updateWireGeometry(edge);
+  if (sizes.size) {
+    for (const [id, size] of sizes) {
+      const node = nodeById.get(id);
+      if (node) {
+        restoredWindows.delete(id);
+        applyFootprint(node, size, affected);
+      }
+    }
+    if (restoring) for (const id of sizes.keys()) {
+      const node = nodeById.get(id)!;
+      const room = restoredWindowRoom(node);
+      restoredWindows.set(id, { mode: footprintModeFor(node), ports: node.ports, height: viewportHeight,
+        room: room?.height, blockers: [...room?.blockers ?? []].sort() });
+      rememberFootprintBlockers(id, room?.blockers);
+    }
+    finishFootprints(affected);
+  } else if (affected.size) {
+    settleSceneWires(affected);
     wireLayer?.batchDraw();
   }
-  if (moved) {
-    invalidateCardMovement();
+  if (moved || (saved && sizes.size)) {
+    if (!saved) invalidateCardMovement();
     if (!rememberedState) syncEdgeCardGeometry();
-    rememberedState?.operatorSettled();
-    localFraming.bounds();
-    cardLayer?.batchDraw();
+    if (!saved) rememberedState?.operatorSettled();
+    if (!sizes.size) { localFraming.bounds(); cardLayer?.batchDraw(); }
   }
-  if (moved) sessionLayoutWriter?.schedule();
+  if (moved && !saved) sessionLayoutWriter?.schedule();
+  for (const id of footprintBlockers.keys()) pendingFootprints.add(id);
+  scheduleFootprints();
+  bindingChooser?.refresh();
+  if (routing) { arrangeDemandPending = true; scheduleRouting(); }
   return true;
 }
 
@@ -2226,7 +3736,8 @@ function applyEnrichment(changes: RemoteEnrichmentBatch<LocalGraph>, projection:
   const dirtyWires = new Set<string>();
   const newWires = new Set<string>();
   const changedGeometryWires = new Set<string>();
-  const scene = localSceneChanges(newWires, changedGeometryWires);
+  const changedCards = new Set<string>();
+  const scene = localSceneChanges(newWires, changedGeometryWires, changedCards);
   // Keep accepted order for first insertion, but compute each dirty route and reduce extents once.
   const before = localFraming.revision;
   if (changes.localSnapshot) {
@@ -2236,9 +3747,10 @@ function applyEnrichment(changes: RemoteEnrichmentBatch<LocalGraph>, projection:
   for (const result of changes.results) {
     for (const id of projection.apply(result, scene)) dirtyWires.add(id);
   }
+  if (newWires.size && wireVisibility === 'selected') syncWirePresentation();
   for (const id of dirtyWires) {
     const edge = edgeById.get(id)!;
-    updateWireGeometry(edge);
+    if (!routing) updateWireGeometry(edge);
     if (newWires.has(id)) wireLayer?.add(makeWire(edge));
   }
   if (newWires.size) {
@@ -2251,31 +3763,33 @@ function applyEnrichment(changes: RemoteEnrichmentBatch<LocalGraph>, projection:
     })) setTrace(target);
   }
   const eligibleForSettlement = new Set([...newWires, ...dirtyWires, ...changedGeometryWires]);
-  const deferred = new Set<string>();
-  for (const id of eligibleForSettlement) {
-    const edge = edgeById.get(id);
-    if (!edge) continue;
-    const sourceDrag = activeDrags.get(edge.from.nodeId);
-    const targetDrag = activeDrags.get(edge.to.nodeId);
-    if (sourceDrag || targetDrag) {
-      deferred.add(id);
-      sourceDrag?.deferredEdgeIds.add(id);
-      targetDrag?.deferredEdgeIds.add(id);
+  if (routing) { if (queueRoutes(eligibleForSettlement, true, false, true)) wireLayer?.batchDraw(); }
+  else {
+    const deferred = new Set<string>();
+    for (const id of eligibleForSettlement) {
+      const edge = edgeById.get(id);
+      if (!edge) continue;
+      const sourceDrag = activeDrags.get(edge.from.nodeId);
+      const targetDrag = activeDrags.get(edge.to.nodeId);
+      if (sourceDrag || targetDrag) {
+        deferred.add(id);
+        sourceDrag?.deferredEdgeIds.add(id);
+        targetDrag?.deferredEdgeIds.add(id);
+      }
     }
-  }
-  if (eligibleForSettlement.size > deferred.size) {
-    const settlementEdges = [...eligibleForSettlement].filter((id) => !deferred.has(id)).map((id) => edgeById.get(id)!).filter(Boolean);
-    const settlement = laneReservations.settle(settlementEdges, nodeById);
-    for (const edge of settlementEdges) {
-      updateWireGeometry(edge);
+    if (eligibleForSettlement.size > deferred.size) {
+      const settlementEdges = [...eligibleForSettlement].filter((id) => !deferred.has(id)).map((id) => edgeById.get(id)!).filter(Boolean);
+      const settlement = laneReservations.settle(settlementEdges, nodeById);
+      for (const edge of settlementEdges) updateWireGeometry(edge);
+      void settlement.bucketCount;
+      void settlement.candidateCount;
     }
-    void settlement.bucketCount;
-    void settlement.candidateCount;
   }
   if (localFraming.revision !== before) localFraming.bounds();
-  bindingChooser?.refresh();
+  refreshBindingDetails(changedCards, eligibleForSettlement);
   if (summary) summary.textContent = projection.summary(changes);
   if (dirtyWires.size) wireLayer?.batchDraw();
+  flushTraceGeometry();
   if (changes.localSnapshot || changes.discoveries.length || changes.results.length || changes.finish) cardLayer?.batchDraw();
   if (nodes.length && failure && !failure.classList.contains('is-visually-hidden')) failure.hidden = true;
 }
@@ -2304,10 +3818,12 @@ function setSelection(next: Selection, source: 'keyboard' | 'pointer' = 'pointer
   }
   if (hadKeyboardCard && !next.nodeId) refreshActiveCardDescription();
   if (trace.target !== next.trace) setTrace(next.trace);
+  else if (wireVisibility === 'selected') syncWirePresentation();
 }
 
 function describeTrace(): string {
-  const { target, edgeIds, kinds } = trace;
+  const { target, edgeIds, kinds } = paintedTrace;
+  if (overlapTrace) return `Overlapping wire targets: ${edgeIds.size} ${edgeIds.size === 1 ? 'binding' : 'bindings'} highlighted.`;
   if (!target) return '';
   if ('port' in target) {
     const label = portLabels.get(target.port.nodeId)?.get(target.port.portId) ?? target.label;
@@ -2327,21 +3843,35 @@ function describeTrace(): string {
   return `${kind} selected: ${describe(edge.from)} to ${describe(edge.to)}${edge.bindingAlias ? ` via ${edge.bindingAlias}` : ''}.${edge.historical ? ' Last-known connection, not confirmed in this scan.' : ''}`;
 }
 
+function tracePort(port: SocketId, label: string): void {
+  setTrace({ port, label });
+  if (bindingChooser?.inspecting) {
+    openBindingInspector({ nodeId: port.nodeId });
+    bindingChooser.clearBindingHighlight();
+  }
+}
+
 function setTrace(target?: TraceTarget): void {
-  const next = traceConnections(target, edgeById, portIncidentEdges);
-  const changed = traceChanges(trace, next);
-  const hadTrace = !!trace.target;
-  trace = next;
+  trace = traceConnections(target, edgeById, portIncidentEdges);
+  if (!overlapTrace) applyTracePaint();
+  syncWirePresentation();
+}
+
+function applyTracePaint(): void {
+  const next = overlapTrace ?? trace;
+  const changed = traceChanges(paintedTrace, next);
+  const hadTrace = !!traceDescription;
+  paintedTrace = next;
   const railIds = new Set<string>();
   let cardsChanged = false;
   for (const { nodeId, portId } of changed.sockets) {
     const row = socketRow(nodeId, portId);
     if (row) {
-      if (setSocketSelection(row.socket, trace.ports.get(nodeId)?.has(portId) ?? false)) cardsChanged = true;
+      if (setSocketSelection(row.socket, next.ports.get(nodeId)?.has(portId) ?? false)) cardsChanged = true;
     } else if (overflowRails.has(nodeId)) railIds.add(nodeId);
   }
   for (const id of railIds) if (paintRailSelection(nodeById.get(id)!)) cardsChanged = true;
-  if (changed.wiresChanged) wireLayer?.batchDrawScene();
+  if (changed.wiresChanged) traceLayer?.batchDrawScene();
   if (cardsChanged) cardLayer?.batchDrawScene();
   traceDescription = describeTrace();
   if (traceDescription) setCardAccessibleMessage(traceDescription);
@@ -2353,7 +3883,12 @@ const positiveViewport = ({ width, height }: DrawableViewport) => Number.isFinit
 const clampCameraScale = (scale: number) => Math.max(localMode ? SESSION_LAYOUT_MIN_SCALE : 0.04, Math.min(1.6, scale));
 
 function centerCamera(preferred?: NonNullable<ReturnType<typeof graphBounds>>): boolean {
-  const bounds = preferred ?? (localFraming ? localFraming.bounds() : authoredWorldBounds);
+  const rendered = routeFraming?.bounds();
+  const authored = authoredWorldBounds;
+  const bounds = preferred ?? (!localMode && authored && rendered ? {
+    left: Math.min(authored.left, rendered.left), top: Math.min(authored.top, rendered.top),
+    right: Math.max(authored.right, rendered.right), bottom: Math.max(authored.bottom, rendered.bottom)
+  } : rendered ?? authored);
   if (!stage || !bounds || (localMode && !viewportDrawable)) return false;
   const graphLeft = bounds.left;
   const graphTop = bounds.top;
@@ -2365,6 +3900,7 @@ function centerCamera(preferred?: NonNullable<ReturnType<typeof graphBounds>>): 
   stage.position({ x: Math.round((viewportWidth - graphWidth * scale) / 2 - graphLeft * scale), y: Math.round((viewportHeight - graphHeight * scale) / 2 - graphTop * scale) });
   stage.batchDraw();
   syncEdgeCamera();
+  scheduleFootprints();
   return true;
 }
 
@@ -2377,6 +3913,7 @@ function setZoom(nextScale: number, anchor = { x: viewportWidth / 2, y: viewport
   stage.position({ x: anchor.x - world.x * scale, y: anchor.y - world.y * scale });
   stage.batchDraw();
   syncEdgeCamera();
+  scheduleViewPaint();
   return changed;
 }
 
@@ -2400,8 +3937,13 @@ function applyCameraAction(action: 'reset' | number, anchor?: Point): boolean {
 }
 
 function updateViewport(rect: DrawableViewport): void {
+  if (layoutLease) {
+    if (rect.width === viewportWidth && rect.height === viewportHeight && viewportDrawable) delete layoutLease.viewport;
+    else layoutLease.viewport = rect;
+    return;
+  }
   if (!stage) return;
-  if (!positiveViewport(rect) || (!activeCardMovement && (rect.width !== viewportWidth || rect.height !== viewportHeight))) cancelCanvasInput();
+  if (!positiveViewport(rect) || (!localMode && !activeCardMovement && (rect.width !== viewportWidth || rect.height !== viewportHeight))) cancelCanvasInput();
   if (!positiveViewport(rect)) { viewportDrawable = false; return; }
   const initial = viewportWidth === 0 || viewportHeight === 0;
   const dx = (rect.width - viewportWidth) / 2;
@@ -2437,6 +3979,11 @@ function updateViewport(rect: DrawableViewport): void {
   }
   stage.batchDraw();
   syncEdgeCamera();
+  resumeFootprintWork();
+}
+
+function syncViewport(rect: DrawableViewport): void {
+  if (layoutLease || !routing || !localMode || !viewportDrawable || rect.width !== viewportWidth || rect.height !== viewportHeight) updateViewport(rect);
 }
 
 function initialize(): boolean {
@@ -2451,7 +3998,20 @@ function initialize(): boolean {
   let unobserveSelection: (() => void) | undefined;
   let unbindMoveUndo: (() => void) | undefined;
   try {
-    stage = new Konva.Stage({ container: stageHost, width: 1, height: 1, draggable: true });
+    // Setting width and height on a populated stage synchronously redraws all
+    // layers twice before the restored camera is applied. Size empty buffers.
+    const initialSize = rememberedState && stageHost.getBoundingClientRect();
+    const camera = initialSessionCamera;
+    const restored = camera && initialSize && positiveViewport(initialSize) && sessionCameraPosition(camera, initialSize);
+    stage = new Konva.Stage({ container: stageHost, width: initialSize?.width || 1, height: initialSize?.height || 1, draggable: true,
+      ...(camera && restored ? { ...restored, scaleX: camera.scale, scaleY: camera.scale } : {}) });
+    // Invalidate synchronously, including native stage drags and direct Konva
+    // navigation. Both scene and hit traversals read the same padded window.
+    paintWindow = undefined;
+    stage.on('xChange yChange scaleXChange scaleYChange widthChange heightChange rotationChange skewXChange skewYChange offsetXChange offsetYChange', () => {
+      paintWindow = undefined;
+      visiblePromotionDue = true;
+    });
     edgeNavigation = new EdgeNavigation({
       container: host,
       enabled: query.get('testEdgeNavigation') !== 'off',
@@ -2467,21 +4027,28 @@ function initialize(): boolean {
       }
     });
     stageHost.addEventListener('pointerleave', () => { if (stage) stage.container().style.cursor = ''; });
-    wireLayer = new TopologyLayer('wires');
-    cardLayer = new TopologyLayer('cards');
-    stage.add(wireLayer, cardLayer);
+    wireLayer = new TopologyLayer('wires', !!routing);
+    traceLayer = new TopologyLayer('trace-ink', !!routing);
+    traceLayer.listening(false);
+    cardLayer = new TopologyLayer('cards', !!routing && localMode);
+    stage.add(wireLayer, traceLayer, cardLayer);
+    if (routing) queueRoutes(edges.map(({ id }) => id), false, false, true);
     for (const edge of edges) {
-      updateWireGeometry(edge);
+      if (!routing) updateWireGeometry(edge);
       const shape = makeWire(edge);
       wireLayer.add(shape);
     }
     // Render only selected scenes on top; the original wire children alone
     // render into the hit canvas, at their original relative insertion order.
     tracePaint = new Konva.Shape({ name: 'connection-selection-paint', listening: false, sceneFunc(context) {
-      for (const id of trace.edgeIds) paintWire(context, edgeById.get(id)!, true);
+      for (const id of paintedTrace.edgeIds) {
+        const edge = edgeById.get(id);
+        if (edge) paintWire(context, edge, true);
+      }
     } });
-    wireLayer.add(tracePaint);
+    traceLayer.add(tracePaint);
     for (const node of nodes) addCardShape(node);
+    syncWirePresentation();
     marqueeShape = createMarquee({ left: 0, top: 0, right: 0, bottom: 0 }, { stroke: colors.membership, fill: colors.marquee });
     marqueeShape.hide();
     cardLayer.add(marqueeShape);
@@ -2490,28 +4057,24 @@ function initialize(): boolean {
     const moveStatus = document.querySelector<HTMLElement>('[data-move-status]');
     let undoPresentation: ReturnType<typeof bindMoveUndo> | undefined;
     const undo = () => {
-      const movement = replayableMovement;
-      if (!movement) return false;
-      const returnFocus = undoButton && document.activeElement === undoButton;
-      if (!replayCardMovement(movement.record)) {
-        // A drag or modal is transient; an out-of-date scene is not. Never
-        // clear the previous move just because its members are being previewed.
-        if (!canvasGestureBusy() && !matchesMovementAfter(movement)) invalidateCardMovement();
-        return false;
-      }
-      if (returnFocus) focusCanvasFromPointer();
-      undoPresentation?.undone();
-      return true;
+      const record = layoutUndo;
+      if (!record || !canUseCanvasInput() || !viewportDrawable || canvasInput?.hasPress() || canvasGestureBusy() || rememberedState?.conflicted) return false;
+      const done = () => undoPresentation?.undone(record.kind);
+      if (record.kind === 'arrange') return undoArrangement(record, done);
+      if (!matchesMovementAfter(record)) { announceLayoutUndo?.('Cannot undo move: the affected cards changed.'); return false; }
+      return replayCardMovement(record.record, done);
     };
     if (undoButton && moveStatus) {
       const presentation = undoPresentation = bindMoveUndo(undoButton, moveStatus, undo);
-      refreshMoveUndo = () => presentation.render(replayableMovement?.record.after.length ?? 0, previewFrozen);
+      announceLayoutUndo = presentation.announce;
+      refreshMoveUndo = () => presentation.render(layoutUndo?.members.length ?? 0,
+        previewFrozen || !!layoutLease || rememberedState?.conflicted === true, layoutUndo?.kind);
       refreshMoveUndo();
       const stop = observeCardMovement(record => {
         refreshMoveUndo?.();
         presentation.moved(record.after.length);
       });
-      unbindMoveUndo = () => { stop(); refreshMoveUndo = undefined; presentation.dispose(); };
+      unbindMoveUndo = () => { stop(); refreshMoveUndo = undefined; announceLayoutUndo = undefined; presentation.dispose(); };
     }
     const toolbar = findSelectionToolbarElements();
     let currentTool = moveSelection.tool;
@@ -2541,13 +4104,9 @@ function initialize(): boolean {
       }
       if (toolbar) renderSelectionToolbar(toolbar, snapshot);
       syncSelectionInk();
+      syncWirePresentation();
     });
-    if (localMode) installBindingChooser(host);
-    stage.on('click tap', (event: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => {
-      if (event.target === stage && canvasInput?.allowsClick(event.evt) && ((event.evt as MouseEvent).button ?? 0) === 0) {
-        setSelection({});
-      }
-    });
+    installBindingChooser(host);
     stage.on('wheel', (event) => {
       event.evt.preventDefault();
       const pointer = stage?.getPointerPosition();
@@ -2556,12 +4115,7 @@ function initialize(): boolean {
       if (!event.evt.ctrlKey && Konva.isDragging()) return;
       if (scrollPortsAtPointer(event.target, event.evt, pointer)) return;
       finishPortWheel();
-      const factor = 1.07;
-      if (applyCameraAction(event.evt.deltaY > 0 ? 1 / factor : factor, pointer)) {
-        const camera = edgeCamera();
-        if (camera) edgeNavigation?.updateDuringCameraGesture(camera);
-        saveCamera();
-      }
+      queueWheelZoom(event.evt.deltaY < 0, pointer);
     });
     stage.on('dragstart.edgeNavigation', (event) => {
       if (event.target === stage) {
@@ -2575,9 +4129,11 @@ function initialize(): boolean {
       if (camera) edgeNavigation?.updateDuringCameraGesture(camera);
     });
     stage.on('dragend.edgeNavigation', (event) => {
+      resumeFootprintWork();
       if (event.target !== stage) return;
       edgeNavigation?.setCameraMoving(false);
       syncEdgeCamera();
+      scheduleRouting();
     });
     if (localMode) {
       stage.on('dragstart.sessionLayout', (event) => {
@@ -2608,21 +4164,23 @@ function initialize(): boolean {
     stageHost.addEventListener('wheel', preventNativeWheel, { passive: false });
     const observer = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect;
-      if (rect) updateViewport(rect);
+      if (rect) syncViewport(rect);
     });
     observer.observe(stageHost);
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.repeat || event.isComposing || document.querySelector('dialog[open]')) return;
+      if (cancelCanvasInput() || bindingChooser?.dismiss()) { event.preventDefault(); return; }
+      if (document.activeElement === stageHost && canUseCanvasInput()) {
+        event.preventDefault();
+        moveSelection.clear();
+        setSelection({});
+      }
+    };
+    document.addEventListener('keydown', onEscape);
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || document.activeElement !== stageHost || !canUseCanvasInput()) return;
       if (isMoveUndoShortcut(event)) {
         if (undo()) event.preventDefault();
-        return;
-      }
-      if (event.key === 'Escape') {
-        if (event.repeat) return;
-        event.preventDefault();
-        if (cancelCanvasInput()) return;
-        moveSelection.clear();
-        setSelection({});
         return;
       }
       if (canvasGestureBusy() || Konva.isDragging() || event.ctrlKey || event.altKey || event.metaKey) return;
@@ -2630,6 +4188,7 @@ function initialize(): boolean {
       if (!keyboardCardId && selectedNode) {
         keyboardCardId = selectedNode;
         keyboardCardIndex = nodes.findIndex(({ id }) => id === selectedNode);
+        if (wireVisibility === 'selected') syncWirePresentation();
       }
       if (select && event.key === ' ' && event.shiftKey) {
         const focused = moveSelection.snapshot.focused ?? nodes[0]?.id;
@@ -2651,6 +4210,11 @@ function initialize(): boolean {
         }
         return;
       }
+      if (event.key.toLowerCase() === 'p' && !event.repeat) {
+        const nodeId = keyboardCardId ?? selectedNode ?? moveSelection.snapshot.focused ?? nodes[0]?.id;
+        if (nodeId) { event.preventDefault(); openBindingInspector({ nodeId }, true); }
+        return;
+      }
       if (!localMode && !select) return;
       if (keyboardCardId) {
         const node = nodeById.get(keyboardCardId);
@@ -2661,7 +4225,7 @@ function initialize(): boolean {
             event.preventDefault();
             if (!event.repeat && !Konva.isDragging()) {
               socketGesture.cancel();
-              setTrace({ port: { nodeId: keyboardCardId, portId: activePortId }, label: row.port.label });
+              tracePort({ nodeId: keyboardCardId, portId: activePortId }, row.port.label);
             }
             return;
           }
@@ -2682,11 +4246,6 @@ function initialize(): boolean {
             return;
           }
         }
-      }
-      if (event.key.toLowerCase() === 'p' && !event.ctrlKey && !event.altKey && !event.metaKey && keyboardCardId) {
-        event.preventDefault();
-        openBindingChooser({ nodeId: keyboardCardId });
-        return;
       }
       if (event.key === 'Enter' && keyboardCardId) {
         const node = nodeById.get(keyboardCardId);
@@ -2741,7 +4300,7 @@ function initialize(): boolean {
       event.preventDefault();
       if (!used && target && keyboardCardId === target.port.nodeId && activePortId === target.port.portId &&
           socketRow(target.port.nodeId, target.port.portId) === target.slot) {
-        setTrace({ port: target.port, label: target.slot.port.label });
+        tracePort(target.port, target.slot.port.label);
       }
     };
     stageHost.addEventListener('keydown', onKeyDown);
@@ -2756,8 +4315,10 @@ function initialize(): boolean {
     });
     stageHost.addEventListener('blur', (event) => {
       if (event.relatedTarget === undoButton) return;
+      if (event.relatedTarget instanceof Element && event.relatedTarget.closest('.view-controls')) return;
       if (!localMode && !keyboardCardId) return;
       keyboardCardId = undefined;
+      if (wireVisibility === 'selected') syncWirePresentation();
       refreshActiveCardDescription();
     });
     if (summary) summary.textContent = localMode ? `${nodes.length} nodes · ${edges.length} configured` : `${nodes.length} nodes · ${edges.length} edges`;
@@ -2774,20 +4335,26 @@ function initialize(): boolean {
       if (document.visibilityState !== 'hidden') return;
       cancelCanvasInput();
       finishPortWheel();
-      bindingChooser?.close(false);
+      bindingChooser?.dismissTemporary();
       sessionLayoutWriter?.flush();
       rememberedState?.flush();
     };
     const onPageShow = (event: PageTransitionEvent) => {
-      if (event.persisted) updateViewport(stageHost.getBoundingClientRect());
+      if (event.persisted) {
+        if (localMode) updateViewport(stageHost.getBoundingClientRect());
+        bindingChooser?.refresh();
+        scheduleRouting();
+      }
     };
     const onPageHide = (event: PageTransitionEvent) => {
       cancelCanvasInput();
       finishPortWheel();
-      bindingChooser?.close(false);
+      bindingChooser?.dismissTemporary();
       sessionLayoutWriter?.flush();
+      stopRoutingWork();
       // The browser will revive this same document and stage on a cache hit.
       if (event.persisted) return;
+      stopRoutingWork(true);
       sessionLayoutWriter?.dispose();
       pendingSessionMoveIds.clear();
       window.removeEventListener('pagehide', onPageHide, true);
@@ -2805,6 +4372,7 @@ function initialize(): boolean {
       marqueeShape = undefined;
       stageHost.removeEventListener('wheel', preventNativeWheel);
       stageHost.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('keydown', onEscape);
       stageHost.removeEventListener('keyup', onKeyUp);
       zoomOut?.removeEventListener('click', onZoomOut);
       zoomIn?.removeEventListener('click', onZoomIn);
@@ -2828,19 +4396,28 @@ function initialize(): boolean {
       restoreLateCard = undefined;
       pendingSavedAnchors = undefined;
       pendingAnchorOverlaps = undefined;
+      if (footprintFrame !== undefined) cancelAnimationFrame(footprintFrame);
+      footprintFrame = undefined;
+      pendingFootprints.clear();
+      restoredWindows.clear();
+      footprintBlockers.clear();
+      blockedByCard.clear();
+      resumeRememberedDrain = undefined;
       panOrigin = undefined;
       queuedCameraActions.length = 0;
       stage?.destroy();
+      traceLayer = undefined;
       tracePaint = undefined;
       stage = undefined;
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
-    if (localMode) window.addEventListener('pageshow', onPageShow);
+    if (localMode || routing) window.addEventListener('pageshow', onPageShow);
     // Flush before the startup entry's non-capturing pagehide disposes the renderer.
     window.addEventListener('pagehide', onPageHide, true);
     if (failure && !localMode) failure.hidden = true;
     return true;
   } catch {
+    stopRoutingWork(true);
     canvasInput?.dispose();
     canvasInput = undefined;
     unbindToolbar?.();
@@ -2852,6 +4429,7 @@ function initialize(): boolean {
     portsControl?.remove();
     pageControls?.remove();
     pageButtons.length = 0;
+    stage?.container().removeAttribute('title');
     stage?.destroy();
     stage = undefined;
     if (failure) {
@@ -2877,13 +4455,20 @@ function installGraph(nextNodes: FixtureNode[], nextEdges: FixtureEdge[], genera
   nodes = nextNodes;
   edges = nextEdges;
   for (const node of nodes) nodeById.set(node.id, node);
+  if (routing) {
+    // Initial cards are indexed before any routes can own a dependency.
+    const affected = new Set<string>();
+    for (const node of nodes) routing.updateCard(node, affected);
+  }
+  else if (localMode) laneReservations.seed(edges, nodeById);
   for (const edge of edges) rememberWire(edge);
-  if (localMode) laneReservations.seed(edges, nodeById);
   const mounted = initialize();
   if (!mounted) return false;
+  document.dispatchEvent(new Event('topology-graph-mounted'));
   if (nodes.length) markPlacementDirty();
   function* initialRoutes(): IterableIterator<Curve[]> {
-    for (const { curves } of wireGeometry.values()) yield curves;
+    if (routing) { for (const edge of edges) yield edgeCurves(edge, nodeById); }
+    else for (const { curves } of wireGeometry.values()) yield curves;
   }
   // Synthetic Reset keeps its authored extents; local Reset uses live scene extents.
   if (!localFraming) authoredWorldBounds = graphBounds(nodes, initialRoutes());
@@ -2981,12 +4566,55 @@ function initialConnectedBounds(projected: { nodes: FixtureNode[]; edges: Fixtur
   return best;
 }
 
+function arrangeSceneSignature(cards: readonly FixtureNode[], pinned: ReadonlySet<string>): string {
+  const cardState = cards.map(card => ({ id: card.id, x: card.x, y: card.y, width: card.width, height: cardHeight(card),
+    ...(readablePortsEnabled ? { mode: footprintModeFor(card), rows: card.footprint?.rows,
+      starts: PORT_SIDES.map(side => card.footprint?.start(side)), inspected: inspectedPorts(card) } : {}),
+    ports: card.ports.map(port => [port.id, port.side, portPoint(card, port.id).y - card.y]) }))
+    .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  return JSON.stringify({ cards: cardState, pinned: [...pinned].sort(), viewportWidth, viewportHeight });
+}
+
+function arrangeGraphSignature(graph: LocalGraph): string {
+  return JSON.stringify({ nodes: [...graph.nodes.keys()].sort(), ports: [...graph.ports.values()]
+    .map(({ id, nodeId, kind, name }) => [id, nodeId, kind, name]).sort(([a], [b]) => String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0),
+  connections: [...graph.connections.values()].map(({ id, fromPortId, toPortId }) => [id, fromPortId, toPortId])
+    .sort(([a], [b]) => String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0) });
+}
+
+function captureArrangement(graph: LocalGraph, reservations: readonly LocalCardRectangle[], generation: number): ArrangementSnapshot {
+  return {
+    cards: nodes.map(card => ({ ...card, ports: [...card.ports], ...(card.footprint ? {
+      footprint: card.footprint.reconcile(card.ports, [])
+    } : {}) })), pinned: new Set(pinnedCardIds),
+    modes: new Map(readablePortsEnabled ? nodes.map(card => [card.id, footprintModeFor(card)]) : []),
+    inspectedPorts: new Map(readablePortsEnabled ? nodes.map(card => [card.id, inspectedPorts(card)]) : []),
+    graph, reservations, viewportWidth, viewportHeight, generation, signature: arrangementSignature(graph, reservations)
+  };
+}
+
+function arrangementSignature(graph: LocalGraph, reservations: readonly LocalCardRectangle[]): string {
+  return JSON.stringify([arrangeSceneSignature(nodes, pinnedCardIds), arrangeGraphSignature(graph),
+    reservations.map(({ id, x, y, width, height }) => JSON.stringify([id, x, y, width, height])).sort()]);
+}
+
+function durableArrangementPositions(plan: LayoutProposal): Map<string, SessionCardPosition> | undefined {
+  const positions = new Map<string, SessionCardPosition>();
+  for (const [id, { x, y }] of plan.positions) {
+    const key = nodeById.get(id)?.logicalKey;
+    if (!key || positions.has(key)) return;
+    positions.set(key, { x, y, pinned: pinnedCardIds.has(id) });
+  }
+  return positions;
+}
+
 export async function createLocalRenderer(shell: TopologyStartupShell) {
   const generation = shell.generation;
   const active = () => !pageDisposed && generation === shell.generation;
   const [placement, projection, views] = await Promise.all([
     import('./local-placement'), import('./local-projection'), import('./local-enrichment-projection')
   ]);
+  if (readablePortsEnabled) rememberedOccupancy = new RememberedOccupancy(footprintObstructionChanged);
   let reportProgress: ((refreshSummary?: boolean) => void) | undefined;
   let live: LocalEnrichmentProjection | undefined;
   let lastPatchedBatch: RemoteEnrichmentBatch<LocalGraph> | undefined;
@@ -3034,49 +4662,73 @@ export async function createLocalRenderer(shell: TopologyStartupShell) {
     let revealRequested = false;
     let revealFrame: number | undefined;
     const scheduleReveal = () => {
-      if (!live || !active() || previewFrozen || !revealRequested || revealFrame !== undefined) return;
+      if (!live || !active() || previewFrozen || layoutLease || !revealRequested || revealFrame !== undefined) return;
       revealFrame = window.requestAnimationFrame(() => {
         revealFrame = undefined;
-        if (!live || !active() || previewFrozen) return;
+        if (!live || !active() || previewFrozen || layoutLease) return;
         const more = drainPendingPlacement(live);
         reportProgress?.();
         if (more) scheduleReveal();
       });
     };
-    const stopReveal = shell.on('show-all-discovered', () => {
+    const revealAll = () => {
+      if (replayAfterLayout(revealAll)) return;
       if (!live || !active() || !paintConfirmed) return;
       revealRequested = true;
       live.revealAll();
       scheduleReveal();
-    });
-    let readyArrangePlan: ReadonlyMap<string, Point> | undefined;
-    shell.setArrangePreflight(() => {
+    };
+    const stopReveal = shell.on('show-all-discovered', revealAll);
+    let readyArrangePlan: { graph: LocalGraph; plan: LayoutProposal } | undefined;
+    const arrangeDialog = document.querySelector('[data-topology-arrange-dialog]');
+    arrangeDialog?.addEventListener('close', resumeFootprintWork);
+    const reservations = () => [...pendingSavedAnchors?.() ?? []];
+    const arrangeCurrent = (ready: NonNullable<typeof readyArrangePlan>) => mountedGraph === ready.graph && active() &&
+      paintConfirmed && !previewFrozen && !canvasGestureBusy() && !layoutLease && ready.plan.generation === generation &&
+      arrangementSignature(ready.graph, reservations()) === ready.plan.signature;
+    shell.setArrangePolicy(currentLayoutPolicy);
+    shell.onArrangePolicy(policy => { currentLayoutPolicy = policy; readyArrangePlan = undefined; });
+    shell.onArrangeApplied(policy => { currentLayoutPolicy = policy; saveLayoutPolicy(policy); });
+    shell.setArrangePreflight(async signal => {
       readyArrangePlan = undefined;
       if (!mountedGraph || !active() || !paintConfirmed || pageDisposed || !stage || !localFraming || canvasGestureBusy()) return false;
-      const current = new Map(nodes.map(({ id, x, y }) => [id, { x, y }]));
-      const footprints = new Map(nodes.map(node => [node.id, { width: node.width, height: cardHeight(node) }]));
       const graph = mountedGraph;
-      const plan = placement.arrangeDisplayedLocalGraph(graph, current, pinnedCardIds, footprints,
-        { viewportWidth, viewportHeight }, pendingSavedAnchors?.());
-      const moves = [...plan].some(([id, point]) => {
-        const now = current.get(id);
-        return !!now && arrangePositionChanged(now, point);
-      });
-      if (!moves) return false;
-      readyArrangePlan = plan;
-      return true;
+      const expectedGeneration = generation;
+      const policy = currentLayoutPolicy;
+      const snapshot = captureArrangement(graph, reservations(), generation);
+      const plan = await proposeSceneArrangementProgressive(snapshot, policy, signal, () => mountedGraph === graph &&
+        generation === expectedGeneration && active() && !canvasGestureBusy() &&
+        viewportWidth === snapshot.viewportWidth && viewportHeight === snapshot.viewportHeight);
+      if (signal.aborted || !plan) return false;
+      const ready = { graph, plan };
+      // The immutable snapshot is sufficient for candidate work; revalidate
+      // exact scene/graph/reservation identity once before publishing the review.
+      if (!arrangeCurrent(ready)) return false;
+      readyArrangePlan = ready;
+      return readablePortsEnabled ? plan : true;
+    }, () => !!readyArrangePlan && arrangeCurrent(readyArrangePlan), () => !footprintBusy());
+    if (readablePortsEnabled) shell.setArrangeCommit(async temporary => {
+      const ready = readyArrangePlan;
+      if (!ready || !arrangeCurrent(ready)) return { status: 'obsolete' };
+      const positions = new Map([...ready.plan.positions].map(([id, point]) => [id, { ...point, pinned: pinnedCardIds.has(id) }]));
+      return runLayoutCommand(active, check => commitSessionPositions(positions, check), unsaved => {
+        if (unsaved) useTemporarySessionLayout();
+        arrangeScene(ready.plan, true);
+        rememberArrangement(ready.plan);
+      }, temporary);
     });
     const stopArrange = shell.on('arrange-by-connections', () => {
-      const plan = readyArrangePlan;
+      if (readablePortsEnabled) return;
+      const ready = readyArrangePlan;
       readyArrangePlan = undefined;
-      if (!plan || !mountedGraph || !active() || !paintConfirmed || canvasGestureBusy()) return;
-      arrangeScene(() => plan);
+      if (ready && arrangeCurrent(ready)) arrangeScene(ready.plan);
     });
     cancelPreviewControls = () => {
       if (revealFrame !== undefined) window.cancelAnimationFrame(revealFrame);
       revealFrame = undefined;
       stopReveal();
       stopArrange();
+      arrangeDialog?.removeEventListener('close', resumeFootprintWork);
     };
     resumePreviewControls = scheduleReveal;
     const renderer: PreviewRenderer = {
@@ -3094,22 +4746,31 @@ export async function createLocalRenderer(shell: TopologyStartupShell) {
         const { width, height } = stageHost.getBoundingClientRect();
         const membership = placement.selectLocalGraphMembership(graph);
         const visibleGraph = membership.deferred.size ? { ...graph, nodes: new Map([...graph.nodes].filter(([id]) => membership.shown.has(id))) } : graph;
-        const positions = placement.placeLocalGraph(visibleGraph, { viewportWidth: width, viewportHeight: height });
+        const positions = placement.placeLocalGraph(visibleGraph, { viewportWidth: width, viewportHeight: height,
+          layoutPolicy: readablePortsEnabled ? currentLayoutPolicy : 'directional' });
         const first = projection.projectLocalGraph(visibleGraph, positions, undefined, height);
         let restoredCards = false;
         if (pendingLayoutCards?.size) {
           const pending = pendingLayoutCards;
           const heights = new Map<string, number>();
+          if (readablePortsEnabled) for (const [id, point] of pending) if (point.pinned) heights.set(id, REMEMBERED_PIN_RESERVE_HEIGHT);
           if (membership.deferred.size) {
             const geometry = placement.indexLocalGraphGeometry(graph, height);
             for (const id of membership.deferred) {
               const cardId = projection.localCardId(id);
               const knownHeight = geometry.heightsByNode.get(id);
-              if (pending.has(cardId) && knownHeight !== undefined) heights.set(cardId, knownHeight);
+               if (pending.has(cardId) && knownHeight !== undefined && !heights.has(cardId)) heights.set(cardId, knownHeight);
             }
           }
           const reservations = () => placement.pendingLocalCardReservations(pending, heights);
           pendingSavedAnchors = reservations;
+          if (readablePortsEnabled) {
+            for (const anchor of reservations()) rememberedOccupancy?.reserve(anchor.id, anchor, REMEMBERED_PIN_RESERVE_HEIGHT);
+            for (const node of first.nodes) {
+              const saved = pending.get(node.id);
+              if (saved) fitSavedFootprint(node, saved, height);
+            }
+          }
           pendingAnchorOverlaps = (node, height) => {
             const expanded = { ...placement.localCardRectangle(node), height };
             for (const anchor of reservations()) if (placement.localCardRectanglesOverlap(expanded, anchor)) return true;
@@ -3118,23 +4779,27 @@ export async function createLocalRenderer(shell: TopologyStartupShell) {
           restoredCards = placement.restoreInitialLocalCards(first.nodes, pending, pinnedCardIds, heights);
           restoreLateCard = (node) => {
             const saved = pending.get(node.id);
+            if (saved) fitSavedFootprint(node, saved, viewportHeight || height);
             pending.delete(node.id);
             const displaced = placement.restoreLateLocalCard(node, saved, occupiedCards(), pinnedCardIds, reservations(),
-              id => nodeById.has(id) && !activeDrags.has(id));
+               id => !readablePortsEnabled && nodeById.has(id) && !activeDrags.has(id));
             if (!displaced) return;
-            for (const [id, point] of displaced) {
-              const group = cardGroups.get(id)!;
-              placeMovedCard(nodeById.get(id)!, group, point);
+             for (const [id, point] of displaced) {
+               const group = cardGroups.get(id)!;
+               const moved = nodeById.get(id)!;
+               placeMovedCard(moved, group, point);
+               indexRoutingCard(moved, true);
             }
             const affected = incidentMovementEdges(displaced.keys(), incidentEdges);
-            settleSceneWires(affected);
+             settleSceneWires(affected, true);
             if (affected.size) wireLayer?.batchDraw();
           };
         }
         initialPreviewBounds = initialConnectedBounds(first, new Set([...visibleGraph.nodes.values()]
           .filter(({ origin }) => origin === 'local').map(({ id }) => projection.localCardId(id))), width, height);
         live = new views.LocalEnrichmentProjection(graph, first, {
-          displayedNodeIds: membership.shown, deferredNodeIds: membership.deferred, viewportHeight: () => viewportHeight || height
+          displayedNodeIds: membership.shown, deferredNodeIds: membership.deferred,
+          viewportHeight: () => viewportHeight || height, viewportWidth: () => stageHost.getBoundingClientRect().width
         });
         sceneWirePairs = first.wirePairs;
         if (!installGraph(first.nodes, first.edges, active)) return false;
@@ -3148,6 +4813,7 @@ export async function createLocalRenderer(shell: TopologyStartupShell) {
         return true;
       },
       patch(batch) {
+        if (replayAfterLayout(() => renderer.patch(batch))) return;
         if (live) {
           const cardCount = nodes.length;
           applyEnrichment(batch, live);
@@ -3172,10 +4838,10 @@ export async function createLocalRenderer(shell: TopologyStartupShell) {
       setFrozen(frozen: boolean) {
         previewFrozen = frozen;
         refreshMoveUndo?.();
-        if (frozen) cancelCanvasInput();
-        if (!frozen) { resumePreviewDraw?.(); resumePreviewControls?.(); }
+        if (frozen) { if (layoutLease) layoutLease.invalid = true; stopRoutingWork(); cancelCanvasInput(); }
+        if (!frozen) { layoutLease?.resume?.(); resumePreviewDraw?.(); resumePreviewControls?.(); scheduleRouting(); resumeFootprintWork(); }
       },
-      dispose() { pageDisposed = true; cancelCanvasInput(); invalidateCardMovement(); backupLifetime.abort(); sessionLayoutWriter?.dispose(); cancelPreviewDraw?.(); cancelPreviewControls?.(); }
+      dispose() { pageDisposed = true; discardLayoutLease(); stopRoutingWork(true); cancelCanvasInput(); invalidateCardMovement(); backupLifetime.abort(); sessionLayoutWriter?.dispose(); cancelPreviewDraw?.(); cancelPreviewControls?.(); }
     };
 }
 
@@ -3187,7 +4853,7 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
   sessionLayoutWriter = undefined;
   rememberedState = state;
   rememberedScan = scan;
-  const occupancy = rememberedOccupancy = new RememberedOccupancy();
+  const occupancy = rememberedOccupancy = new RememberedOccupancy(readablePortsEnabled ? footprintObstructionChanged : undefined);
   pendingAnchorOverlaps = (card, height) => occupancy.pendingOverlaps(card, height);
   let paintConfirmed = false;
   let frame: number | undefined;
@@ -3217,6 +4883,7 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
   };
   const project = new RememberedProjection(state, near);
   let gridOrigin: Point | undefined;
+  const gridRowHeights: number[] = [];
   // The placement index retains drag origins until drop. Additionally protect
   // the currently displayed footprints when asynchronous enrichment adds a card.
   const clearForPlacement = (card: FixtureNode, point: Point, gap = 28) => {
@@ -3234,19 +4901,37 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
     const neighbor = project.neighbor(key, nodeById);
     if (neighbor) {
       const { anchor, side } = neighbor;
-      for (const direction of [side, -side]) {
-        const x = direction > 0 ? anchor.x + anchor.width + 150 : anchor.x - card.width - 150;
-        for (const row of [0, 1, -1, 2, -2]) {
-          const point = { x, y: anchor.y + row * (cardHeight(card) + 28) };
-          if (clearForPlacement(card, point)) { occupancy.update({ ...card, ...point }); return point; }
-        }
+      const view = priorityViewport ??= worldViewport();
+      const viewWidth = Math.max(card.width, view.width / view.scale);
+      const viewHeight = Math.max(cardHeight(card), view.height / view.scale);
+      const candidates: { point: Point; score: number; order: number }[] = [];
+      let order = 0;
+      for (const direction of [side, -side]) for (const lane of [0, -1, 1, -2, 2]) for (const row of [0, -1, 1, -2, 2, -3, 3]) {
+        const baseX = direction > 0 ? anchor.x + anchor.width + 150 : anchor.x - card.width - 150;
+        const point = { x: baseX + lane * direction * (card.width + 150), y: anchor.y + row * (cardHeight(card) + 28) };
+        const visibleX = Math.max(0, Math.min(point.x + card.width, view.x + viewWidth) - Math.max(point.x, view.x));
+        const visibleY = Math.max(0, Math.min(point.y + cardHeight(card), view.y + viewHeight) - Math.max(point.y, view.y));
+        const offscreen = (1 - visibleX / card.width) + (1 - visibleY / Math.max(1, cardHeight(card)));
+        const anchorTravel = (Math.abs(point.x - anchor.x) / viewWidth + Math.abs(point.y - anchor.y) / viewHeight) * .12;
+        if (clearForPlacement(card, point)) candidates.push({ point, score: offscreen + anchorTravel, order });
+        order += 1;
       }
+      candidates.sort((a, b) => a.score - b.score || a.order - b.order);
+      const best = candidates[0]?.point;
+      if (best) { occupancy.update({ ...card, ...best }); return best; }
     }
     gridOrigin ??= { x: 0, y: installed ? occupancy.bottom + 180 : 0 };
+    const view = priorityViewport ??= worldViewport();
+    const gridColumns = Math.max(1, Math.min(8, Math.floor((view.width / view.scale + 150) / (card.width + 150))));
     for (let attempt = 0; attempt < 96; attempt++) {
       const slot = ordinal++;
-      const point = { x: gridOrigin.x + slot % 4 * (card.width + 150), y: gridOrigin.y + Math.floor(slot / 4) * 560 };
-      if (clearForPlacement(card, point)) { occupancy.update({ ...card, ...point }); return point; }
+      const row = Math.floor(slot / gridColumns), column = slot % gridColumns;
+      const rowY = gridRowHeights.slice(0, row).reduce((sum, height) => sum + height + 28, 0);
+      const point = { x: gridOrigin.x + column * (card.width + 150), y: gridOrigin.y + rowY };
+      if (clearForPlacement(card, point)) {
+        gridRowHeights[row] = Math.max(gridRowHeights[row] ?? 0, cardHeight(card));
+        occupancy.update({ ...card, ...point }); return point;
+      }
     }
     let bottom = occupancy.bottomIncludingPins;
     for (const id of activeDrags.keys()) {
@@ -3258,6 +4943,7 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
     return point;
   };
   const placeAfterMount = (key: string, card: FixtureNode, preferred?: Point, pinned?: boolean): Point => {
+    if (preferred && state.pending.has(key)) fitSavedFootprint(card, preferred, viewportHeight || stageHost.getBoundingClientRect().height);
     if (preferred && (pinned || clearForPlacement(card, preferred, 0))) {
       occupancy.update({ ...card, ...preferred });
       return preferred;
@@ -3301,17 +4987,21 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
   dialog.append(prompt, cancel, confirm);
   document.body.append(dialog);
   cancel.addEventListener('click', () => dialog.close());
+  dialog.addEventListener('close', resumeFootprintWork);
   let confirmAction: (() => Promise<void>) | undefined;
   let actionMessage = '';
+  const savedMapBusy = () => !active() || previewFrozen || state.loading || !!mutation || !!layoutLease ||
+    canvasGestureBusy() || !!canvasInput?.hasPress();
   confirm.addEventListener('click', () => {
-    if (!confirmAction || !active() || previewFrozen || state.loading || canvasGestureBusy() || mutation) return;
+    if (!confirmAction || !dialog.open || savedMapBusy()) return;
     const run = confirmAction;
+    confirmAction = undefined;
     dialog.close();
     mutation = true;
-    void run().finally(() => { mutation = false; report(); });
+    void run().finally(() => { mutation = false; report(); resumeFootprintWork(); });
   });
   const ask = (copy: string, label: string, act: () => Promise<void>) => {
-    if (!active() || previewFrozen || state.loading || mutation || canvasGestureBusy() || dialog.open) return;
+    if (savedMapBusy() || document.querySelector('dialog[open]')) return;
     confirmAction = act;
     prompt.textContent = copy;
     confirm.textContent = label;
@@ -3327,11 +5017,19 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
         if (result.status === 'committed') {
           invalidateCardMovement();
           cleared = true;
-          project.clearHistory();
-          occupancy.syncPendingPins(state.pending);
-          drain();
-          for (const id of [...historyIds]) removeSceneCard(id);
-          historyIds.clear(); historyCount = 0;
+          const removed = project.clearHistory();
+          syncPendingPins();
+          if (readablePortsEnabled) {
+            getFootprintPreferences().clear();
+            for (const card of nodes) if (card.footprint) pendingFootprints.add(card.id);
+          }
+          drain(false);
+          for (const id of removed) {
+            removeSceneCard(id, edge => { if (edge.historical) historicalWires--; });
+            if (historyIds.delete(id)) historyCount--;
+          }
+          schedule();
+          bindingChooser?.refresh();
           // Keep the live view usable, but do not repopulate disk in this generation.
           actionMessage = 'Device map cleared. New work in this open view is not saved; reload to start a new saved map.';
         } else actionMessage = 'The device map was not cleared.';
@@ -3347,10 +5045,11 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
         if (!permit || nodeById.get(id) !== node || !canForgetCard(node)) { actionMessage = 'Removal is no longer available.'; return; }
         const result = await state.forget(permit);
         if (!active()) return;
-        if (result.status !== 'committed') { actionMessage = 'The card was not removed.'; return; }
+         if (result.status !== 'committed') { actionMessage = 'The card was not removed.'; return; }
+         if (readablePortsEnabled) getFootprintPreferences().remove(key);
         project.forget(key);
-        drain();
-        removeSceneCard(id);
+        drain(false);
+        removeSceneCard(id, edge => { if (edge.historical) historicalWires--; });
         if (historyIds.delete(id)) historyCount--;
         bindingChooser?.refresh();
         cardLayer?.batchDraw();
@@ -3397,39 +5096,60 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
     saveCardPosition(card);
   }
 
-  function drain(cardLimit = 8, wireLimit = 32) {
-    if (!installed || !active() || previewFrozen) return;
+  function drain(progressive = true) {
+    if (!installed || !active() || previewFrozen || layoutLease) return;
+    // Discovery can mount new cards during a drag. Placement already protects
+    // drag origins and current footprints; only growth of mounted cards waits.
     priorityViewport = undefined;
-    project.finishHistory();
-    const { cards, wires } = project.take(viewportHeight, placeAfterMount, cardLimit, wireLimit);
+    if (!project.finishHistory(192)) return;
+    const { cards, wires } = project.take(viewportHeight, placeAfterMount, 8, 32);
     if (!cards.length && !wires.length) return;
     const dirty = new Set<string>();
     const added: FixtureEdge[] = [];
-    let traceDirty = false;
+    const inspectedCards = new Set(cards.map(({ id }) => id));
+    const inspectedWires = new Set<string>();
     const traceTarget = trace.target;
+    // The wire can disappear one cut before a budgeted card patch removes the
+    // last socket. Recheck the socket after its card patch, even with no wires.
+    let traceDirty = !!traceTarget && 'port' in traceTarget && inspectedCards.has(traceTarget.port.nodeId);
+    const tracedEdge = traceTarget && 'edgeId' in traceTarget ? edgeById.get(traceTarget.edgeId) : undefined;
+    const tracedIdentity = tracedEdge && bindingIdentity(tracedEdge);
     for (const { id, edge } of wires) {
+      inspectedWires.add(id);
       const before = edgeById.get(id);
       if (before?.historical) historicalWires--;
       if (edge?.historical) historicalWires++;
       if (trace.edgeIds.has(id) || (traceTarget && ('edgeId' in traceTarget ? traceTarget.edgeId === id : [before, edge].some(row =>
         row && [row.from, row.to].some(endpoint => sameSocket(traceTarget.port, endpoint)))))) traceDirty = true;
-      if (before && edge && sameSocket(before.from, edge.from) && sameSocket(before.to, edge.to)) {
+      if (before && edge && sameSocket(before.from, edge.from) && sameSocket(before.to, edge.to) &&
+          before.bindingKind === edge.bindingKind && before.ownerId === edge.ownerId) {
+        const restyled = !!before.historical !== !!edge.historical;
+        if (orderedFansEnabled && restyled) dirty.add(id);
         before.historical = edge.historical === true;
-        if (edge.bindingAlias && before.bindingAlias !== edge.bindingAlias) {
-          before.bindingAlias = edge.bindingAlias;
+        if (restyled) {
+          if (!wireOutsideViewport(id)) wireLayer?.batchDrawScene();
+           if (paintedTrace.edgeIds.has(id)) traceGeometryDirty = true;
+        }
+        if (before.bindingAlias !== edge.bindingAlias) {
+          if (edge.bindingAlias === undefined) delete before.bindingAlias;
+          else before.bindingAlias = edge.bindingAlias;
           wireShapes.get(id)?.setAttr('bindingAlias', edge.bindingAlias);
         }
         wireShapes.get(id)?.setAttr('historical', before.historical);
         continue;
       }
-      if (before) removeSceneWire(before, dirty);
+      if (before) {
+        inspectedCards.add(before.from.nodeId);
+        inspectedCards.add(before.to.nodeId);
+        removeSceneWire(before, dirty);
+      }
       if (edge) { added.push(edge); rememberWire(edge); sceneWirePairs?.add(edge); dirty.add(id); }
     }
     for (const card of cards) {
       const before = nodeById.get(card.id);
       if (!before) {
         prepareCard(card);
-        nodes.push(card); nodeById.set(card.id, card); addCardShape(card);
+        nodes.push(card); nodeById.set(card.id, card); addCardShape(card, progressive);
         continue;
       }
       if (card.lastSeenAt === undefined) {
@@ -3438,45 +5158,61 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
       } else before.lastSeenAt = card.lastSeenAt;
       for (const id of patchCard({ id: card.id, name: card.name, statusKind: card.statusKind!, displayStatus: card.displayStatus!,
         displayQualifier: card.displayQualifier ?? '', origin: card.origin!, hostKind: card.hostKind!, hostDescription: card.hostDescription!,
-        ...(card.tooltip === undefined ? {} : { tooltip: card.tooltip }), localPathName: card.localPathName, ports: card.ports }, true)) dirty.add(id);
+        ...(card.tooltip === undefined ? {} : { tooltip: card.tooltip }), localPathName: card.localPathName, ports: card.ports }, true, progressive)) dirty.add(id);
       syncSavedCard(before);
     }
     for (const id of sceneWirePairs?.update(dirty, nodeById) ?? []) dirty.add(id);
-    settleSceneWires(dirty);
-    for (const edge of added) wireLayer?.add(makeWire(edge));
-    if (added.length) tracePaint?.moveToTop();
+    settleSceneWires(dirty, progressive && (cards.length > 0 || added.length > 0));
+    if (wireVisibility === 'selected') syncWirePresentation();
+    for (const edge of added) {
+      const shape = makeWire(edge);
+      if (wireOutsideViewport(edge.id)) wireLayer?.withoutAutoDraw(() => wireLayer?.add(shape));
+      else wireLayer?.add(shape);
+    }
     if (traceDirty && traceTarget) {
-      const target = 'edgeId' in traceTarget ? edgeById.has(traceTarget.edgeId) : portLabels.get(traceTarget.port.nodeId)?.has(traceTarget.port.portId);
+      const edge = 'edgeId' in traceTarget ? edgeById.get(traceTarget.edgeId) : undefined;
+      const target = 'edgeId' in traceTarget ? edge && bindingIdentity(edge) === tracedIdentity : portLabels.get(traceTarget.port.nodeId)?.has(traceTarget.port.portId);
       setTrace(target ? traceTarget : undefined);
-      // A retarget may preserve the selected binding ID but move its socket.
-      if (target && 'edgeId' in traceTarget) {
-        const edge = edgeById.get(traceTarget.edgeId)!;
+      if (target && edge && !overlapTrace && 'edgeId' in traceTarget && !traceTarget.preservePortWindows) {
         const changes = new Map<string, string[]>();
+        const priorLayouts = new Map<string, string>();
         for (const { nodeId, portId } of [edge.from, edge.to]) {
-          const moved = nodeById.get(nodeId)?.footprint?.reveal(portId);
+          const node = nodeById.get(nodeId);
+          if (node?.footprint && !priorLayouts.has(nodeId)) priorLayouts.set(nodeId, overflowSocketLayout(node.footprint));
+          const moved = node?.footprint?.reveal(portId);
           if (moved?.length) changes.set(nodeId, [...(changes.get(nodeId) ?? []), ...moved]);
+        }
+        if (changes.size) for (const [nodeId, moved] of changes) {
+          const node = nodeById.get(nodeId);
+          if (node) changes.set(nodeId, portsNeedingWindowGeometry(node, moved, priorLayouts.get(nodeId) ?? ''));
         }
         if (changes.size) updatePortWindows(changes, false);
       }
     }
-    if (wires.length || dirty.size) wireLayer?.batchDraw();
-    cardLayer?.batchDraw();
+    // Resolve the chooser's captured identities before synchronously repainting
+    // trace geometry. A replacement may already have reused a captured ID.
+    refreshBindingDetails(inspectedCards, inspectedWires);
+    // Existing shapes may have changed evidence without changing geometry.
+    if (wires.length !== added.length || (!routing && dirty.size)) wireLayer?.batchDraw();
+    flushTraceGeometry();
+    // New groups schedule their own draw only if they affect this viewport.
+    if (cards.some(card => nodeById.get(card.id) !== card)) cardLayer?.batchDraw();
     if (selectedNode) syncPortsControl();
-    bindingChooser?.refresh();
   }
 
   const schedule = () => {
-    if (!installed || !active() || previewFrozen || frame !== undefined || !project.pending) return;
+    if (!installed || !active() || previewFrozen || layoutLease || frame !== undefined || !project.pending) return;
     frame = window.requestAnimationFrame(() => {
       frame = undefined;
       drain(); report(); schedule();
     });
   };
+  if (readablePortsEnabled) resumeRememberedDrain = schedule;
   const refreshHistory = () => {
     for (const id of historyIds) syncSavedCard(nodeById.get(id)!);
-    if (historyIds.size) { bindingChooser?.refresh(); refreshActiveCardDescription(); cardLayer?.batchDraw(); }
+    if (historyIds.size) { refreshBindingDetails(historyIds, new Set()); refreshActiveCardDescription(); cardLayer?.batchDraw(); }
   };
-  const syncPendingPins = () => occupancy.syncPendingPins(state.pending);
+  const syncPendingPins = () => occupancy.syncPendingPins(state.pending, readablePortsEnabled);
   state.onLayoutLoaded((mountedPins, previousPin) => {
     // This is baseline reconciliation, not an operator layout edit; do not
     // move mounted cards, touch camera state, or enqueue a layout write.
@@ -3486,11 +5222,12 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
     }
     syncPendingPins();
     reconcileUndoPins(previousPin);
+    resumeFootprintWork();
   });
   syncPendingPins();
   state.onChange(() => {
-    if (state.conflicted) invalidateCardMovement();
-    if (active() && !previewFrozen) { report(); refreshHistory(); }
+    if (state.conflicted) { if (!readablePortsEnabled) invalidateCardMovement(); else refreshMoveUndo?.(); }
+    if (active() && !previewFrozen) { report(); refreshHistory(); resumeFootprintWork(); }
   });
 
   function mount(drawn: () => void, cached: boolean, initialBounds?: ReturnType<typeof graphBounds>) {
@@ -3510,14 +5247,18 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
     sceneWirePairs = new LocalWirePairs();
     const initialEdges = first.wires.flatMap(({ edge }) => edge ? [edge] : []);
     for (const edge of initialEdges) { sceneWirePairs.add(edge); if (edge.historical) historicalWires++; }
-    sceneWirePairs.update(initialEdges.map(({ id }) => id), new Map(first.cards.map(card => [card.id, card])));
     initialPreviewBounds = initialBounds;
     const restored = initialSessionCamera !== undefined || first.cards.some(card => !!card.logicalKey && state.pending.has(card.logicalKey));
     if (!cached && state.pending.size) {
       const { pending, heights } = pendingGeometry();
+      for (const card of first.cards) {
+        const saved = pending.get(card.id);
+        if (saved) fitSavedFootprint(card, saved, height);
+      }
       rememberedPlacement.restoreInitialLocalCards([...first.cards], pending, pinnedCardIds, heights);
     }
     for (const card of first.cards) prepareCard(card);
+    sceneWirePairs.update(initialEdges.map(({ id }) => id), new Map(first.cards.map(card => [card.id, card])));
     if (!installGraph([...first.cards], initialEdges, active)) return false;
     installed = true;
     if ((import.meta as ImportMeta & { env: { MODE: string } }).env.MODE === 'konva-preview-test') {
@@ -3527,6 +5268,23 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
     }
     performance.mark('topology:first-layout-end');
     afterInitialTopologyDraw(drawn, restored);
+    if (cached && routing && stage && !previewFrozen && !pageDisposed) {
+      // The cached cut is bounded. Draw both provisional buffers at the
+      // restored transform now, not after ResizeObserver and another RAF.
+      // Keep the presentation-frame and backing-pixel checks above intact.
+      if (!viewportDrawable) updateViewport(stageHost.getBoundingClientRect());
+      if (viewportDrawable) {
+        wireLayer?.flushPendingDraw();
+        cardLayer?.flushPendingDraw();
+        // Keep the same animation frame, but present the visible cut before
+        // computing alternatives for it or work queued by the next drain.
+        if (routeFrame !== undefined) {
+          cancelAnimationFrame(routeFrame);
+          routeFrame = undefined;
+          scheduleRouting();
+        }
+      }
+    }
     // painted() starts the next drain after the first batch is actually visible.
     return true;
   }
@@ -3542,7 +5300,8 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
       initialSessionCamera = state.camera ?? cache?.layout?.camera;
       priorityViewport = undefined;
       const { width, height } = stageHost.getBoundingClientRect();
-      const initial = rememberedPlacement.placeInitialLocalGraph(liveGraph, { width, height });
+      const initial = rememberedPlacement.placeInitialLocalGraph(liveGraph, { width, height }, 0.35,
+        readablePortsEnabled ? currentLayoutPolicy : 'directional');
       project.attach(liveGraph, takeEvidence(), Date.now(), initial.positions);
       const bounds = initial.initialGroup?.bounds;
       const success = mount(drawn, false, bounds ? { left: bounds.x, top: bounds.y, right: bounds.x + bounds.width, bottom: bounds.y + bounds.height } : undefined);
@@ -3556,73 +5315,126 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
       project.observeFirstHistory(cache.observations, 8);
       return mount(drawn, true);
     },
-    catchUp(liveGraph) {
+    catchUp(liveGraph, status) {
+      if (replayAfterLayout(() => renderer.catchUp(liveGraph, status))) return;
       graph = liveGraph;
       priorityViewport = undefined;
       project.attach(liveGraph, takeEvidence(), Date.now());
       if (paintConfirmed) schedule();
     },
-    addHistory({ observations }) {
+    addHistory(history) {
+      if (replayAfterLayout(() => renderer.addHistory(history))) return;
+      const { observations } = history;
       priorityViewport = undefined;
       if (observations && !cleared) project.observeHistory(observations);
       schedule();
     },
     patch(batch) {
+      if (replayAfterLayout(() => renderer.patch(batch))) return;
       priorityViewport = undefined;
       project.patch(batch, Date.now());
       if (paintConfirmed) schedule();
     }
   };
-  const stopReveal = shell.on('show-all-discovered', () => { if (paintConfirmed && active()) { project.revealAll(); schedule(); } });
-  let plan: ReadonlyMap<string, Point> | undefined;
-  shell.setArrangePreflight(() => {
-    plan = undefined;
-    if (!installed || !active() || !paintConfirmed || canvasGestureBusy() || guardedMapEdit?.() || project.pending) return false;
-    const positions = new Map(nodes.map(({ id, x, y }) => [id, { x, y }]));
-    const footprints = new Map(nodes.map(node => [node.id, { width: node.width, height: cardHeight(node) }]));
+  const revealAll = () => {
+    if (replayAfterLayout(revealAll)) return;
+    if (paintConfirmed && active()) { project.revealAll(); schedule(); }
+  };
+  const stopReveal = shell.on('show-all-discovered', revealAll);
+  let plan: { sourceGraph: LocalGraph; proposal: LayoutProposal; reviewedBeforeRead: boolean } | undefined;
+  const arrangeDialog = document.querySelector('[data-topology-arrange-dialog]');
+  arrangeDialog?.addEventListener('close', resumeFootprintWork);
+  const arrangeReservations = () => {
     const { pending, heights } = pendingGeometry();
-    const next = rememberedPlacement.arrangeDisplayedLocalGraph(project.arrangementGraph(), positions, pinnedCardIds, footprints,
-      { viewportWidth, viewportHeight }, rememberedPlacement.pendingLocalCardReservations(pending, heights));
-    if (![...next].some(([id, point]) => arrangePositionChanged(positions.get(id)!, point))) return false;
-    plan = next;
-    return true;
+    return [...rememberedPlacement.pendingLocalCardReservations(pending, heights)];
+  };
+  pendingSavedAnchors = arrangeReservations;
+  const arrangeStillCurrent = (ready: NonNullable<typeof plan>) => graph === ready.sourceGraph && !project.pending && active() && !previewFrozen &&
+    !layoutLease && !mutation && !canvasGestureBusy() && ready.proposal.generation === generation &&
+    arrangementSignature(project.arrangementGraph(), arrangeReservations()) === ready.proposal.signature;
+  shell.setArrangePolicy(currentLayoutPolicy);
+  shell.onArrangePolicy(policy => { currentLayoutPolicy = policy; plan = undefined; });
+  shell.onArrangeApplied(policy => { currentLayoutPolicy = policy; saveLayoutPolicy(policy); });
+  shell.setArrangePreflight(async signal => {
+    plan = undefined;
+    if (!installed || !graph || !active() || !paintConfirmed || canvasGestureBusy() || guardedMapEdit?.() || project.pending) return false;
+    const reservations = arrangeReservations();
+    const sourceGraph = graph;
+    const arrangementGraph = project.arrangementGraph();
+    const expectedGeneration = generation;
+    const policy = currentLayoutPolicy;
+    const reviewedBeforeRead = state.loading;
+    const snapshot = captureArrangement(arrangementGraph, reservations, generation);
+    const next = await proposeSceneArrangementProgressive(snapshot, policy, signal, () => graph === sourceGraph &&
+      generation === expectedGeneration && active() && !project.pending && !canvasGestureBusy() &&
+      viewportWidth === snapshot.viewportWidth && viewportHeight === snapshot.viewportHeight);
+    if (signal.aborted || !next) return false;
+    const ready = { sourceGraph, proposal: next, reviewedBeforeRead };
+    if (!arrangeStillCurrent(ready)) return false;
+    plan = ready;
+    return readablePortsEnabled ? next : true;
+  }, () => {
+    const ready = plan;
+    return !!ready && arrangeStillCurrent(ready);
+  }, () => !footprintBusy());
+  if (readablePortsEnabled) shell.setArrangeCommit(async temporary => {
+    const ready = plan;
+    // A live-first review cannot authorize a write against a baseline it has
+    // not seen. Do not acquire the lease while waiting: let readback publish
+    // pins/reservations before the operator reviews a fresh proposal.
+    if (!ready || ready.reviewedBeforeRead || !arrangeStillCurrent(ready) || state.loading) return { status: 'obsolete' };
+    if (state.conflicted) return { status: 'conflict' };
+    const positions = durableArrangementPositions(ready.proposal);
+    if (!positions) return { status: 'obsolete' };
+    return runLayoutCommand(active, check => state.commitPositions(positions, check), unsaved => {
+      arrangeScene(ready.proposal, true);
+      state.publishPositions(positions, unsaved);
+      rememberArrangement(ready.proposal);
+    }, temporary);
   });
   const stopArrange = shell.on('arrange-by-connections', () => {
-    const next = plan; plan = undefined;
-    if (next && active() && !previewFrozen) arrangeScene(() => next);
+    if (readablePortsEnabled) return;
+    const ready = plan; plan = undefined;
+    if (ready && arrangeStillCurrent(ready)) arrangeScene(ready.proposal);
   });
+
+  function acceptProgress(accepted: LocalGraph, batch: RemoteEnrichmentBatch<LocalGraph>) {
+    const settledBefore = !!last?.finish && !last.paused;
+    last = batch;
+    graph = accepted;
+    liveSummary = localTopologyProgressSummary(accepted, batch);
+    if (settledBefore !== (!!batch.finish && !batch.paused)) refreshHistory();
+    report();
+  }
 
   return {
     renderer,
     progress(accepted: LocalGraph, batch: RemoteEnrichmentBatch<LocalGraph>) {
-      const settledBefore = !!last?.finish && !last.paused;
-      last = batch;
-      graph = accepted;
-      // The accepted live graph, not the overlay, owns diagnostics. Compute
-      // its tally once per scheduler publication rather than per scene drain.
-      liveSummary = localTopologyProgressSummary(accepted, batch);
-      if (settledBefore !== (!!batch.finish && !batch.paused)) refreshHistory();
-      report();
+      if (replayAfterLayout(() => acceptProgress(accepted, batch))) return;
+      acceptProgress(accepted, batch);
     },
     painted() { paintConfirmed = true; if (!cleared && state.camera === undefined) saveCamera(false); report(); schedule(); },
     setFrozen(frozen: boolean) {
       previewFrozen = frozen;
       refreshMoveUndo?.();
       state.setFrozen(frozen);
-      if (frozen) { cancelCanvasInput(); if (dialog.open) dialog.close(); }
-      else { resumePreviewDraw?.(); refreshHistory(); schedule(); report(); }
+      if (frozen) { if (layoutLease) layoutLease.invalid = true; stopRoutingWork(); cancelCanvasInput(); if (dialog.open) dialog.close(); }
+      else { layoutLease?.resume?.(); resumePreviewDraw?.(); refreshHistory(); schedule(); report(); scheduleRouting(); resumeFootprintWork(); }
     },
     dispose() {
       pageDisposed = true;
+      discardLayoutLease();
+      stopRoutingWork(true);
       cancelCanvasInput();
       invalidateCardMovement();
       if (frame !== undefined) window.cancelAnimationFrame(frame);
       state.dispose(); stopReveal(); stopArrange(); cancelPreviewDraw?.(); controls.remove(); dialog.remove();
+      arrangeDialog?.removeEventListener('close', resumeFootprintWork);
     },
     backup: {
       snapshot() { return { layout: state.snapshot(), revision: state.version, durable: !state.loading && state.canImport && !cleared }; },
       async apply(expected: number, layout: RememberedLayout): Promise<RememberedCommit> {
-        if (!active() || state.loading || mutation || cleared || previewFrozen || canvasGestureBusy()) return { status: 'obsolete' };
+        if (!active() || state.loading || mutation || layoutLease || cleared || previewFrozen || canvasGestureBusy()) return { status: 'obsolete' };
         mutation = true;
         try {
           const result = await state.apply(expected, layout);
@@ -3636,6 +5448,7 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
             Object.assign(card, { x: position.x, y: position.y }); group.position(position);
             if (position.pinned) pinnedCardIds.add(id); else pinnedCardIds.delete(id);
             localFraming?.updateCard(card);
+            indexRoutingCard(card);
             syncEdgeCardGeometry(card);
             for (const wire of incidentEdges.get(id) ?? []) dirty.add(wire);
           }
@@ -3646,7 +5459,7 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
           } else if (camera) initialSessionCamera = camera;
           settleSceneWires(dirty); stage?.batchDraw();
           return result;
-        } finally { mutation = false; }
+        } finally { mutation = false; resumeFootprintWork(); }
       }
     }
   };
@@ -3654,5 +5467,10 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
 
 export function mountSynthetic(active = () => true) {
   const fixture = createFixture(nodeCount);
+  if (routing) {
+    sceneWirePairs = new LocalWirePairs();
+    for (const edge of fixture.edges) sceneWirePairs.add(edge);
+    sceneWirePairs.update(fixture.edges.map(edge => edge.id), new Map(fixture.nodes.map(node => [node.id, node])));
+  }
   return installGraph(fixture.nodes, fixture.edges, active);
 }

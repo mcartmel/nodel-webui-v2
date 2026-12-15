@@ -58,6 +58,18 @@ function expectSeparatePaths(routes: { edge: FixtureEdge; curves: ReturnType<typ
 }
 
 describe('Konva synthetic fixture geometry', () => {
+  it('characterizes clear-path route selection before geometry extraction', () => {
+    const direct = edgeCurve(fixtureEdges.find(({ id }) => id === 'schedule-scene')!, byId);
+    expect(edgeCurves(fixtureEdges.find(({ id }) => id === 'schedule-scene')!, byId)).toEqual([direct]);
+    const returnEdge: FixtureEdge = {
+      id: 'characterized-return', from: { nodeId: 'projector-a', portId: 'power' },
+      to: { nodeId: 'room-controller', portId: 'scene-in' }
+    };
+    expect(edgeCurves(returnEdge, byId).length).toBeGreaterThan(1);
+    expect(edgeCurves(returnEdge, byId)[0]!.start).toEqual(portPoint(byId.get('projector-a')!, 'power'));
+    expect(edgeCurves(returnEdge, byId).at(-1)!.end).toEqual(portPoint(byId.get('room-controller')!, 'scene-in'));
+  });
+
   it('contains nine named cards and fourteen directed links with valid ports', () => {
     expect(validateFixture()).toEqual([]);
     expect(fixtureNodes.map((node) => node.name)).toEqual([

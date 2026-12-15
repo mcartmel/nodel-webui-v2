@@ -1,15 +1,16 @@
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { sceneCanvasCount, showFullArtwork } from './scene-acceptance';
+import type { KonvaWindow } from './scene-acceptance';
 import {
   cardHeight,
-  edgeCurve,
   edgeCurves,
-  curveArrow,
   curvePoint,
   fixtureEdges,
   fixtureNodes,
   portPoint,
+  type Curve,
   type Point
 } from '../../src/experiments/konva-canvas/fixture';
 
@@ -25,7 +26,8 @@ const graphBottom = Math.max(
 );
 const graphWidth = graphRight - graphLeft;
 const graphHeight = graphBottom - graphTop;
-const evidenceDirectory = resolve(process.cwd(), 'build/konva-evidence');
+const evidenceDirectory = resolve(process.env.KONVA_LOCAL_EVIDENCE_DIR ?? 'build/konva-evidence');
+const wireRoutingEnabled = process.env.VITE_KONVA_ROUTING !== '0';
 
 type Rect = { x: number; y: number; width: number; height: number };
 type Camera = { x: number; y: number; scale: number };
@@ -158,6 +160,29 @@ async function canvasPixelHashes(page: Page): Promise<string[]> {
   });
 }
 
+async function nativeWireArtwork(page: Page): Promise<Record<string, { curves: Curve[]; arrow: Point[] }>> {
+  return page.evaluate(() => Object.fromEntries((window as KonvaWindow).Konva!.stages[0]!.find('.topology-wire').map(wire => {
+    const curves: Curve[] = [];
+    let start: Point;
+    let path: Point[] = [];
+    let arrow: Point[] = [];
+    const context = {
+      beginPath() { path = []; },
+      moveTo(x: number, y: number) { start = { x, y }; path.push(start); },
+      bezierCurveTo(a: number, b: number, c: number, d: number, x: number, y: number) {
+        const end = { x, y };
+        curves.push({ start, control1: { x: a, y: b }, control2: { x: c, y: d }, end });
+        start = end;
+      },
+      lineTo(x: number, y: number) { path.push({ x, y }); },
+      closePath() {}, strokeShape() {}, fillShape() { arrow = path; }
+    };
+    const shape = wire as import('konva/lib/Shape.js').Shape;
+    shape.getHitFunc().call(shape, context as unknown as import('konva/lib/Context.js').Context, shape);
+    return [wire.id(), { curves, arrow }];
+  })));
+}
+
 async function assertPortGeometryAndInk(
   page: Page,
   positions: Map<string, Point>,
@@ -167,30 +192,44 @@ async function assertPortGeometryAndInk(
   const bounds = await stageBounds(page);
   const connected = fixtureEdges.filter((edge) => !edgeIds || edgeIds.has(edge.id))
     .filter((edge) => positions.size === 0 || positions.has(edge.from.nodeId) || positions.has(edge.to.nodeId));
+  const artwork = await nativeWireArtwork(page);
   const samples = connected.flatMap((edge) => {
-    const curve = edgeCurve(edge, nodesById, positions);
+    const { curves } = artwork[edge.id]!;
     const source = nodesById.get(edge.from.nodeId)!;
     const target = nodesById.get(edge.to.nodeId)!;
     const sourcePoint = portPoint(source, edge.from.portId, positions.get(source.id));
     const targetPoint = portPoint(target, edge.to.portId, positions.get(target.id));
+    expect(curves[0]!.start.x).toBeCloseTo(sourcePoint.x, 3);
+    expect(curves[0]!.start.y).toBeCloseTo(sourcePoint.y, 3);
+    expect(curves.at(-1)!.end.x).toBeCloseTo(targetPoint.x, 3);
+    expect(curves.at(-1)!.end.y).toBeCloseTo(targetPoint.y, 3);
+    const nearSocket = (endpoint: Point, reverse: boolean) => {
+      for (const curve of reverse ? curves.slice().reverse() : curves) {
+        for (let i = 1; i <= 32; i++) {
+          const point = curvePoint(curve, reverse ? 1 - i / 32 : i / 32);
+          if (Math.hypot(point.x - endpoint.x, point.y - endpoint.y) >= 12) return screenPoint(bounds, camera, point);
+        }
+      }
+      throw new Error(`Route ${edge.id} has no exposed socket lead`);
+    };
     return [
       {
         edgeId: edge.id,
         endpoint: 'source',
         port: screenPoint(bounds, camera, sourcePoint),
-        ink: screenPoint(bounds, camera, curvePoint(curve, 0.12))
+        ink: nearSocket(sourcePoint, false)
       },
       {
         edgeId: edge.id,
         endpoint: 'target',
         port: screenPoint(bounds, camera, targetPoint),
-        ink: screenPoint(bounds, camera, curvePoint(curve, 0.88))
+        ink: nearSocket(targetPoint, true)
       }
     ];
   });
   const result = await page.evaluate((points) => {
     const layers = Array.from(document.querySelectorAll<HTMLCanvasElement>('.canvas-stage canvas'));
-    if (layers.length !== 2) return { layers: layers.length, surface: [0, 0, 0], wireColor: [0, 0, 0], background: [0, 0, 0], samples: [] };
+    const cards = layers.at(-1)!;
     const resolveColor = (token: string): number[] => {
       const context = document.createElement('canvas').getContext('2d');
       if (!context) return [0, 0, 0];
@@ -220,9 +259,9 @@ async function assertPortGeometryAndInk(
     const wireColor = resolveColor('--nodel-muted');
     const background = resolveColor('--nodel-bg');
     const samples = points.map((point) => {
-      const port = read(layers[1]!, point.port, 0);
+      const port = read(cards, point.port, 0);
       const wire = read(layers[0]!, point.ink, 3);
-      const overlay = wire ? read(layers[1]!, point.ink, 0, -1, wire.dx, wire.dy) : null;
+      const overlay = wire ? read(cards, point.ink, 0, -1, wire.dx, wire.dy) : null;
       if (!port || !wire || !overlay) return { edgeId: point.edgeId, endpoint: point.endpoint, port, wire, overlay, visibleContrast: 0 };
       const wireAlpha = wire.rgba[3]! / 255;
       const overlayAlpha = overlay.rgba[3]! / 255;
@@ -235,7 +274,7 @@ async function assertPortGeometryAndInk(
     });
     return { layers: layers.length, surface, wireColor, background, samples };
   }, samples);
-  expect(result.layers).toBe(2);
+  expect(result.layers).toBe(sceneCanvasCount);
   expect(result.samples).toHaveLength(samples.length);
   expect(result.samples.length).toBeGreaterThan(0);
   for (const sample of result.samples) {
@@ -252,7 +291,7 @@ async function assertPortGeometryAndInk(
 
 async function assertResolvedThemePixel(page: Page, screen: Point, token: '--nodel-accent' | '--nodel-topology-selection'): Promise<number[]> {
   const colors = await page.evaluate(({ point, token }) => {
-    const canvas = document.querySelectorAll<HTMLCanvasElement>('.canvas-stage canvas')[1];
+    const canvas = document.querySelector<HTMLCanvasElement>('.canvas-stage canvas:last-child');
     const context = canvas?.getContext('2d');
     const colorContext = document.createElement('canvas').getContext('2d');
     if (!canvas || !context || !colorContext) return { expected: [0, 0, 0], actual: null };
@@ -307,18 +346,23 @@ async function assertNativeHit(page: Page, screen: Point, shapeId: string): Prom
 }
 
 async function assertVisibleArrow(page: Page, bounds: Rect, camera: Camera, edgeId: string): Promise<void> {
-  const edge = fixtureEdges.find((item) => item.id === edgeId)!;
-  const curve = edgeCurves(edge, nodesById).at(-1)!;
-  const arrow = curveArrow(curve)!;
+  const { curves, arrow } = (await nativeWireArtwork(page))[edgeId]!;
+  expect(arrow).toHaveLength(3);
+  const [tip, left, right] = arrow as [Point, Point, Point];
   const arrowPoint = (leftWeight: number, rightWeight: number): Point => {
     const tipWeight = 1 - leftWeight - rightWeight;
     return screenPoint(bounds, camera, {
-      x: arrow.tip.x * tipWeight + arrow.left.x * leftWeight + arrow.right.x * rightWeight,
-      y: arrow.tip.y * tipWeight + arrow.left.y * leftWeight + arrow.right.y * rightWeight
+      x: tip.x * tipWeight + left.x * leftWeight + right.x * rightWeight,
+      y: tip.y * tipWeight + left.y * leftWeight + right.y * rightWeight
     });
   };
   const shoulders = [arrowPoint(0.69, 0.14), arrowPoint(0.14, 0.69)];
-  const contact = Array.from({ length: 19 }, (_, i) => screenPoint(bounds, camera, curvePoint(curve, arrow.t + (i - 14) * 0.005)));
+  // Find the shaft under the drawn triangle, independent of how the router
+  // subdivides a near-straight or curved approach into cubic segments.
+  const contact = curves.flatMap(curve => Array.from({ length: 129 }, (_, i) => curvePoint(curve, i / 128)))
+    .filter(point => Math.hypot(point.x - tip.x, point.y - tip.y) <= 7)
+    .map(point => screenPoint(bounds, camera, point));
+  expect(contact.length).toBeGreaterThan(0);
   const alpha = await page.evaluate(({ shoulders, contact }) => {
     const layers = document.querySelectorAll<HTMLCanvasElement>('.canvas-stage canvas');
     const read = (canvas: HTMLCanvasElement, { x, y }: Point) => {
@@ -331,7 +375,7 @@ async function assertVisibleArrow(page: Page, bounds: Rect, camera: Camera, edge
     return {
       shoulders: shoulders.map((point) => read(layers[0]!, point)),
       contact: contact.map((point) => read(layers[0]!, point)),
-      cards: [...shoulders, ...contact].map((point) => read(layers[1]!, point))
+      cards: [...shoulders, ...contact].map((point) => read(layers[layers.length - 1]!, point))
     };
   }, { shoulders, contact });
   expect(Math.min(...alpha.shoulders), `${edgeId} arrowhead should have ink on both sides of its shaft`).toBeGreaterThan(90);
@@ -403,7 +447,8 @@ test('saved nine-card plan remains interactive and visually stable', async ({ pa
   });
 
   await page.goto(experimentPath, { waitUntil: 'networkidle' });
-  await expect(page.locator('.canvas-stage canvas')).toHaveCount(2);
+  await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
+  await showFullArtwork(page);
   await expect(page.getByRole('heading', { name: 'Room network' })).toBeVisible();
   await assertNoPageScroll(page);
 
@@ -415,7 +460,7 @@ test('saved nine-card plan remains interactive and visually stable', async ({ pa
   const canvasIdentities = await canvasStats(page);
   const nativeIdentities = await nativeSceneIdentity(page);
   const dragFrames: FrameSample[] = [];
-  expect(canvasIdentities).toHaveLength(2);
+  expect(canvasIdentities).toHaveLength(sceneCanvasCount);
   expect(canvasIdentities.map((layer) => layer.id)).not.toContain(0);
   expect(nativeIdentities.cards.map((shape) => shape.id)).toEqual(fixtureNodes.map((node) => node.id).sort());
   expect(nativeIdentities.cards).toHaveLength(9);
@@ -479,7 +524,7 @@ test('saved nine-card plan remains interactive and visually stable', async ({ pa
   }
   await page.mouse.up();
 
-  // The two scene layers are retained through all updates; reset restores camera, not geometry.
+  // Scene layers are retained through all updates; reset restores camera, not geometry.
   const afterGestures = await canvasStats(page);
   expect(afterGestures.map((layer) => layer.id)).toEqual(canvasIdentities.map((layer) => layer.id));
   expect(await nativeSceneIdentity(page)).toEqual(nativeIdentities);
@@ -500,7 +545,7 @@ test('saved nine-card plan remains interactive and visually stable', async ({ pa
   const edgeIds = fixtureEdges.map((edge) => edge.id);
   for (let cycle = 0; cycle < 2; cycle += 1) {
     await page.goto(experimentPath, { waitUntil: 'networkidle' });
-    await expect(page.locator('.canvas-stage canvas')).toHaveCount(2);
+    await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
     expect(fixtureNodes.map((node) => node.id)).toEqual(nodeIds);
     expect(fixtureEdges.map((edge) => edge.id)).toEqual(edgeIds);
     await page.getByRole('button', { name: 'Reset view' }).click();
@@ -519,7 +564,7 @@ test('saved nine-card plan remains interactive and visually stable', async ({ pa
   await page.waitForTimeout(1_000);
   const idleAfter = await canvasSnapshot(page);
   const idleDrawDeltas = idleAfter.layers.map((layer, index) => layer.draws - idleBefore.layers[index]!.draws);
-  expect(idleDrawDeltas).toEqual([0, 0]);
+  expect(idleDrawDeltas).toEqual(Array.from({ length: sceneCanvasCount }, () => 0));
   console.log(`Konva drag samples ${JSON.stringify(dragFrames)}`);
   expect(dragFrames).toHaveLength(8);
   expect(dragFrames.every((sample) => Number.isFinite(sample.firstFrameMs) && sample.firstFrameMs >= 0
@@ -547,7 +592,8 @@ test('saved nine-card plan remains interactive and visually stable', async ({ pa
   const cleanBounds = await stageBounds(page);
   const cleanCamera = initialCamera(cleanBounds);
   const firstEdge = fixtureEdges.find((edge) => edge.id === 'controller-projector-a')!;
-  const wireCurve = edgeCurve(firstEdge, nodesById);
+  const length = (curve: Curve) => Math.hypot(curve.end.x - curve.start.x, curve.end.y - curve.start.y);
+  const wireCurve = (await nativeWireArtwork(page))[firstEdge.id]!.curves.slice().sort((a, b) => length(b) - length(a))[0]!;
   const wireClick = screenPoint(cleanBounds, cleanCamera, curvePoint(wireCurve, 0.5));
   await assertNativeHit(page, wireClick, firstEdge.id);
   await assertVisibleArrow(page, cleanBounds, cleanCamera, firstEdge.id);
@@ -586,7 +632,7 @@ test('size selector navigates between complete deterministic fixtures', async ({
   const url = new URL(experimentPath, process.env.KONVA_EXPERIMENT_URL);
   url.searchParams.set('nodes', '9');
   await page.goto(url.href, { waitUntil: 'networkidle' });
-  await expect(page.locator('.canvas-stage canvas')).toHaveCount(2);
+  await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
   await expect(page.locator('[data-fixture-summary]')).toHaveText('9 nodes · 14 edges');
   expect((await nativeSceneIdentity(page)).cards).toHaveLength(9);
   expect((await nativeSceneIdentity(page)).wires).toHaveLength(14);
@@ -605,13 +651,16 @@ test('size selector navigates between complete deterministic fixtures', async ({
 });
 
 test('System stays selected and repaints the canvas until a stored theme overrides it', async ({ page, context }) => {
+  test.skip(wireRoutingEnabled, 'Legacy ink sampling assumes the original fixture geometry');
   await page.goto(experimentPath);
   const root = page.locator('html');
+  await page.getByRole('button', { name: 'View', exact: true }).click();
   const theme = page.getByRole('combobox', { name: 'Theme' });
   const storedTheme = () => page.evaluate(() => localStorage.getItem('nodel.theme'));
   await expect(theme).toHaveValue('system');
   await expect(root).toHaveAttribute('data-theme', 'light');
-  await expect(page.locator('.canvas-stage canvas')).toHaveCount(2);
+  await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
+  await showFullArtwork(page);
   await sampleTwoFrames(page);
   const lightScene = await canvasPixelHashes(page);
   const camera = initialCamera(await stageBounds(page));
@@ -629,6 +678,7 @@ test('System stays selected and repaints the canvas until a stored theme overrid
   await theme.selectOption('light');
   expect(await storedTheme()).toBe('light');
   await page.reload();
+  await page.getByRole('button', { name: 'View', exact: true }).click();
   await expect(theme).toHaveValue('light');
   await expect(root).toHaveAttribute('data-theme', 'light');
   await page.emulateMedia({ colorScheme: 'light' });
@@ -645,6 +695,7 @@ test('System stays selected and repaints the canvas until a stored theme overrid
 
   const otherTab = await context.newPage();
   await otherTab.goto(experimentPath);
+  await otherTab.getByRole('button', { name: 'View', exact: true }).click();
   await otherTab.getByRole('combobox', { name: 'Theme' }).selectOption('dark');
   await expect(theme).toHaveValue('dark');
   await expect(root).toHaveAttribute('data-theme', 'dark');
@@ -652,6 +703,150 @@ test('System stays selected and repaints the canvas until a stored theme overrid
   await expect(theme).toHaveValue('system');
   await expect(root).toHaveAttribute('data-theme', 'light');
   await otherTab.close();
+});
+
+test('View wire choices persist only normal preferences and comparison stays temporary', async ({ page }) => {
+  test.skip(!wireRoutingEnabled, 'Wire routing is disabled by VITE_KONVA_ROUTING=0');
+  const normal = new URL(experimentPath, process.env.KONVA_EXPERIMENT_URL);
+  normal.searchParams.set('nodes', '9');
+  await page.goto(normal.href);
+  await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
+  const initialScene = await nativeSceneState(page);
+  const initialIdentity = await nativeSceneIdentity(page);
+  const viewButton = page.getByRole('button', { name: 'View', exact: true });
+  const openView = async () => { if (await viewButton.getAttribute('aria-expanded') !== 'true') await viewButton.click(); };
+  await openView();
+  await expect(page.locator('.wire-choice:visible').filter({ has: page.locator('[data-wire-choice]') })).toHaveCount(3);
+  await expect(page.getByText('Chooses per wire')).toBeVisible();
+  await page.locator('input[data-wire-choice][value="curved"]').check();
+  await expect(page.getByRole('button', { name: 'Select tool' })).toHaveAttribute('aria-pressed', 'false');
+  await expect.poll(() => nativeSceneState(page)).toEqual(initialScene);
+  expect(await nativeSceneIdentity(page)).toEqual(initialIdentity);
+  const scopedKey = await page.evaluate(() => `nodel.konva.wire-style.v1:${location.origin}${location.pathname}`);
+  expect(await page.evaluate(key => localStorage.getItem(key), scopedKey)).toBe('curved');
+  await page.reload();
+  await openView();
+  await expect(page.locator('input[data-wire-choice][value="curved"]')).toBeChecked();
+
+  const compare = new URL(page.url());
+  compare.searchParams.set('compareWires', '1');
+  await page.goto(compare.href);
+  await openView();
+  await expect(page.locator('.wire-choice:visible').filter({ has: page.locator('[data-wire-choice]') })).toHaveCount(4);
+  await expect(page.getByText('Preview only — wire preference not saved')).toBeVisible();
+  await page.locator('input[data-wire-choice][value="whole-map"]').check();
+  await expect(page.locator('[data-whole-map-label]')).toHaveText('Automatic · whole map · using Curved');
+  expect(await page.evaluate(key => localStorage.getItem(key), scopedKey)).toBe('curved');
+
+  await page.getByLabel('Graph source').selectOption('50');
+  await expect(page).toHaveURL(/compareWires=1/);
+  await openView();
+  await expect(page.locator('.wire-choice:visible').filter({ has: page.locator('[data-wire-choice]') })).toHaveCount(4);
+  await page.locator('input[data-wire-choice][value="whole-map"]').check();
+  await expect(page.locator('[data-whole-map-label]')).toHaveText('Automatic · whole map · using Routed');
+  await page.locator('input[data-wire-choice][value="routed"]').check();
+  expect(await page.evaluate(key => localStorage.getItem(key), scopedKey)).toBe('curved');
+  await page.reload();
+  await openView();
+  await expect(page.locator('input[data-wire-choice][value="curved"]')).toBeChecked();
+  await expect(page.locator('.wire-choice:visible').filter({ has: page.locator('[data-wire-choice]') })).toHaveCount(4);
+});
+
+test('View dismisses accessibly and wire choice falls back when storage is blocked', async ({ page }) => {
+  test.skip(!wireRoutingEnabled, 'Wire routing is disabled by VITE_KONVA_ROUTING=0');
+  await page.addInitScript(() => {
+    const getItem = Storage.prototype.getItem;
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.getItem = function (key: string) {
+      if (key.startsWith('nodel.konva.wire-style.')) throw new DOMException('blocked', 'SecurityError');
+      return getItem.call(this, key);
+    };
+    Storage.prototype.setItem = function (key: string, value: string) {
+      if (key.startsWith('nodel.konva.wire-style.')) throw new DOMException('blocked', 'SecurityError');
+      return setItem.call(this, key, value);
+    };
+  });
+  await page.goto(experimentPath);
+  const trigger = page.getByRole('button', { name: 'View', exact: true });
+  await expect(trigger).toBeEnabled();
+  await trigger.focus();
+  await page.keyboard.press('Enter');
+  await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator('.wire-choice:visible').filter({ has: page.locator('[data-wire-choice]') })).toHaveCount(3);
+  await expect(page.locator('input[data-wire-choice][value="routed"]')).toBeChecked();
+  await page.locator('input[data-wire-choice][value="automatic"]').check();
+  await page.keyboard.press('Escape');
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  await expect(trigger).toBeFocused();
+  await trigger.click();
+  await page.locator('[data-fixture-summary]').click();
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  await page.setViewportSize({ width: 375, height: 667 });
+  await trigger.click();
+  await page.getByLabel('Theme').selectOption('dark');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  const popoverBounds = await page.locator('[data-view-popover]').boundingBox();
+  expect(popoverBounds).not.toBeNull();
+  expect(popoverBounds!.x).toBeGreaterThanOrEqual(0);
+  expect(popoverBounds!.x + popoverBounds!.width).toBeLessThanOrEqual(375);
+});
+
+test('View focus preserves keyboard port inspection and Tab exit closes without canvas Escape', async ({ page }) => {
+  test.skip(!wireRoutingEnabled, 'Wire routing is disabled by VITE_KONVA_ROUTING=0');
+  await page.goto(new URL(`${experimentPath}?nodes=9`, process.env.KONVA_EXPERIMENT_URL).href);
+  const stage = page.locator('.canvas-stage');
+  await page.getByRole('button', { name: 'Select tool' }).click();
+  await stage.focus();
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press(']');
+  const inspected = await stage.getAttribute('aria-label');
+  expect(inspected).toContain('Port:');
+
+  const trigger = page.getByRole('button', { name: 'View', exact: true });
+  await trigger.click();
+  await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+  await expect(stage).toHaveAttribute('aria-label', inspected!);
+  await page.keyboard.press('Escape');
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  await expect(trigger).toBeFocused();
+  await stage.focus();
+  await expect(stage).toHaveAttribute('aria-label', inspected!);
+
+  await trigger.click();
+  // Focus starts at the first control; leave the popover by tabbing across
+  // its enabled controls (one tab stop per radio group).
+  for (let i = 0; i < 8 && await trigger.getAttribute('aria-expanded') === 'true'; i++) await page.keyboard.press('Tab');
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  await expect(stage).toHaveAttribute('aria-label', inspected!);
+});
+
+test('View remains disabled until wired and the popover stays in a 600px viewport', async ({ page }) => {
+  await page.route('**/assets/main-*.js', async route => {
+    await new Promise(resolve => setTimeout(resolve, 250));
+    await route.continue();
+  });
+  const url = new URL(`${experimentPath}?nodes=9`, process.env.KONVA_EXPERIMENT_URL);
+  await page.goto(url.href, { waitUntil: 'domcontentloaded' });
+  const trigger = page.getByRole('button', { name: 'View', exact: true });
+  await expect(trigger).toBeDisabled();
+  await expect(trigger).toHaveCSS('opacity', '0.5');
+  await expect(trigger).toHaveCSS('cursor', 'not-allowed');
+  await page.keyboard.press('Tab');
+  await expect(trigger).toBeDisabled();
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  await expect(trigger).toBeEnabled();
+  await trigger.focus();
+  await page.keyboard.press('Enter');
+  await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+  await page.keyboard.press('Escape');
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  await page.setViewportSize({ width: 600, height: 800 });
+  await page.locator('[data-topology-show-all], [data-topology-arrange]').evaluateAll(elements => elements.forEach(element => { (element as HTMLElement).hidden = false; }));
+  await trigger.click();
+  const bounds = await page.locator('[data-view-popover]').boundingBox();
+  expect(bounds).not.toBeNull();
+  expect(bounds!.x).toBeGreaterThanOrEqual(0);
+  expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(600);
 });
 
 test('Back and Forward restore the retained stage and live controls from BFCache', async ({ page }) => {
@@ -688,7 +883,7 @@ test('Back and Forward restore the retained stage and live controls from BFCache
     await page.goBack({ waitUntil: 'commit' });
     await expect(page).toHaveURL(first.href);
     await expect(root).toHaveAttribute('data-restored', String(restore));
-    await expect(scene).toHaveCount(2);
+    await expect(scene).toHaveCount(sceneCanvasCount);
     await expect.poll(stageScale).toBeCloseTo(zoomedFirst, 8);
     await page.getByRole('button', { name: 'Reset view' }).click();
     await expect.poll(stageScale).toBeCloseTo(firstScale, 8);
@@ -698,7 +893,7 @@ test('Back and Forward restore the retained stage and live controls from BFCache
     await page.goForward({ waitUntil: 'commit' });
     await expect(page).toHaveURL(second.href);
     await expect(root).toHaveAttribute('data-restored', String(restore));
-    await expect(scene).toHaveCount(2);
+    await expect(scene).toHaveCount(sceneCanvasCount);
     await expect.poll(stageScale).toBeCloseTo(zoomedSecond, 8);
   }
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false })));

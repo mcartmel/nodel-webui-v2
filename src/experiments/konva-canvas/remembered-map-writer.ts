@@ -24,7 +24,7 @@ function ownerOf(id: string): string | undefined {
 }
 
 export type RememberedSourceEpoch = symbol;
-type BarrierKind = 'forget' | 'clear' | 'import';
+type BarrierKind = 'forget' | 'clear' | 'import' | 'batch';
 type WriteKind = 'layout' | 'history' | BarrierKind;
 
 /** Create with the view, even before IDB resolves. Capture when evidence/geometry is produced,
@@ -170,6 +170,26 @@ export class RememberedMapWriter {
     });
   }
 
+  /** Save a reviewed position batch without staging it or consuming newer jobs.
+   * Run after earlier writes, and use their acknowledged CAS revision, not a
+   * fresh read that would silently stomp another tab. No history is included. */
+  commitPositions(positions: ReadonlyMap<string, SessionCardPosition>, check: () => boolean): Promise<RememberedCommit> {
+    const cards = new Map([...positions].map(([key, point]) => [key, { ...point }] as const));
+    return this.exclusive('batch', async () => {
+      if (!check()) return { status: 'obsolete' };
+      const staged = this.captureLayout();
+      const guard = this.guard();
+      const result = await this.store.mergeLayout(this.current, { cards }, { ...guard, check: () => guard.check() && check() }, staged);
+      if (result.status === 'committed') {
+        // Acknowledge the captured intents that this batch consumed, not the
+        // replacement geometry. The journal must drop superseded intents before
+        // it checkpoints against the new durable revision.
+        this.report(result, 'batch', this.ackLayout(staged));
+      }
+      return result;
+    }, true);
+  }
+
   dispose(): void {
     this.lifetime.abort();
     this.stopTimers();
@@ -182,9 +202,15 @@ export class RememberedMapWriter {
 
   private ackLayout(saved: ReturnType<RememberedMapWriter['captureLayout']>) {
     // Stage clones each value. An unrelated change arriving during IDB survives.
-    for (const [key, value] of saved.positions) if (this.pending.positions.get(key) === value) this.pending.positions.delete(key);
-    if (this.pending.camera === saved.camera) this.pending.camera = undefined;
+    const positions = new Map<string, SessionCardPosition | null>();
+    for (const [key, value] of saved.positions) if (this.pending.positions.get(key) === value) {
+      positions.set(key, value);
+      this.pending.positions.delete(key);
+    }
+    const camera = this.pending.camera === saved.camera ? saved.camera : undefined;
+    if (camera !== undefined) this.pending.camera = undefined;
     this.layoutFailed = false;
+    return { positions, ...(camera === undefined ? {} : { camera }) };
   }
 
   private guard(): RememberedGuard {
@@ -192,7 +218,7 @@ export class RememberedMapWriter {
     return { signal, check: () => !signal.aborted && !this.gesture && !this.paused };
   }
 
-  private async exclusive(kind: BarrierKind, operation: () => Promise<RememberedCommit>): Promise<RememberedCommit> {
+  private async exclusive(kind: BarrierKind, operation: () => Promise<RememberedCommit>, reportedByOperation = false): Promise<RememberedCommit> {
     if (this.barrier || this.lifetime.signal.aborted || this.cleared || this.gesture || this.paused) return { status: 'obsolete' };
     let release!: () => void;
     this.barrier = new Promise<void>((resolve) => { release = resolve; });
@@ -202,7 +228,7 @@ export class RememberedMapWriter {
       if (this.lifetime.signal.aborted || this.gesture || this.paused) return { status: 'obsolete' };
       if (this.halted) return { status: 'conflict' };
       const result = await operation();
-      this.report(result, kind);
+      if (!reportedByOperation || result.status !== 'committed') this.report(result, kind);
       return result;
     } finally { this.barrier = undefined; release(); this.schedule(); }
   }

@@ -5,6 +5,16 @@ const ROW_LIMIT = 256;
 const BYTE_LIMIT = 128 * 1024;
 const MAX_AGE_MS = 10 * 60 * 1000;
 const keyFor = (pathname: string) => `nodel.topology-canvas.pending-edits.v1:${pathname}`;
+const sized = (raw: string) => raw.length <= BYTE_LIMIT && new TextEncoder().encode(raw).byteLength <= BYTE_LIMIT;
+function encode(revision: number, edits: RememberedLayout): string | undefined {
+  if (edits.cards.size > ROW_LIMIT) return;
+  const raw = JSON.stringify({ revision, time: Date.now(), positions: [...edits.cards], camera: edits.camera });
+  return sized(raw) ? raw : undefined;
+}
+
+export function fitsRememberedEditJournal(revision: number, edits: RememberedLayout): boolean {
+  return encode(revision, edits) !== undefined;
+}
 
 /** A bounded reload bridge, not another copy of the map. The IndexedDB CAS
  * revision must still match before an interrupted edit can be replayed. */
@@ -25,7 +35,7 @@ export class RememberedEditJournal {
     const raw = this.replay;
     this.replay = null;
     if (!raw) return;
-    if (raw.length <= BYTE_LIMIT && new TextEncoder().encode(raw).byteLength <= BYTE_LIMIT) {
+    if (sized(raw)) {
       try {
         const envelope = JSON.parse(raw) as { revision?: unknown; time?: unknown; positions?: unknown; camera?: unknown };
         const { time, revision: base, positions, camera: rawCamera } = envelope;
@@ -48,19 +58,14 @@ export class RememberedEditJournal {
     return undefined;
   }
 
-  checkpoint(revision: number, edits: RememberedLayout): boolean {
-    if (!edits.cards.size && edits.camera === undefined) { this.clear(); return true; }
+  checkpoint(revision: number, edits: RememberedLayout): 'protected' | 'oversized' | 'unavailable' {
+    if (!edits.cards.size && edits.camera === undefined) { this.clear(); return 'protected'; }
+    const raw = encode(revision, edits);
     try {
-      if (edits.cards.size <= ROW_LIMIT) {
-        const raw = JSON.stringify({ revision, time: Date.now(), positions: [...edits.cards], camera: edits.camera });
-        if (raw.length <= BYTE_LIMIT && new TextEncoder().encode(raw).byteLength <= BYTE_LIMIT) {
-          sessionStorage.setItem(this.key, raw);
-          return true;
-        }
-      }
+      if (raw !== undefined) { sessionStorage.setItem(this.key, raw); return 'protected'; }
     } catch { /* Storage denied and quota exceeded have the same fallback. */ }
     this.clear();
-    return false;
+    return raw === undefined ? 'oversized' : 'unavailable';
   }
 
   clear(): void {

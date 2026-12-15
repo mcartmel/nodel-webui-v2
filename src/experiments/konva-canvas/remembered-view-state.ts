@@ -4,7 +4,7 @@ import { previewCacheFromRead, RememberedMapStore, type RememberedCommit, type R
 import { RememberedMapSource, RememberedMapWriter } from './remembered-map-writer';
 import type { RememberedHistoryWarning, RememberedLayout } from './remembered-map-model';
 import type { SessionCamera, SessionCardPosition } from './session-layout';
-import { RememberedEditJournal } from './remembered-edit-journal';
+import { fitsRememberedEditJournal, RememberedEditJournal } from './remembered-edit-journal';
 
 const samePosition = (a: SessionCardPosition | undefined, b: SessionCardPosition) => a?.x === b.x && a.y === b.y && a.pinned === b.pinned;
 const sameCamera = (a: SessionCamera | undefined, b: SessionCamera) => a?.cx === b.cx && a.cy === b.cy && a.scale === b.scale;
@@ -24,10 +24,13 @@ export class RememberedViewState {
   private buffered: RememberedDelta[] = [];
   private writer: RememberedMapWriter | undefined;
   private ready = false;
+  private resolveRead: (() => void) | undefined;
+  private readonly initialRead = new Promise<void>(resolve => { this.resolveRead = resolve; });
   private gesture = false;
   private paused = false;
   private disposed = false;
   private layoutInvalid = false;
+  private temporary = false;
   private readonly warnings = new Map<string, string>();
   private changed: (() => void) | undefined;
   private layoutLoaded: ((mountedPins: ReadonlyMap<string, boolean>, previousPin: ((key: string) => boolean | undefined) | undefined) => void) | undefined;
@@ -38,11 +41,13 @@ export class RememberedViewState {
   get version() { return this.revision; }
   get loading() { return !this.ready; }
   get conflicted() { return this.writer?.conflicted === true; }
+  get temporaryLayout() { return this.temporary; }
   get retired() { return this.disposed || this.cleared; }
-  get canWrite() { return this.writer !== undefined && !this.writer.conflicted && !this.disposed && !this.cleared; }
+  get canWrite() { return this.writer !== undefined && !this.writer.conflicted && !this.retired && !this.temporary; }
   get canImport() { return this.canWrite && !this.layoutInvalid && !this.paused; }
   onChange(callback: () => void) { this.changed = callback; }
   onLayoutLoaded(callback: NonNullable<RememberedViewState['layoutLoaded']>) { this.layoutLoaded = callback; }
+  waitForRead(): Promise<void> { return this.initialRead; }
 
   /** The previous pin of a first live-first edit is unknown until the durable baseline arrives. */
   awaitingInitialPin(key: string): boolean { return !this.ready && !this.edits.has(key); }
@@ -105,7 +110,7 @@ export class RememberedViewState {
       this.buffered = [];
       this.changed?.();
       return;
-    }
+    } finally { this.resolveRead?.(); }
   }
 
   stage(delta: RememberedDelta): void {
@@ -124,18 +129,18 @@ export class RememberedViewState {
     if (samePosition(before, position) && !superseded) return;
     this.positions.set(key, position);
     this.revision++;
-    if (operator) this.edits.set(key, position);
+    if (operator && !this.temporary) this.edits.set(key, position);
     // Identical restores (including adjusted automatic placements of saved rows)
     // are not layout edits. Provisional positions wait for the readback baseline.
-    if (this.ready && !this.layoutInvalid && (operator || !saved)) this.stage({ positions: new Map([[key, position]]) });
+    if (this.ready && !this.layoutInvalid && !this.temporary && (operator || !saved)) this.stage({ positions: new Map([[key, position]]) });
   }
 
   setCamera(value: SessionCamera, operator = false): void {
     if (this.cleared || sameCamera(this.camera, value)) return;
     this.camera = value;
     this.revision++;
-    if (operator) this.cameraEdit = value;
-    if (this.ready && !this.layoutInvalid) this.stage({ camera: value });
+    if (operator && !this.temporary) this.cameraEdit = value;
+    if (this.ready && !this.layoutInvalid && !this.temporary) this.stage({ camera: value });
   }
 
   operatorSettled(): void { this.checkpoint(); }
@@ -149,6 +154,7 @@ export class RememberedViewState {
       if (!isRememberedKey(key)) continue;
       this.pending.delete(key);
       this.positions.set(key, position);
+      if (this.temporary) continue;
       if (unresolvedPins?.has(key)) {
         this.awaitingPin.set(key, position);
         this.edits.delete(key);
@@ -162,6 +168,39 @@ export class RememberedViewState {
     this.revision++;
     if (this.ready && !this.layoutInvalid) this.stage({ positions: changed });
     this.checkpoint();
+  }
+
+  needsPositionTransaction(positions: ReadonlyMap<string, SessionCardPosition>): boolean {
+    if (this.temporary || this.retired) return false;
+    return !fitsRememberedEditJournal(this.writer?.revision ?? 0, {
+      cards: new Map([...this.edits, ...positions]), ...(this.cameraEdit ? { camera: this.cameraEdit } : {})
+    });
+  }
+
+  /** Review is owned by the renderer. A failure never installs staged geometry. */
+  async commitPositions(positions: ReadonlyMap<string, SessionCardPosition>, check: () => boolean): Promise<RememberedCommit> {
+    if (this.loading || this.paused || this.gesture || this.retired || !check()) return { status: 'obsolete' };
+    if (this.conflicted) return { status: 'conflict' };
+    if (!this.canWrite || !this.writer || this.layoutInvalid) return { status: 'failed', warning: {
+      section: this.layoutInvalid ? 'layout' : 'storage', code: this.layoutInvalid ? 'invalid' : 'unavailable'
+    } };
+    return this.writer.commitPositions(positions, check);
+  }
+
+  /** Publish only after the scene lease confirms this generation is still live. */
+  publishPositions(positions: ReadonlyMap<string, SessionCardPosition>, temporary: boolean): void {
+    if (this.retired) return;
+    if (temporary) {
+      // Older independent queued edits may still finish. This geometry and any
+      // derived camera/placement must never be added to their durable batch.
+      this.temporary = true;
+    }
+    for (const [key, point] of positions) {
+      this.pending.delete(key);
+      this.positions.set(key, point);
+    }
+    this.revision++;
+    this.changed?.();
   }
 
   snapshot(): RememberedLayout {
@@ -206,6 +245,7 @@ export class RememberedViewState {
   }
 
   async clear(): Promise<RememberedCommit> {
+    if (!this.canWrite) return { status: 'obsolete' };
     const result = await this.writer?.clear() ?? { status: 'obsolete' };
     if (result.status === 'committed') {
       this.pending.clear();
@@ -219,7 +259,7 @@ export class RememberedViewState {
   setGesture(value: boolean) { this.gesture = value; this.writer?.setGestureActive(value); }
   setFrozen(value: boolean) { this.paused = value; this.writer?.setPaused(value); }
   flush() { void this.writer?.flush(); }
-  dispose() { this.disposed = true; this.writer?.dispose(); this.buffered = []; this.changed = undefined; this.layoutLoaded = undefined; }
+  dispose() { this.disposed = true; this.resolveRead?.(); this.writer?.dispose(); this.buffered = []; this.changed = undefined; this.layoutLoaded = undefined; }
 
   warn(warning: RememberedWarning | RememberedHistoryWarning): void {
     const { section, code } = warning;
@@ -234,14 +274,17 @@ export class RememberedViewState {
   }
 
   private checkpoint() {
-    if (!this.canWrite || !this.writer || this.layoutInvalid) return;
-    if (!this.journal.checkpoint(this.writer.revision, { cards: this.edits, ...(this.cameraEdit ? { camera: this.cameraEdit } : {}) })) {
+    if (!this.writer || this.writer.conflicted || this.retired || this.layoutInvalid) return;
+    const result = this.journal.checkpoint(this.writer.revision, { cards: this.edits, ...(this.cameraEdit ? { camera: this.cameraEdit } : {}) });
+    if (result !== 'protected') {
       void this.writer.flush();
-      if (!this.warnings.has('layout:journal')) {
-        this.warnings.set('layout:journal', 'Recent edits could not be queued for safe reload. Keep this page open until the save completes.');
+      const warning = result === 'oversized' ? 'Recent edits exceed the temporary reload limit. Keep this page open until the save completes.'
+        : 'Temporary reload storage is unavailable. Keep this page open until the save completes.';
+      if (this.warnings.get('layout:journal') !== warning) {
+        this.warnings.set('layout:journal', warning);
         this.changed?.();
       }
-    }
+    } else if (this.warnings.delete('layout:journal')) this.changed?.();
   }
 
   /** The journal tracks unacknowledged operator intent independently of the
@@ -259,17 +302,26 @@ export class RememberedViewState {
 
   private report(result: RememberedCommit, kind?: string, delta?: RememberedDelta) {
     if (result.status === 'committed') {
+      // For a replacement batch, delta describes consumed queued intent, not
+      // the final rows. Remove that intent before rebasing the reload journal.
       if (delta) this.ackUnchanged(delta);
       if (kind === 'clear') {
         this.edits.clear();
         this.cameraEdit = undefined;
         this.journal.clear();
-      } else if (kind === 'layout' || kind === 'history') this.checkpoint();
+      } else if (kind === 'layout' || kind === 'history' || kind === 'batch') this.checkpoint();
+      if ((kind === 'layout' || kind === 'batch' || kind === 'import') && this.warnings.delete('layout:save')) this.changed?.();
       // Barrier methods discard overlapped edits and checkpoint against the new revision below their await.
     } else if (result.status === 'conflict') {
       this.journal.clear();
       this.warn({ section: 'storage', code: 'conflict' });
     }
-    else if (result.status === 'failed') this.warn(result.warning);
+    else if (result.status === 'failed') {
+      if (kind === 'batch') return; // The active dialog reports an uncommitted operation, not a dirty layout.
+      if (kind === 'layout' || kind === 'import') {
+        this.warnings.set('layout:save', `Layout not saved (${result.warning.code === 'limit' ? 'durable limit reached' : result.warning.code}). You can export the current layout.`);
+        this.changed?.();
+      } else this.warn(result.warning);
+    }
   }
 }

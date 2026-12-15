@@ -1,4 +1,5 @@
-import { createCardFootprint, footprintHeight, MAX_PORT_ROWS } from './card-footprint';
+import { createCardFootprint, footprintHeight, FOOTPRINT_GUTTER, MAX_PORT_ROWS } from './card-footprint';
+import { projectedFootprintPreference } from './footprint-preferences';
 import { ownerFromName } from './enrichment-transport';
 import { cardHeight, NODE_WIDTH, type FixtureNode, type Point } from './fixture';
 import { applyRemoteDiscovery, buildLocalGraph, type LocalGraph, type LocalGraphNode } from './local-graph';
@@ -22,9 +23,10 @@ const pointForPort = (port: RememberedPort) => ({ nodeId: rememberedCardId(port.
 export const REMEMBERED_PIN_RESERVE_HEIGHT = footprintHeight({ left: MAX_PORT_ROWS, right: MAX_PORT_ROWS });
 
 export function projectRememberedWire(wire: RememberedWire): ProjectedLocalEdge {
-  return { id: rememberedEdgeId(wire.id), from: pointForPort(wire.from), to: pointForPort(wire.to),
+  const from = pointForPort(wire.from), to = pointForPort(wire.to);
+  return { id: rememberedEdgeId(wire.id), from, to,
     selfLoop: wire.row.ownerKey === wire.row.targetKey, reciprocal: false, bindingKind: wire.row.kind,
-    bindingAlias: wire.row.alias, ownerId: rememberedCardId(wire.row.ownerKey), historical: wire.evidence === 'historical' };
+    bindingAlias: wire.row.alias, ownerId: wire.row.kind === 'action' ? from.nodeId : to.nodeId, historical: wire.evidence === 'historical' };
 }
 
 /** The bounded late-placement search checks nearby card rectangles only. */
@@ -32,6 +34,8 @@ export class RememberedOccupancy {
   private readonly cells = new Map<string, Map<string, ReturnType<RememberedOccupancy['box']>>>();
   private readonly byId = new Map<string, string[]>();
   private readonly reservations = new Set<string>();
+  private readonly savedOnly = new Set<string>();
+  constructor(private readonly obstructionChanged?: (id: string) => void) {}
   bottom = 0;
   private reservedBottom = 0;
   get bottomIncludingPins() { return Math.max(this.bottom, this.reservedBottom); }
@@ -40,16 +44,32 @@ export class RememberedOccupancy {
     this.put(card.id, this.box(card, cardHeight(card)));
   }
 
-  syncPendingPins(pending: ReadonlyMap<string, SessionCardPosition>) {
-    for (const id of this.reservations) this.remove(id);
+  syncPendingPins(pending: ReadonlyMap<string, SessionCardPosition>, reserveSavedNeighbors = false) {
+    const retained = new Set<string>();
     this.reservedBottom = 0;
-    for (const [key, point] of pending) if (point.pinned) this.put(rememberedCardId(key),
-      this.box({ ...point, width: NODE_WIDTH }, REMEMBERED_PIN_RESERVE_HEIGHT), true);
+    for (const [key, point] of pending) if (point.pinned || reserveSavedNeighbors) {
+      const id = rememberedCardId(key);
+      // Mounted positions have already won over any baseline still being reconciled.
+      if (this.byId.has(id) && !this.reservations.has(id)) continue;
+      retained.add(id);
+      this.reserve(id, point, REMEMBERED_PIN_RESERVE_HEIGHT, !point.pinned);
+    }
+    for (const id of this.reservations) if (!retained.has(id)) this.remove(id);
   }
 
-  private put(id: string, box: ReturnType<RememberedOccupancy['box']>, reserved = false) {
-    this.remove(id);
-    if (reserved) { this.reservations.add(id); this.reservedBottom = Math.max(this.reservedBottom, box.bottom); }
+  reserve(id: string, position: Point, height: number, savedOnly = false) {
+    this.put(id, this.box({ ...position, width: NODE_WIDTH }, height), true, savedOnly);
+  }
+
+  private put(id: string, box: ReturnType<RememberedOccupancy['box']>, reserved = false, savedOnly = false) {
+    const cell = this.byId.get(id)?.[0];
+    const old = cell === undefined ? undefined : this.cells.get(cell)?.get(id);
+    const same = old && old.x === box.x && old.y === box.y && old.right === box.right && old.bottom === box.bottom;
+    if (reserved && !savedOnly) this.reservedBottom = Math.max(this.reservedBottom, box.bottom);
+    if (same && this.reservations.has(id) === reserved && this.savedOnly.has(id) === savedOnly) return;
+    this.remove(id, false);
+    if (old && (box.x > old.x || box.y > old.y || box.right < old.right || box.bottom < old.bottom)) this.obstructionChanged?.(id);
+    if (reserved) { this.reservations.add(id); if (savedOnly) this.savedOnly.add(id); }
     else this.bottom = Math.max(this.bottom, box.bottom);
     const cells = this.keys(box);
     this.byId.set(id, cells);
@@ -60,7 +80,8 @@ export class RememberedOccupancy {
     }
   }
 
-  remove(id: string): void {
+  remove(id: string, notify = true): void {
+    if (notify && this.byId.has(id)) this.obstructionChanged?.(id);
     for (const key of this.byId.get(id) ?? []) {
       const cell = this.cells.get(key)!;
       cell.delete(id);
@@ -68,6 +89,7 @@ export class RememberedOccupancy {
     }
     this.byId.delete(id);
     this.reservations.delete(id);
+    this.savedOnly.delete(id);
   }
 
   clear(card: FixtureNode, position: Point, gap = 28): boolean {
@@ -75,12 +97,32 @@ export class RememberedOccupancy {
   }
 
   pendingOverlaps(card: Point & { id: string; width: number }, height: number): boolean {
-    return this.intersects(card.id, this.box(card, height), true);
+    const box = this.box(card, height);
+    for (const key of this.keys(box)) for (const [id, placed] of this.cells.get(key) ?? []) {
+      if (id !== card.id && this.reservations.has(id) && box.x < placed.right && placed.x < box.right && box.y < placed.bottom && placed.y < box.bottom) return true;
+    }
+    return false;
   }
 
-  private intersects(cardId: string, box: ReturnType<RememberedOccupancy['box']>, pendingOnly = false): boolean {
+  /** One query of the new downward strip. The nearest obstacle determines every safe row. */
+  growthLimit(card: Point & { id: string; width: number }, oldHeight: number, desiredHeight: number) {
+    const gap = FOOTPRINT_GUTTER;
+    const box = { ...this.box(card, desiredHeight, gap), y: card.y + oldHeight };
+    let height = desiredHeight;
+    const blockers = new Set<string>();
+    for (const key of this.keys(box)) for (const [id, other] of this.cells.get(key) ?? []) {
+      if (id === card.id || other.right <= box.x || other.x >= box.right || other.bottom + gap <= box.y || other.y >= box.bottom) continue;
+      const room = Math.max(oldHeight, other.y - card.y - gap);
+      if (room > height) continue;
+      if (room < height) { height = room; blockers.clear(); }
+      blockers.add(id);
+    }
+    return { height, blockers };
+  }
+
+  private intersects(cardId: string, box: ReturnType<RememberedOccupancy['box']>): boolean {
     for (const key of this.keys(box)) for (const [id, placed] of this.cells.get(key) ?? []) {
-      if (id !== cardId && (!pendingOnly || this.reservations.has(id)) && box.x < placed.right && placed.x < box.right && box.y < placed.bottom && placed.y < box.bottom) return true;
+      if (id !== cardId && !this.savedOnly.has(id) && box.x < placed.right && placed.x < box.right && box.y < placed.bottom && placed.y < box.bottom) return true;
     }
     return false;
   }
@@ -131,10 +173,11 @@ interface RememberedSceneBatch {
 export class RememberedProjection {
   private readonly overlay = new RememberedOverlay();
   private readonly cards = new Work();
-  private readonly changedCards = new Set<string>();
+  private readonly changedCards = new Work();
   private readonly wires = new Work();
   private readonly deferred = new Set<string>();
   private readonly visible = new Set<string>();
+  private readonly publishedPorts = new Map<string, ReadonlySet<string>>();
   private readonly mountedWires = new Set<string>();
   private readonly changedWires = new Set<string>();
   private readonly preferred = new Map<string, Point>();
@@ -143,22 +186,25 @@ export class RememberedProjection {
   private readonly unmountedAssignments = new Map<string, RememberedAssignment>();
   private showAll = false;
   private graph?: LocalGraph;
-  private historyTail: PreviewObservations | undefined;
+  private historyTail: { rows: PreviewObservations; cardIndex: number; wireIndex: number } | undefined;
 
   constructor(private readonly state: RememberedViewState, private readonly isNear: (point: Point) => boolean) {}
 
-  get pending() { return !!this.historyTail || this.cards.size + this.wires.size > 0; }
+  get pending() { return !!this.historyTail || this.changedCards.size + this.cards.size + this.wires.size > 0; }
   get deferredCount() { return this.deferred.size; }
   get hasLiveGraph() { return this.graph !== undefined; }
 
   attach(graph: LocalGraph, evidence: Iterable<RememberedOwnerEvidence>, at: number, positions?: ReadonlyMap<string, Point>) {
     // Serialize a live handoff against the complete accepted baseline, even if
     // the network wins the race against the first post-paint hydration frame.
-    this.finishHistory();
+    // An unavailable/empty scan has no evidence to reconcile. Do not force
+    // the entire saved map through the overlay on the first paint's stack.
+    const owners = [...evidence];
+    if (graph.nodes.size || owners.length) this.finishHistory();
     this.graph = graph;
     const membership = selectLocalGraphMembership(graph);
     this.observe(graph.nodes.values(), at);
-    for (const owner of evidence) this.change(this.overlay.reconcileOwner(owner));
+    for (const owner of owners) this.change(this.overlay.reconcileOwner(owner));
     for (const id of membership.deferred) {
       const { key } = graph.nodes.get(id)!;
       if (!this.overlay.displayedCard(key)) this.deferred.add(key);
@@ -187,18 +233,28 @@ export class RememberedProjection {
     for (const card of history.cards) (keys.has(card.key) ? first : rest).push(card);
     for (const row of history.assignments) (keys.has(row.ownerKey) && keys.has(row.targetKey) ? wires : later).push(row);
     this.observeHistory({ cards: first, assignments: wires });
-    this.historyTail = { cards: rest, assignments: later };
+    this.historyTail = { rows: { cards: rest, assignments: later }, cardIndex: 0, wireIndex: 0 };
   }
 
-  finishHistory() {
+  /** Stage cards before their references and complete the overlay before taking
+   * another scene cut. This keeps port order, placement and live handoff atomic. */
+  finishHistory(limit = Infinity): boolean {
     const tail = this.historyTail;
+    if (!tail) return true;
+    const cards = tail.rows.cards.slice(tail.cardIndex, tail.cardIndex + limit);
+    const assignments = tail.rows.assignments.slice(tail.wireIndex, tail.wireIndex + limit - cards.length);
+    tail.cardIndex += cards.length;
+    tail.wireIndex += assignments.length;
+    this.observeHistory({ cards, assignments });
+    if (tail.cardIndex < tail.rows.cards.length || tail.wireIndex < tail.rows.assignments.length) return false;
     this.historyTail = undefined;
-    if (tail) this.observeHistory(tail);
+    return true;
   }
 
   patch(batch: RemoteEnrichmentBatch<LocalGraph>, at: number): void {
     const graph = this.graph;
     if (!graph) return;
+    if (batch.localSnapshot || batch.discoveries.length || batch.results.length) this.finishHistory();
     const fresh = new Set<LocalGraphNode>();
     const shown = new Set<string>();
     const add = (id: string, immediate: boolean) => {
@@ -236,7 +292,16 @@ export class RememberedProjection {
 
   forget(key: string) { this.finishHistory(); this.change(this.overlay.forgetCommitted(key)); }
 
-  clearHistory() { this.historyTail = undefined; this.change(this.overlay.clearHistory()); }
+  clearHistory(): string[] {
+    this.historyTail = undefined;
+    const change = this.overlay.clearHistory();
+    const removed: string[] = [];
+    // The renderer's historical badge can lag behind live promotion. Only
+    // discard mounted cards the overlay actually removed, not pending patches.
+    for (const [key, row] of change.cards) if (!row && this.visible.has(key)) removed.push(rememberedCardId(key));
+    this.change(change);
+    return removed;
+  }
 
   neighbor(key: string, nodes: ReadonlyMap<string, FixtureNode>): { anchor: FixtureNode; side: -1 | 1 } | undefined {
     for (const edge of this.overlay.wiresFor(key)) {
@@ -253,22 +318,27 @@ export class RememberedProjection {
     const cards: FixtureNode[] = [];
     const savedCards = new Map<string, RememberedCard>();
     const savedAssignments = new Map<string, RememberedAssignment>();
-    const changedCards = [...this.changedCards];
-    this.changedCards.clear();
-    for (const key of changedCards) this.cards.delete(key);
-    for (const key of [...changedCards, ...this.cards.take(cardLimit, includeFar)]) {
+    const cardKeys = this.changedCards.take(cardLimit, false);
+    cardKeys.push(...this.cards.take(cardLimit - cardKeys.length, false));
+    if (includeFar) {
+      cardKeys.push(...this.changedCards.take(cardLimit - cardKeys.length));
+      cardKeys.push(...this.cards.take(cardLimit - cardKeys.length));
+    }
+    for (const key of cardKeys) {
       const display = this.overlay.displayedCard(key);
       if (!display) continue;
-      const live = this.graph?.nodes.get(graphIdForKey(key));
-      const ports = [...this.overlay.portsFor(key)].map(port => ({ id: port.id, nodeId: graphIdForKey(key), kind: port.kind,
+      const graphId = graphIdForKey(key);
+      const live = this.graph?.nodes.get(graphId);
+      const logicalPorts = [...this.overlay.portsFor(key)];
+      const ports = logicalPorts.map(port => ({ id: port.id, nodeId: graphId, kind: port.kind,
         name: port.name, evidence: port.kind.startsWith('local') ? 'referenced-endpoint' as const : 'configured-alias' as const }))
         .sort(compareLocalPorts).map(projectLocalPort);
-      const card = projectLocalCard(live ?? { id: graphIdForKey(key), key, name: display.card.name, bindingsRead: 'not-requested', origin: 'referenced' },
-        ports, { x: 0, y: 0 }, height);
+      const card = projectLocalCard(live ?? { id: graphId, key, name: display.card.name, bindingsRead: 'not-requested', origin: 'referenced' },
+        ports, { x: 0, y: 0 }, live ? height : undefined);
       card.logicalKey = key;
       if (!live) {
         card.lastSeenAt = display.card.lastSeenAt;
-        card.footprint = createCardFootprint(ports, true, height);
+        card.footprint = createCardFootprint(ports, true, height, projectedFootprintPreference(key));
         card.displayStatus = card.displayQualifier = 'Unconfirmed / last seen';
         card.hostDescription = 'Saved map; current host and bindings are unconfirmed.';
         card.tooltip = `Unconfirmed. Last seen ${new Date(Math.min(8.64e15, display.card.lastSeenAt)).toISOString()}.`;
@@ -286,6 +356,7 @@ export class RememberedProjection {
           if (assignment) { savedAssignments.set(wire.id, assignment); this.unmountedAssignments.delete(wire.id); }
         }
       }
+      this.publishedPorts.set(key, new Set(logicalPorts.map(port => port.id)));
       cards.push(card);
     }
     const wires: RememberedSceneBatch['wires'][number][] = [];
@@ -295,9 +366,17 @@ export class RememberedProjection {
     for (const id of [...changed, ...this.wires.take(wireLimit, includeFar)]) {
       const wire = this.overlay.displayedWire(id);
       if (wire && this.readyWire(wire)) {
-        this.mountedWires.add(id);
-        wires.push({ id: rememberedEdgeId(id), edge: projectRememberedWire(wire) });
-      } else if (this.mountedWires.delete(id)) wires.push({ id: rememberedEdgeId(id) });
+        if (this.publishedPorts.get(wire.from.cardKey)?.has(wire.from.id) && this.publishedPorts.get(wire.to.cardKey)?.has(wire.to.id)) {
+          this.mountedWires.add(id);
+          const edge = projectRememberedWire(wire);
+          wires.push({ id: edge.id, edge });
+          continue;
+        }
+        // A mounted card can still be waiting for its port patch in the next
+        // cut. Retry the current wire (and withdraw any superseded version).
+        this.wires.add(id, this.nearWire(wire));
+      }
+      if (this.mountedWires.delete(id)) wires.push({ id: rememberedEdgeId(id) });
     }
     this.state.stage({ cards: savedCards, assignments: savedAssignments });
     return { cards, wires };
@@ -356,12 +435,15 @@ export class RememberedProjection {
     for (const [key, card] of change.cards) {
       if (card) {
         this.deferred.delete(key);
-        this.cards.add(key, card.evidence === 'live' || this.nearCard(key));
-      } else { this.cards.delete(key); this.visible.delete(key); this.unmountedEvidence.delete(key); }
+        if (this.visible.has(key)) this.changedCards.add(key, this.nearCard(key));
+        else this.cards.add(key, card.evidence === 'live' || this.nearCard(key));
+      } else {
+        this.cards.delete(key); this.changedCards.delete(key); this.visible.delete(key);
+        this.publishedPorts.delete(key); this.unmountedEvidence.delete(key);
+      }
     }
     for (const port of [...change.portsAdded, ...change.portsRemoved]) if (this.visible.has(port.cardKey)) {
-      this.changedCards.add(port.cardKey);
-      this.cards.add(port.cardKey, true);
+      this.changedCards.add(port.cardKey, this.nearCard(port.cardKey));
     }
     for (const changeWire of change.wires) {
       const wire = 'wire' in changeWire ? changeWire.wire : changeWire.before;

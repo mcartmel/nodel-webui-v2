@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { CardFootprint, canExpandFootprint, createCardFootprint, footprintHeight, initialFootprintRows, visibleRowBudget } from '../src/experiments/konva-canvas/card-footprint';
-import { CARD_HEADER_HEIGHT, NODE_WIDTH, OVERFLOW_RAIL_HEIGHT, OVERFLOW_ROLE_HIT_HEIGHT, PORTS_TOP, PORT_ROW_HEIGHT, cardHeight, cardHeightForPortCounts, edgeCurves, overflowSocketOffset, portPoint, type FixtureEdge, type FixtureNode, type FixturePort } from '../src/experiments/konva-canvas/fixture';
+import { decideFootprintRows, CardFootprint, canExpandFootprint, createCardFootprint, footprintHeight, initialFootprintRows, visibleRowBudget } from '../src/experiments/konva-canvas/card-footprint';
+import { readablePortsEnabled } from '../src/experiments/konva-canvas/footprint-preferences';
+import { CARD_HEADER_HEIGHT, NODE_WIDTH, OVERFLOW_RAIL_HEIGHT, OVERFLOW_ROLE_HIT_HEIGHT, PORTS_TOP, PORT_ROW_HEIGHT, cardHeight, cardHeightForPortCounts, edgeCurve, edgeCurves, overflowSocketOffset, portPoint, type FixtureEdge, type FixtureNode, type FixturePort } from '../src/experiments/konva-canvas/fixture';
 import { portWheelStep } from '../src/experiments/konva-canvas/port-wheel';
 import { buildLocalGraph } from '../src/experiments/konva-canvas/local-graph';
 import { placeLocalGraph } from '../src/experiments/konva-canvas/local-placement';
@@ -21,6 +22,40 @@ const syntheticCard = (id: string, ports: FixturePort[]): FixtureNode => {
 };
 
 describe('real Konva card footprint', () => {
+  it('restores a physical window by surviving port ID without rewinding enrichment', () => {
+    const oldPorts = many(10, 'original');
+    const latest = new CardFootprint({ left: 0, right: 6 });
+    latest.append([...oldPorts.filter(({ id }) => id !== 'original-0' && id !== 'original-4'), ...many(2, 'late')]);
+    const restored = latest.restoreWindow({ left: 0, right: 3 }, { left: 0, right: 4 },
+      { left: [], right: ['original-4', 'original-5', 'original-6'] });
+    expect(restored.rows.right).toBe(3);
+    expect([...restored.visible('right')].map(port => port.id)).toEqual(['original-3', 'original-5', 'original-6']);
+    expect(restored.attachment('original-4')).toBeUndefined();
+    expect(restored.attachment('late-1')).toBeDefined();
+    expect(latest.rows.right).toBe(6);
+  });
+  it('automatically fills a shorter side before growing the physical card', () => {
+    expect(decideFootprintRows({ left: 10, right: 10 }, 1600, 'auto', { left: 10, right: 1 })).toEqual({ left: 10, right: 10 });
+    expect(decideFootprintRows({ left: 10, right: 16 }, 1600, 'auto', { left: 10, right: 1 })).toEqual({ left: 10, right: 16 });
+    expect(decideFootprintRows({ left: 0, right: 8 }, 1600, 'auto')).toEqual({ left: 0, right: 8 });
+    const footprint = new CardFootprint({ left: 10, right: 1 });
+    footprint.append([...many(10, 'left', 'local-action'), ...many(10, 'right')]);
+    const grown = footprint.autoSize({ left: 10, right: 10 }, 1600)!;
+    expect(grown.rows).toEqual({ left: 10, right: 10 });
+    expect(grown.height).toBe(footprint.height);
+    expect(grown.overflowCount('right')).toBe(0);
+  });
+
+  it('bounds downward growth to the largest safe height and retains rows after evidence loss', () => {
+    const current = { left: 0, right: 1 };
+    const limit = footprintHeight({ left: 0, right: 4 }) + PORT_ROW_HEIGHT - 1;
+    expect(decideFootprintRows({ left: 8, right: 1 }, 650, 'auto', current, undefined, limit)).toEqual({ left: 4, right: 1 });
+    expect(decideFootprintRows({ left: 0, right: 0 }, 300, 'auto', { left: 10, right: 3 })).toEqual({ left: 10, right: 3 });
+    const full = createCardFootprint(many(25, 'port'), true, 650, { mode: 'expand' });
+    expect(full.rows.right).toBe(16);
+    expect(full.sized('compact', 650)?.rows.right).toBe(6);
+  });
+
   it('packs dense and pending cards using exactly the reservation the first scene projects', () => {
     const graph = buildLocalGraph({ locals: [
       { name: 'Anchor', readState: 'read', events: ['Dense', 'Pending', 'Sparse'].map(name => ({ alias: name, node: name, endpoint: 'Report' })) },
@@ -32,7 +67,7 @@ describe('real Konva card footprint', () => {
     const { nodes, edges } = projectLocalGraph(graph, positions);
     const [dense, pending, sparse] = ['Dense', 'Pending', 'Sparse'].map(name => nodes.find(node => node.name === name)!);
     expect(dense!.footprint?.rows.right).toBe(11);
-    expect(pending!.footprint?.rows.right).toBe(3);
+    expect(pending!.footprint?.rows.right).toBe(readablePortsEnabled ? 1 : 3);
     expect(dense!.x).toBe(pending!.x);
     expect(pending!.x).toBe(sparse!.x);
     expect(pending!.y - dense!.y - cardHeight(dense!)).toBe(28);
@@ -91,9 +126,81 @@ describe('real Konva card footprint', () => {
     expect(['port-0', 'port-1'].map(id => portPoint(dense, id))).toEqual(before);
     expect(cardHeight(dense)).toBe(originalHeight);
     footprint.move('right', footprint.maxStart('right'));
-    expect(portPoint(dense, 'port-0').y).toBe(dense.y + footprint.railTop('above') + overflowSocketOffset('above', 'alias'));
+    expect(portPoint(dense, 'port-0').y).toBe(dense.y + footprint.railTop('above') + footprint.overflowSocketOffset('right', 'above', 'alias'));
     footprint.move('right', 0);
-    expect(portPoint(dense, 'port-243').y).toBe(dense.y + footprint.railTop('below') + overflowSocketOffset('below', 'alias'));
+    expect(portPoint(dense, 'port-243').y).toBe(dense.y + footprint.railTop('below') + footprint.overflowSocketOffset('right', 'below', 'alias'));
+  });
+
+  it('centres a sole overflow role on each rail and restores mirrored offsets when both roles return', () => {
+    const aliasOnly = new CardFootprint({ left: 0, right: 1 });
+    aliasOnly.append([port('visible-alias'), port('overflow-alias')]);
+    expect(aliasOnly.overflowSocketOffset('right', 'below', 'alias')).toBe(12);
+    expect(aliasOnly.overflowSocketOffset('right', 'below', 'local')).toBe(18);
+    const localOnly = new CardFootprint({ left: 0, right: 1 });
+    localOnly.append([port('visible-local', 'local-event'), port('overflow-local', 'local-event')]);
+    expect(localOnly.overflowSocketOffset('right', 'below', 'local')).toBe(12);
+
+    aliasOnly.append([{ ...port('overflow-local-2', 'local-event'), side: 'right' }]);
+    expect(aliasOnly.overflowSocketOffset('right', 'below', 'alias')).toBe(6);
+    expect(aliasOnly.overflowSocketOffset('right', 'below', 'local')).toBe(18);
+    const source: FixtureNode = { id: 'source', name: 'source', x: 10, y: 20, width: NODE_WIDTH,
+      ports: [port('visible-alias'), port('overflow-alias'), { ...port('overflow-local-2', 'local-event'), side: 'right' }], footprint: aliasOnly };
+    const target = { ...source, id: 'target', x: 500, footprint: new CardFootprint({ left: 0, right: 0 }) };
+    const edge: FixtureEdge = { id: 'edge', from: { nodeId: source.id, portId: 'overflow-alias' }, to: { nodeId: target.id, portId: 'target-port' } };
+    target.footprint!.append([port('target-port')]);
+    const routeAfterRoleMix = edgeCurve(edge, new Map([[source.id, source], [target.id, target]]));
+    expect(routeAfterRoleMix.start.y).toBe(source.y + aliasOnly.railTop('below') + 6);
+    expect(routeAfterRoleMix.start.y - (source.y + aliasOnly.railTop('below')))
+      .toBe(OVERFLOW_ROLE_HIT_HEIGHT / 2 + 1);
+    aliasOnly.move('right', 1);
+    expect(aliasOnly.overflowSocketOffset('right', 'above', 'alias')).toBe(12);
+    expect(aliasOnly.overflowSocketOffset('right', 'below', 'local')).toBe(12);
+    expect(edgeCurve(edge, new Map([[source.id, source], [target.id, target]])).start.y).toBe(source.y + PORTS_TOP + PORT_ROW_HEIGHT / 2);
+    aliasOnly.move('right', 0);
+    expect(edgeCurve(edge, new Map([[source.id, source], [target.id, target]])).start.y)
+      .toBe(source.y + aliasOnly.railTop('below') + 6);
+  });
+
+  it('shows a real compact row in the 48-unit rail space without allocating rows or changing card height', () => {
+    const footprint = new CardFootprint({ left: 0, right: 0 });
+    const first = port('first');
+    footprint.append([first]);
+    const node: FixtureNode = { id: 'compact', name: 'Compact', x: 20, y: 30, width: NODE_WIDTH, ports: [first], footprint };
+    expect(footprint.rows).toEqual({ left: 0, right: 0 });
+    expect(footprint.height).toBe(110);
+    expect([...footprint.visible('right')].map(({ id }) => id)).toEqual(['first']);
+    expect(footprint.attachment('first')).toEqual({ side: 'right', row: 0, compact: true });
+    expect(portPoint(node, 'first')).toEqual({ x: node.x + node.width, y: node.y + 86 });
+    expect(footprint.overflowCount('right')).toBe(0);
+    expect(footprint.overflowCount('right', 'below', 'alias')).toBe(0);
+
+    const oneRow = footprint.sized('auto', 650) ?? footprint;
+    expect(oneRow.rows.right).toBe(0);
+    footprint.append([port('third')]);
+    const normal = footprint.sized('auto', 650)!;
+    expect(normal.rows.right).toBeGreaterThan(0);
+    expect(normal.visible('right').next().value?.id).toBe('first');
+    expect(normal.resize('compact')?.rows.right).toBe(0);
+
+    const blocked = new CardFootprint({ left: 0, right: 0 });
+    blocked.append([port('blocked-one')]);
+    expect(blocked.sized('auto', 650, 110) ?? blocked).toMatchObject({ rows: { right: 0 } });
+    blocked.append([port('blocked-two')]);
+    const overflow = blocked.sized('auto', 650, 110) ?? blocked;
+    expect(overflow.rows.right).toBe(0);
+    expect(overflow.overflowCount('right')).toBe(2);
+
+    footprint.append([port('second')]);
+    expect([...footprint.visible('right')].map(({ id }) => id)).toEqual([]);
+    expect(footprint.overflowCount('right')).toBe(3);
+    expect(footprint.attachment('first')).toMatchObject({ direction: 'below', role: 'alias' });
+    expect(footprint.height).toBe(110);
+
+    const sideCompact = new CardFootprint({ left: 0, right: 0 });
+    const left = { ...port('input', 'remote-event'), side: 'left' as const };
+    sideCompact.append([left]);
+    const leftNode = { ...node, ports: [left], footprint: sideCompact };
+    expect(portPoint(leftNode, 'input')).toEqual({ x: leftNode.x, y: leftNode.y + 86 });
   });
 
   it('retains old sockets and size across reordered enrichment, shared takeoffs and drag', () => {

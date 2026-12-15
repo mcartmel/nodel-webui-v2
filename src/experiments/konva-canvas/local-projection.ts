@@ -3,6 +3,8 @@ import type { LocalGraph, LocalGraphConnection, LocalGraphNode, LocalGraphPort, 
 import { indexLocalGraphGeometry, localGraphGeometryForPositions, localPortsForNode, placeLocalGraph, type LocalGraphGeometry } from './local-placement';
 import type { RemoteEnrichmentBatch } from './remote-enrichment';
 import { createCardFootprint, isFullyInspected } from './card-footprint';
+import { projectedFootprintPreference } from './footprint-preferences';
+import { OrderedFans } from './ordered-fans';
 
 export type LocalStatusKind = NonNullable<FixtureNode['statusKind']>;
 
@@ -36,10 +38,17 @@ export interface LocalGraphProjection {
 
 const compareText = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
 
+// Renderer IDs frequently re-encode tuple punctuation and ASCII logical keys.
+// Keep a fixed alphabet, not an unbounded cache of graph names.
+const asciiHex = Array.from({ length: 128 }, (_, i) => i.toString(16).padStart(4, '0'));
+
 export function safeRendererId(prefix: string, value: string): string {
   // Encode UTF-16 code units, including unmatched surrogates, with an ASCII-only alphabet.
   let encoded = '';
-  for (let i = 0; i < value.length; i += 1) encoded += value.charCodeAt(i).toString(16).padStart(4, '0');
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    encoded += asciiHex[code] ?? code.toString(16).padStart(4, '0');
+  }
   return `${prefix}-${encoded || 'empty'}`;
 }
 
@@ -138,8 +147,8 @@ function boundTooltip(text: string): string {
 }
 
 export function projectLocalCard(node: LocalGraphNode, ports: readonly FixturePort[], point: Point, viewportHeight?: number): ProjectedLocalNode {
-  return { id: localCardId(node.id), name: node.name, x: point.x, y: point.y, width: NODE_WIDTH, ports,
-    ...(viewportHeight !== undefined ? { footprint: createCardFootprint(ports, isFullyInspected(node), viewportHeight) } : {}),
+  return { id: localCardId(node.id), logicalKey: node.key, name: node.name, x: point.x, y: point.y, width: NODE_WIDTH, ports,
+    ...(viewportHeight !== undefined ? { footprint: createCardFootprint(ports, isFullyInspected(node), viewportHeight, projectedFootprintPreference(node.key)) } : {}),
     origin: node.origin, ...(node.localPathName ? { localPathName: node.localPathName } : {}), ...projectLocalCardStatus(node) };
 }
 
@@ -158,17 +167,22 @@ export function projectLocalWire(graph: LocalGraph, connection: LocalGraphConnec
   };
 }
 
-interface DirectedPair { wires: ProjectedLocalEdge[] }
+// Retained routing and its placement refinements are the standalone default;
+// setting the explicit zero flag restores the legacy renderer/layout.
+export const retainedRoutingEnabled = (import.meta as ImportMeta & { env: { VITE_KONVA_ROUTING?: string } }).env.VITE_KONVA_ROUTING !== '0';
+
+interface DirectedPair { wires: FixtureEdge[] }
 type NodePair = readonly [DirectedPair, DirectedPair];
 
 /** Key by unordered pair; each slot retains the wires in one direction. */
 export class LocalWirePairs {
+  readonly fans = new OrderedFans();
   private readonly pairs = new Map<string, NodePair>();
   private readonly pairByWire = new Map<string, NodePair>();
 
-  add(edge: ProjectedLocalEdge): void {
+  add(edge: FixtureEdge): void {
     const { from: { nodeId: from }, to: { nodeId: to } } = edge;
-    if (from === to) return;
+    if (from === to && !retainedRoutingEnabled) return;
     const forward = from < to;
     const key = forward ? `${from}:${to}` : `${to}:${from}`;
     const pair = this.pairs.get(key) ?? [{ wires: [] }, { wires: [] }];
@@ -178,6 +192,7 @@ export class LocalWirePairs {
   }
 
   remove(edge: FixtureEdge): string[] {
+    this.fans.remove(edge.id);
     const pair = this.pairByWire.get(edge.id);
     if (!pair) return [];
     this.pairByWire.delete(edge.id);

@@ -4,9 +4,10 @@ import { createServer, type Server } from 'node:http';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { extname, relative, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
+import { sceneCanvasCount } from './scene-acceptance';
 
 const root = resolve('.');
-const baselineRoot = '/tmp/kilo/konva-label-baseline-20261124';
+const baselineRoot = resolve(process.env.KONVA_SESSION_BASELINE_DIST ?? '/tmp/kilo/konva-label-baseline-20261124');
 const outputDir = resolve(process.env.KONVA_LOCAL_EVIDENCE_DIR ?? 'artifacts/konva-local');
 const storageKey = 'nodel.topology-canvas.layout.v1';
 const candidatePath = '/candidate/topology-canvas.html';
@@ -30,16 +31,23 @@ let server: Server;
 let origin: string;
 let candidateRoot: string;
 
+async function requirePreSessionBaseline(): Promise<void> {
+  await readFile(resolve(baselineRoot, 'topology-canvas.html')).catch((cause: unknown) => {
+    throw new Error(`Set KONVA_SESSION_BASELINE_DIST to a complete pre-session Konva build (missing entry at ${baselineRoot}).`, { cause });
+  });
+  const baselineAssets = await readdir(resolve(baselineRoot, 'assets'));
+  const scripts = baselineAssets.filter(name => name.endsWith('.js'));
+  if (scripts.length === 0) throw new Error(`No JavaScript assets in session comparison baseline: ${baselineRoot}`);
+  const baselineScripts = await Promise.all(scripts.map(name => readFile(resolve(baselineRoot, 'assets', name), 'utf8')));
+  if (baselineScripts.some(script => /SessionLayoutWriter|sessionLayoutStorageKey|nodel\.topology-canvas\.layout|sessionStorage/.test(script))) {
+    throw new Error(`Frozen baseline contains session persistence code: ${baselineRoot}`);
+  }
+}
+
 test.beforeAll(async () => {
   candidateRoot = await mkdtemp(resolve(tmpdir(), 'konva-session-fresh-build-'));
   await build({ configFile: resolve(root, 'vite.konva.config.ts'), mode: 'konva-session-test', root,
     build: { outDir: candidateRoot, emptyOutDir: true } });
-  const baselineAssets = await readdir(resolve(baselineRoot, 'assets'));
-  const baselineScripts = await Promise.all(baselineAssets.filter(name => name.endsWith('.js'))
-    .map(name => readFile(resolve(baselineRoot, 'assets', name), 'utf8')));
-  if (baselineScripts.some(script => /SessionLayoutWriter|sessionLayoutStorageKey|nodel\.topology-canvas\.layout|sessionStorage/.test(script))) {
-    throw new Error(`Frozen baseline contains session persistence code: ${baselineRoot}`);
-  }
   server = createServer((request, response) => {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1');
     const prefix = url.pathname.startsWith('/baseline/') ? '/baseline' : '/candidate';
@@ -111,7 +119,8 @@ async function installLocalFixture(page: Page, options: { delayed?: string; node
 }
 
 async function ready(page: Page, count?: number) {
-  await expect(page.locator('.canvas-stage canvas')).toHaveCount(2);
+  const frozenBaseline = new URL(page.url()).pathname.startsWith('/baseline/');
+  await expect(page.locator('.canvas-stage canvas')).toHaveCount(frozenBaseline ? 2 : sceneCanvasCount);
   await expect(page.locator('.canvas-failure')).toBeHidden();
   if (count) await expect.poll(() => cardCount(page)).toBe(count);
 }
@@ -343,7 +352,7 @@ test('real-mode session layout is opt-in, scoped, lifecycle-safe and data-minima
   // The storage gate is specific to real/local mode; synthetic rendering never reads/writes it.
   const pageStorageBefore = await storage(page);
   await page.goto(`${origin}${candidatePath}?nodes=9`);
-  await expect(page.locator('.canvas-stage canvas')).toHaveCount(2);
+  await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
   expect(await storage(page)).toBe(pageStorageBefore);
 
   // A real-mode alias gets a distinct path-scoped key and starts with fresh positions.
@@ -362,6 +371,7 @@ test('real-mode session layout is opt-in, scoped, lifecycle-safe and data-minima
 });
 
 test('rename retains pending pins, denied storage is harmless, and drag write/frame evidence compares 450-card builds', async ({ browser }) => {
+  await requirePreSessionBaseline();
   const page = await browser.newPage({ viewport: { width: 1366, height: 768 } });
   const fixture = await installLocalFixture(page, { nodes: 450 });
   await addDragProbe(page);
@@ -412,7 +422,7 @@ test('rename retains pending pins, denied storage is harmless, and drag write/fr
   await renamedPage.addInitScript(({ raw, key }: { raw: string; key: string }) => { sessionStorage.setItem(key, raw); }, { raw: savedBeforeRename, key: candidateStorageKey });
   await renamedPage.goto(`${origin}${candidatePath}?source=local&rememberedMap=off`);
   await ready(renamedPage, 3);
-  await expect(renamedPage.locator('.canvas-stage canvas')).toHaveCount(2);
+  await expect(renamedPage.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
   await waitForSettled(renamedPage);
   await renamedPage.waitForTimeout(500);
   const savedAfterRenameRaw = await storage(renamedPage);

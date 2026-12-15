@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { createTopologyStartupShell, previewWaitMs } from '../src/experiments/konva-canvas/startup-shell';
+import type { LayoutCommandResult } from '../src/experiments/konva-canvas/layout-proposal';
 import { startRememberedLocalPreview, type PreviewCache } from '../src/experiments/konva-canvas/preview-coordinator';
 import { createEnrichmentLimiter, type RemoteEnrichmentTiming } from '../src/experiments/konva-canvas/remote-enrichment';
 
@@ -16,7 +17,9 @@ function shellFor(query = '?source=local', navigationStartedAt = 1_000, bootTime
     <div data-topology-scrim><span class="topology-startup-bar"></span><p data-topology-status></p><button data-topology-show-now>Show now</button></div>
     <button data-topology-show-all hidden>Show all discovered</button>
     <button data-topology-arrange hidden>Arrange by connections</button>
-    <dialog data-topology-arrange-dialog><form data-topology-arrange-form><button type="submit" value="cancel" data-topology-arrange-cancel>Cancel</button><button type="submit" value="confirm" data-topology-arrange-confirm>Confirm</button></form></dialog>
+    <p data-topology-layout-status></p>
+    <p data-topology-layout-saving role="status" aria-live="polite"></p>
+    <dialog data-topology-arrange-dialog><h2 id="topology-arrange-title">Arrange cards?</h2><form data-topology-arrange-form><div data-arrange-review><select data-arrange-review-policy><option value="automatic">Automatic</option><option value="balanced">Balanced</option></select></div><p data-topology-arrange-status></p><button type="submit" value="cancel" data-topology-arrange-cancel>Cancel</button><button type="submit" value="confirm" data-topology-arrange-confirm>Confirm</button><button type="submit" value="temporary" data-topology-arrange-temporary hidden>Apply without saving</button></form></dialog>
     <div data-topology-activity role="img" tabindex="0" hidden><span class="topology-activity-dot"></span><span class="topology-activity-tooltip" data-topology-activity-tooltip hidden></span><span data-topology-counts></span></div>
   `;
   const shell = createTopologyStartupShell(doc, window, navigationStartedAt, waitMs);
@@ -34,6 +37,7 @@ const timing: RemoteEnrichmentTiming = {
   clearTimer: (id) => window.clearTimeout(id), requestFrame: (callback) => window.setTimeout(callback, 16),
   cancelFrame: (id) => window.clearTimeout(id)
 };
+const flushArrangePreflight = async () => { await Promise.resolve(); await Promise.resolve(); };
 
 async function rememberedShell(waitMs: number) {
   const html = await readFile(resolve(process.cwd(), 'topology-canvas.html'), 'utf8');
@@ -259,7 +263,152 @@ describe('topology startup shell', () => {
     expect(doc.querySelector<HTMLElement>('[data-topology-activity]')!.hidden).toBe(true);
   });
 
-  it('preflights Arrange and emits only after explicit confirmation', () => {
+  function layoutAttempt() {
+    let finish!: (value: LayoutCommandResult) => void;
+    const result = new Promise<LayoutCommandResult>(resolve => { finish = resolve; });
+    return { finish, commit: vi.fn(() => result) };
+  }
+
+  it.each([false, true])('runs a quiet layout attempt immediately with timed nonmodal feedback (slow: %s)', async slow => {
+    const { doc, shell } = shellFor();
+    const dialog = doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]')!;
+    const modal = vi.spyOn(dialog, 'showModal');
+    const status = doc.querySelector<HTMLElement>('[data-topology-layout-saving]')!;
+    const arrange = doc.querySelector<HTMLButtonElement>('[data-topology-arrange]')!;
+    const attempt = layoutAttempt();
+    arrange.focus();
+    expect(shell.saveGroupLayout(attempt.commit, 'move')).toBe(true);
+    expect(attempt.commit).toHaveBeenCalledExactlyOnceWith(false);
+    expect(shell.saveGroupLayout(attempt.commit, 'arrange')).toBe(false);
+    arrange.click();
+    await vi.advanceTimersByTimeAsync(249);
+    expect(status.textContent).toBe('');
+    if (slow) {
+      await vi.advanceTimersByTimeAsync(1);
+      expect(status.textContent).toBe('Saving layout…');
+      expect(status.dataset.slow).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1750);
+      expect(status.dataset.slow).toBe('true');
+    }
+    attempt.finish({ status: 'committed', revision: 1 });
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(status.textContent).toBe('');
+    expect(status.dataset.slow).toBeUndefined();
+    expect(modal).not.toHaveBeenCalled();
+    expect(doc.activeElement).toBe(arrange);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('opens recovery only for a current failure and revalidates Retry without reopening the dialog', async () => {
+    const { doc, shell } = shellFor();
+    const dialog = doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]')!;
+    const modal = vi.spyOn(dialog, 'showModal');
+    const confirm = dialog.querySelector<HTMLButtonElement>('[data-topology-arrange-confirm]')!;
+    const temporary = dialog.querySelector<HTMLButtonElement>('[data-topology-arrange-temporary]')!;
+    const commit = vi.fn<(temporary: boolean) => Promise<LayoutCommandResult>>()
+      .mockResolvedValueOnce({ status: 'failed', warning: { code: 'quota', section: 'storage' } })
+      .mockResolvedValueOnce({ status: 'conflict' });
+    expect(shell.saveGroupLayout(commit, 'arrange')).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(modal).toHaveBeenCalledOnce();
+    expect(doc.getElementById('topology-arrange-title')?.textContent).toBe('Undo Arrange');
+    expect(confirm.textContent).toBe('Retry');
+    expect(temporary.hidden).toBe(false);
+    confirm.click();
+    confirm.click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(commit.mock.calls).toEqual([[false], [false]]);
+    expect(modal).toHaveBeenCalledOnce();
+    expect(dialog.textContent).toContain('export this layout');
+    expect(confirm.hidden && temporary.hidden).toBe(true);
+    temporary.click(); // Hidden is not an authorization check.
+    expect(commit).toHaveBeenCalledTimes(2);
+    dialog.querySelector<HTMLButtonElement>('[data-topology-arrange-cancel]')!.click();
+    expect(dialog.open).toBe(false);
+  });
+
+  it('freezes feedback without releasing a running attempt or revealing stale recovery', async () => {
+    const { doc, shell } = shellFor();
+    const attempt = layoutAttempt();
+    const status = doc.querySelector<HTMLElement>('[data-topology-layout-saving]')!;
+    shell.saveGroupLayout(attempt.commit);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(status.textContent).toBe('Saving layout…');
+    shell.setLayoutFrozen(true);
+    shell.setLayoutFrozen(false);
+    expect(status.textContent).toBe('');
+    expect(shell.saveGroupLayout(attempt.commit)).toBe(false);
+    attempt.finish({ status: 'failed', warning: { code: 'unavailable', section: 'storage' } });
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]')!.open).toBe(false);
+    expect(status.dataset.slow).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['Cancel', 'successful Retry', 'failed Retry across freeze/resume'])('enables the next Arrange policy after %s', async recovery => {
+    const { doc, shell } = shellFor();
+    const dialog = doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]')!;
+    const picker = dialog.querySelector<HTMLSelectElement>('[data-arrange-review-policy]')!;
+    const quota = { status: 'failed', warning: { code: 'quota', section: 'storage' } } as const;
+    const retry = layoutAttempt();
+    const undoCommit = vi.fn<(temporary: boolean) => Promise<LayoutCommandResult>>()
+      .mockResolvedValueOnce(quota).mockImplementationOnce(retry.commit);
+    const arrangeCommit = vi.fn(async () => ({ status: 'committed', revision: 3 }) as const);
+    const policy = vi.fn();
+    const preflight = vi.fn(() => true);
+    shell.setArrangePreflight(preflight);
+    shell.setArrangeCommit(arrangeCommit);
+    shell.onArrangePolicy(policy);
+    shell.saveGroupLayout(undoCommit, 'move');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dialog.open).toBe(true);
+    expect(picker.disabled).toBe(true);
+    if (recovery === 'Cancel') dialog.querySelector<HTMLButtonElement>('[data-topology-arrange-cancel]')!.click();
+    else {
+      dialog.querySelector<HTMLButtonElement>('[data-topology-arrange-confirm]')!.click();
+      expect(retry.commit).toHaveBeenCalledOnce();
+      if (recovery === 'successful Retry') retry.finish({ status: 'committed', revision: 2 });
+      else {
+        shell.setLayoutFrozen(true);
+        shell.setLayoutFrozen(false);
+        retry.finish(quota);
+      }
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(dialog.open).toBe(false);
+
+    doc.querySelector<HTMLButtonElement>('[data-topology-arrange]')!.click();
+    await flushArrangePreflight();
+    expect(dialog.open).toBe(true);
+    expect(picker.disabled).toBe(false);
+    picker.value = 'balanced';
+    picker.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushArrangePreflight();
+    expect(policy).toHaveBeenCalledExactlyOnceWith('balanced');
+    expect(preflight).toHaveBeenCalledTimes(2);
+    expect(arrangeCommit).not.toHaveBeenCalled();
+  });
+
+  it('ignores a disposed generation completing while a new generation owns feedback', async () => {
+    const { doc, shell } = shellFor();
+    const old = layoutAttempt(), current = layoutAttempt();
+    const status = doc.querySelector<HTMLElement>('[data-topology-layout-saving]')!;
+    shell.saveGroupLayout(old.commit);
+    shell.setGeneration();
+    expect(vi.getTimerCount()).toBe(0);
+    shell.saveGroupLayout(current.commit);
+    await vi.advanceTimersByTimeAsync(250);
+    old.finish({ status: 'failed', warning: { code: 'quota', section: 'storage' } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(status.textContent).toBe('Saving layout…');
+    expect(shell.saveGroupLayout(current.commit)).toBe(false);
+    current.finish({ status: 'committed', revision: 2 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(status.textContent).toBe('');
+    expect(doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]')!.open).toBe(false);
+  });
+
+  it('preflights Arrange and emits only after explicit confirmation', async () => {
     const { doc, shell } = shellFor();
     shell.update({ discovered: 12, shown: 5, inspected: 3 });
     expect(doc.querySelector<HTMLButtonElement>('[data-topology-show-all]')!.hidden).toBe(false);
@@ -273,6 +422,7 @@ describe('topology startup shell', () => {
     const dialog = doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]')!;
     button.click();
     expect(dialog.open).toBe(true);
+    await flushArrangePreflight();
     expect(reveal).toHaveBeenCalledOnce();
     expect(arrange).not.toHaveBeenCalled();
     const form = doc.querySelector<HTMLFormElement>('[data-topology-arrange-form]')!;
@@ -282,6 +432,7 @@ describe('topology startup shell', () => {
     expect(doc.activeElement).toBe(button);
     expect(arrange).not.toHaveBeenCalled();
     button.click();
+    await flushArrangePreflight();
     const confirm = doc.querySelector<HTMLButtonElement>('[data-topology-arrange-confirm]')!;
     form.dispatchEvent(new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: confirm }));
     expect(arrange).toHaveBeenCalledOnce();
@@ -303,7 +454,24 @@ describe('topology startup shell', () => {
     expect(arrange).not.toHaveBeenCalled();
   });
 
-  it('does not open on a no-op preflight, stale generation, or changed plan', () => {
+  it('allows Cancel submission while preflight is still pending', async () => {
+    const { doc, shell } = shellFor();
+    shell.update({ discovered: 1, shown: 1, inspected: 1 });
+    let signal: AbortSignal | undefined;
+    shell.setArrangePreflight(abortSignal => {
+      signal = abortSignal;
+      return new Promise<boolean>(resolve => abortSignal.addEventListener('abort', () => resolve(false), { once: true }));
+    });
+    doc.querySelector<HTMLButtonElement>('[data-topology-arrange]')!.click();
+    await flushArrangePreflight();
+    const dialog = doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]')!;
+    expect(dialog.open).toBe(true);
+    doc.querySelector<HTMLButtonElement>('[data-topology-arrange-cancel]')!.click();
+    expect(signal?.aborted).toBe(true);
+    expect(dialog.open).toBe(false);
+  });
+
+  it('does not keep a no-op preflight open, stale generation, or changed plan', async () => {
     const { doc, shell } = shellFor();
     shell.update({ discovered: 1, shown: 1, inspected: 1 });
     const arrange = vi.fn();
@@ -312,10 +480,14 @@ describe('topology startup shell', () => {
     const dialog = doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]')!;
     shell.setArrangePreflight(() => false);
     button.click();
+    await flushArrangePreflight();
     expect(dialog.open).toBe(false);
+    expect(doc.querySelector('[data-topology-arrange-status]')?.textContent).toBe('');
+    expect(doc.querySelector('[data-topology-layout-status]')?.textContent).toBe('No safe layout change proposed.');
     shell.setArrangePreflight(() => true);
     button.click();
     expect(dialog.open).toBe(true);
+    await flushArrangePreflight();
     shell.setGeneration();
     const confirm = doc.querySelector<HTMLButtonElement>('[data-topology-arrange-confirm]')!;
     doc.querySelector<HTMLFormElement>('[data-topology-arrange-form]')!.dispatchEvent(
@@ -323,14 +495,39 @@ describe('topology startup shell', () => {
     expect(dialog.open).toBe(false);
     expect(arrange).not.toHaveBeenCalled();
     let canMove = true;
-    shell.setArrangePreflight(() => canMove);
+    shell.setArrangePreflight(() => true, () => canMove);
     button.click();
     expect(dialog.open).toBe(true);
+    await flushArrangePreflight();
     canMove = false;
     doc.querySelector<HTMLFormElement>('[data-topology-arrange-form]')!.dispatchEvent(
       new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: confirm }));
     expect(dialog.open).toBe(false);
     expect(arrange).not.toHaveBeenCalled();
+  });
+
+  it.each(['local', 'remembered'] as const)('rejects a changed graph in the %s renderer without replacing its preflight', async rendererMode => {
+    const { doc, shell } = shellFor();
+    shell.update({ discovered: 2, shown: 2, inspected: 2 });
+    let graph = [`${rendererMode}:A`, `${rendererMode}:B`];
+    let preflightGraph = '';
+    const preflight = vi.fn(() => true);
+    const validate = vi.fn(() => graph.join('|') === preflightGraph);
+    const arrange = vi.fn();
+    shell.setArrangePreflight(() => { preflightGraph = graph.join('|'); return preflight(); }, validate);
+    shell.on('arrange-by-connections', arrange);
+    const button = doc.querySelector<HTMLButtonElement>('[data-topology-arrange]')!;
+    button.click();
+    await flushArrangePreflight();
+    expect(preflight).toHaveBeenCalledTimes(1);
+    graph = [`${rendererMode}:A`, `${rendererMode}:C`];
+    const confirm = doc.querySelector<HTMLButtonElement>('[data-topology-arrange-confirm]')!;
+    doc.querySelector<HTMLFormElement>('[data-topology-arrange-form]')!.dispatchEvent(
+      new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: confirm }));
+    expect(preflight).toHaveBeenCalledTimes(1);
+    expect(validate).toHaveBeenCalledTimes(1);
+    expect(arrange).not.toHaveBeenCalled();
+    expect(doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]')!.open).toBe(false);
   });
 
   it('uses a pointer-pass-through indicator and static reduced-motion treatment', async () => {

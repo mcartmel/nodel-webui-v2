@@ -30,8 +30,10 @@ type ProbeState = {
   active: string;
   capture: string;
   frames: Record<string, number[]>;
-  marks: Array<{ phase: string; wireIds: string[]; settlements: number }>;
+  marks: Array<{ phase: string; wireIds: string[]; settlements: number; at: number }>;
   draws: { scene: number; hit: number; idleScene: number; idleHit: number };
+  dropAt: number | null;
+  dropToFinalRouteMs: number | null;
   transactions: Array<{ mode: string; started: number; status: string; completedAt?: number }>;
   journalWrites: number;
   networkStarts: Array<{ url: string; at: number }>;
@@ -72,11 +74,12 @@ async function startServer() {
 test.beforeAll(async () => {
   tempRoot = await mkdtemp(join(tmpdir(), 'konva-bounded-probe-'));
   candidateRoot = join(tempRoot, 'candidate-dist');
-  await build({ configFile: 'vite.konva.config.ts', mode: 'konva-preview-test', build: { outDir: candidateRoot, emptyOutDir: true } });
+  const routingFlag = JSON.stringify(process.env.VITE_KONVA_ROUTING ?? '1');
+  await build({ configFile: 'vite.konva.config.ts', mode: 'konva-preview-test', define: { 'import.meta.env.VITE_KONVA_ROUTING': routingFlag }, build: { outDir: candidateRoot, emptyOutDir: true } });
   roots.set('candidate', candidateRoot);
   if (BASELINE_ROOT) roots.set('baseline', BASELINE_ROOT);
-  vite = await createViteServer({ configFile: 'vite.konva.config.ts', mode: 'konva-preview-test',
-    server: { middlewareMode: true, hmr: false }, optimizeDeps: { noDiscovery: true, include: ['konva'] } });
+  vite = await createViteServer({ configFile: 'vite.konva.config.ts', mode: 'konva-preview-test', cacheDir: join(tempRoot, 'vite-cache'), define: { 'import.meta.env.VITE_KONVA_ROUTING': routingFlag },
+    server: { middlewareMode: true, ws: false }, optimizeDeps: { noDiscovery: true, include: ['konva'] } });
   await startServer();
 });
 
@@ -144,13 +147,17 @@ async function seedRemembered(page: Page, path: string) {
 async function installInstrumentation(page: Page) {
   await page.addInitScript(() => {
     const probe: ProbeState = (window as unknown as Window & { __boundedPerf: ProbeState }).__boundedPerf = {
-      active: '', capture: '', frames: {}, marks: [], draws: { scene: 0, hit: 0, idleScene: 0, idleHit: 0 }, transactions: [], journalWrites: 0, networkStarts: []
+      active: '', capture: '', frames: {}, marks: [], draws: { scene: 0, hit: 0, idleScene: 0, idleHit: 0 },
+      dropAt: null, dropToFinalRouteMs: null, transactions: [], journalWrites: 0, networkStarts: []
     };
     const nativeMark = performance.mark.bind(performance);
     performance.mark = function(name: string, options?: PerformanceMarkOptions) {
-      if (probe.active && name === 'topology:card-movement') {
+      if (probe.capture && name === 'topology:card-movement') {
         const detail = options?.detail as { phase?: string; wireIds?: string[]; settlements?: number } | undefined;
-        if (detail) probe.marks.push({ phase: detail.phase ?? 'unknown', wireIds: detail.wireIds ?? [], settlements: detail.settlements ?? 0 });
+        if (detail) {
+          const at = performance.now();
+          probe.marks.push({ phase: detail.phase ?? 'unknown', wireIds: detail.wireIds ?? [], settlements: detail.settlements ?? 0, at });
+        }
       }
       return nativeMark(name, options);
     };
@@ -183,6 +190,7 @@ async function installInstrumentation(page: Page) {
       if (probe.capture && key.startsWith('nodel.topology-canvas.pending-edits.v1:')) probe.journalWrites++;
       return Reflect.apply(nativeSetItem, this, [key, value]);
     };
+    window.addEventListener('pointerup', () => { if (probe.capture) probe.dropAt = performance.now(); }, true);
     const frame = (time: number) => {
       if (probe.active) probe.frames[probe.active]?.push(time);
       requestAnimationFrame(frame);
@@ -198,17 +206,24 @@ async function resetMeasurement(page: Page, action: string) {
     probe.capture = action;
     probe.frames[action] = [];
     probe.marks = [];
+    probe.dropAt = null;
+    probe.dropToFinalRouteMs = null;
     probe.transactions = [];
     probe.journalWrites = 0;
     probe.networkStarts = [];
     probe.draws = { scene: 0, hit: 0, idleScene: 0, idleHit: 0 };
-    const stage = (window as unknown as Window & { Konva?: { stages?: Array<{ getLayers(): Array<Record<string, unknown> & {
-      drawScene: (...args: unknown[]) => unknown; drawHit: (...args: unknown[]) => unknown; __boundedPerfInstrumented?: boolean
+    const stage = (window as unknown as { Konva?: { stages?: Array<{ getLayers(): Array<{
+      name(): string; drawScene: (...args: unknown[]) => unknown; drawHit: (...args: unknown[]) => unknown; __boundedPerfInstrumented?: boolean
     }> }> } }).Konva?.stages?.[0];
     for (const layer of stage?.getLayers() ?? []) {
       if (layer.__boundedPerfInstrumented) continue;
       const drawScene = layer.drawScene.bind(layer), drawHit = layer.drawHit.bind(layer);
-      layer.drawScene = (...args: unknown[]) => { if (probe.active) probe.draws.scene++; else probe.draws.idleScene++; return drawScene(...args); };
+      layer.drawScene = (...args: unknown[]) => {
+        if (probe.active) probe.draws.scene++; else probe.draws.idleScene++;
+        const result = drawScene(...args);
+        if (probe.capture && layer.name() === 'wires' && probe.dropAt !== null) probe.dropToFinalRouteMs = performance.now() - probe.dropAt;
+        return result;
+      };
       layer.drawHit = (...args: unknown[]) => { if (probe.active) probe.draws.hit++; else probe.draws.idleHit++; return drawHit(...args); };
       layer.__boundedPerfInstrumented = true;
     }
@@ -216,8 +231,22 @@ async function resetMeasurement(page: Page, action: string) {
   }, action);
 }
 
+async function settled(page: Page) {
+  await page.waitForFunction(() => {
+    const host = document.querySelector<HTMLElement>('.canvas-stage');
+    return host && (!host.hasAttribute('data-route-ready') || host.dataset.routeReady === 'true');
+  }, undefined, { timeout: 90_000 });
+}
+
 async function finishMeasurement(page: Page, action: string) {
   await page.evaluate(() => { (window as unknown as Window & { __boundedPerf: ProbeState }).__boundedPerf.active = ''; });
+  await settled(page);
+  const settlementDraws = await page.evaluate(() => {
+    const draws = (window as unknown as { __boundedPerf: ProbeState }).__boundedPerf.draws;
+    const result = { scene: draws.idleScene, hit: draws.idleHit };
+    draws.idleScene = draws.idleHit = 0;
+    return result;
+  });
   await page.waitForTimeout(IDLE_WINDOW_MS);
   return page.evaluate(action => {
     const probe = (window as unknown as Window & { __boundedPerf: ProbeState }).__boundedPerf;
@@ -233,11 +262,12 @@ async function finishMeasurement(page: Page, action: string) {
       incidentWireUpdateCalls: incidentUpdates.length, uniqueIncidentWires: [...new Set(incidentUpdates)].length,
       dropIncidentWires: drop.reduce((total, mark) => total + mark.wireIds.length, 0),
       laneSettlementCalls: probe.marks.reduce((total, mark) => total + mark.settlements, 0),
+      dropToFinalRouteMs: probe.dropToFinalRouteMs,
       movementMarks: probe.marks, journalWrites: probe.journalWrites,
       indexedDbTransactions: probe.transactions, idleDrawsDuring700ms: { scene: probe.draws.idleScene, hit: probe.draws.idleHit },
       gestureDraws: { scene: probe.draws.scene, hit: probe.draws.hit }, networkStartsDuringAction: probe.networkStarts
     };
-  }, action);
+  }, action).then(result => ({ ...result, settlementDraws }));
 }
 
 async function waitForScene(page: Page, root: Root, query: string, local = false) {
@@ -247,6 +277,7 @@ async function waitForScene(page: Page, root: Root, query: string, local = false
     return stage?.find('.topology-card').length === 450 && stage.find('.topology-wire').length === 700 &&
       (!local || document.querySelector('[data-fixture-summary]')?.textContent?.includes('scheduler settled'));
   }, { local }, { timeout: 60_000 });
+  await settled(page);
 }
 
 async function installLocal(page: Page, root: Root) {
@@ -266,7 +297,7 @@ async function cardData(page: Page, labels: string[]) {
   return page.evaluate(labels => {
     type Shape = { id(): string; x(): number; y(): number; getClientRect(config?: { relativeTo?: unknown }): { x: number; y: number; width: number; height: number }; find(selector: string): Array<{ text(): string }> };
     type Stage = { find(selector: string): Shape[]; x(): number; y(): number; scaleX(): number; scaleY(): number; container(): HTMLElement };
-    const stage = (window as Window & { Konva?: { stages?: Stage[] } }).Konva?.stages?.[0];
+    const stage = (window as unknown as { Konva?: { stages?: Stage[] } }).Konva?.stages?.[0];
     if (!stage) throw new Error('Konva stage unavailable');
     const bounds = stage.container().getBoundingClientRect();
     return labels.map(label => {
@@ -304,7 +335,7 @@ async function runGroup(page: Page, count: number) {
   const result = await finishMeasurement(page, `group-${count}`);
   const after = await cardData(page, cards.map(card => card.label));
   const deltas = after.map((card, index) => ({ x: card.x - cards[index]!.x, y: card.y - cards[index]!.y }));
-  return { selectedCount: count, deltas, rigid: deltas.every(delta => Math.abs(delta.x - deltas[0]!.x) < 0.01 && Math.abs(delta.y - deltas[0]!.y) < 0.01), ...result };
+  return { selectedCount: count, deltas, rigid: deltas.every(delta => Math.hypot(delta.x, delta.y) > 1 && Math.abs(delta.x - deltas[0]!.x) < 0.01 && Math.abs(delta.y - deltas[0]!.y) < 0.01), ...result };
 }
 
 async function runMarquee(page: Page) {
@@ -315,7 +346,7 @@ async function runMarquee(page: Page) {
       find(selector: string): Array<{ text(): string }> };
     type Stage = { find(selector: string): Shape[]; getContent(): HTMLElement; width(): number; height(): number; scaleX(): number; scaleY(): number;
       getIntersection(point: { x: number; y: number }): unknown };
-    const stage = (window as Window & { Konva?: { stages?: Stage[] } }).Konva?.stages?.[0];
+    const stage = (window as unknown as { Konva?: { stages?: Stage[] } }).Konva?.stages?.[0];
     if (!stage) throw new Error('No stage for marquee');
     const rect = stage.getContent().getBoundingClientRect();
     const labels = Array.from({ length: 5 }, (_, index) => `Node${index}`);
@@ -344,7 +375,7 @@ async function runMarquee(page: Page) {
   await page.mouse.up();
   const result = await finishMeasurement(page, 'marquee-5');
   const selected = await page.locator('[data-selection-status]').textContent();
-  const ids = await page.evaluate(() => (window as Window & { Konva?: { stages?: Array<{ find(selector: string): Array<{ getParent(): { id(): string } }> }> } }).Konva?.stages?.[0]?.find('.selection-outline').map(shape => shape.getParent().id()) ?? []);
+  const ids = await page.evaluate(() => (window as unknown as { Konva?: { stages?: Array<{ find(selector: string): Array<{ getParent(): { id(): string } }> }> } }).Konva?.stages?.[0]?.find('.selection-outline').map(shape => shape.getParent().id()) ?? []);
   return { selected, selectedCount: ids.length, expectedVisibleCards: cards.length, marquee, ...result };
 }
 
@@ -352,7 +383,7 @@ async function runCompatibility(page: Page) {
   const target = await page.evaluate(() => {
     type Card = { id(): string; x(): number; y(): number; getClientRect(config?: { relativeTo?: unknown }): { x: number; y: number; width: number; height: number } };
     type Stage = { find(selector: string): Card[]; x(): number; y(): number; scaleX(): number; scaleY(): number; container(): HTMLElement };
-    const stage = (window as Window & { Konva?: { stages?: Stage[] } }).Konva?.stages?.[0];
+    const stage = (window as unknown as { Konva?: { stages?: Stage[] } }).Konva?.stages?.[0];
     if (!stage) throw new Error('No Konva stage');
     const bounds = stage.container().getBoundingClientRect();
     const card = stage.find('.topology-card').find(item => {
@@ -416,6 +447,23 @@ function summarize(values: number[]) {
     minMs: sorted[0] ?? null, maxMs: sorted.at(-1) ?? null, rangeMs: sorted.length ? sorted.at(-1)! - sorted[0]! : null };
 }
 
+function checkGesture(root: string, scenario: string, repeat: number, result: Record<string, unknown>) {
+  const sample = `${root} ${scenario} repeat ${repeat}`;
+  if (scenario === 'local-small-group' || scenario === 'local-dense-group') {
+    expect(result.rigid, sample).toBe(true);
+    expect(result.laneSettlementCalls, 'movement should settle incident lanes at most once').toBeLessThanOrEqual(1);
+  }
+  if (scenario === 'synthetic-compat' || scenario === 'local-compat') {
+    const compatibility = result as { drag: { frameGapP95Ms: number | null; moved: boolean; cameraUnchanged: boolean }; pan: { moved: boolean }; zoom: { changed: boolean } };
+    expect(compatibility.drag.frameGapP95Ms, sample).not.toBeNull();
+    expect(compatibility.drag.moved, `${sample}: card moved`).toBe(true);
+    expect(compatibility.drag.cameraUnchanged, `${sample}: drag did not pan`).toBe(true);
+    expect(compatibility.pan.moved, `${sample}: pan moved`).toBe(true);
+    expect(compatibility.zoom.changed, `${sample}: zoom changed`).toBe(true);
+  }
+  if (scenario === 'local-marquee') expect(result.selectedCount, sample).toBe(5);
+}
+
 async function uniqueReportFile() {
   const directory = await mkdtemp(join(tmpdir(), 'konva-bounded-report-'));
   return join(directory, 'measurements.json');
@@ -431,6 +479,7 @@ test('bounded fresh candidate vs frozen baseline: gestures, group moves, marquee
   const rootsToCompare = baseline ? [baseline, candidate] : [candidate];
 
   const runOne = async (root: Root, scenario: string, repeat: number) => {
+    process.stdout.write(`bounded ${root.key}:${scenario} r${repeat}\n`);
     const page = await newMeasuredPage(browser);
     const pageErrors: string[] = [];
     const consoleErrors: string[] = [];
@@ -450,7 +499,7 @@ test('bounded fresh candidate vs frozen baseline: gestures, group moves, marquee
       else await waitForScene(page, root, 'nodes=450');
       let result: unknown;
       if (scenario === 'synthetic-compat') result = await runCompatibility(page);
-      else if (scenario === 'local-compat') result = await runCompatibility(page);
+      else if (scenario === 'local-compat') result = { firstUsablePaint: await page.evaluate(() => performance.getEntriesByName('topology:first-map-painted')[0]?.startTime), ...await runCompatibility(page) };
       else if (scenario === 'local-small-group') result = await runGroup(page, 2);
       else if (scenario === 'local-dense-group') result = await runGroup(page, 5);
       else if (scenario === 'local-marquee') result = await runMarquee(page);
@@ -465,21 +514,37 @@ test('bounded fresh candidate vs frozen baseline: gestures, group moves, marquee
         testHarnessDiagnostics: { stubConsoleErrors: expectedStubConsoleErrors, stubRequestFailures: expectedStubRequestFailures } });
       const runtimeErrors = [...pageErrors, ...unhandledConsoleErrors, ...unhandledRequestFailures.map(item => `${item.url}: ${item.error}`)];
       if (runtimeErrors.length) errors.push({ scenario: `${root.key}:${scenario}`, repeat, message: runtimeErrors.join(' | ') });
+      try { checkGesture(root.key, scenario, repeat, result as Record<string, unknown>); }
+      catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        errors.push({ scenario: `${root.key}:${scenario}`, repeat, message });
+        process.stderr.write(`${message}\n`);
+      }
     } catch (error) {
       const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
       errors.push({ scenario: `${root.key}:${scenario}`, repeat, message });
-      samples.push({ root: root.key, scenario, repeat, error: message, pageErrors, consoleErrors, requestFailures, testStubResponses });
+      const lifecycle = await page.evaluate(() => {
+        const stage = (window as Window & { Konva?: { stages?: Array<{ find(selector: string): unknown[] }> } }).Konva?.stages?.[0];
+        return { cards: stage?.find('.topology-card').length, wires: stage?.find('.topology-wire').length,
+          route: document.querySelector<HTMLElement>('.canvas-stage')?.dataset.routeStatus,
+          summary: document.querySelector('[data-fixture-summary]')?.textContent,
+          selection: document.querySelector('[data-selection-status]')?.textContent,
+          scrimHidden: document.querySelector<HTMLElement>('[data-topology-scrim]')?.hidden,
+          action: (window as Window & { __boundedPerf?: ProbeState }).__boundedPerf?.capture };
+      }).catch(() => undefined);
+      samples.push({ root: root.key, scenario, repeat, error: message, lifecycle, pageErrors, consoleErrors, requestFailures, testStubResponses });
+      process.stderr.write(`${root.key}:${scenario} r${repeat}: ${message}\n${JSON.stringify(lifecycle)}\n`);
     } finally { await page.close(); }
   };
 
-  for (const root of rootsToCompare) for (let repeat = 1; repeat <= RUNS; repeat++) {
-    await runOne(root, 'synthetic-compat', repeat);
-  }
+  // Run real warm-IDB movement scenarios as matched baseline/candidate pairs;
+  // the fixture is reseeded for every run so each pair starts from the same map.
   for (let repeat = 1; repeat <= RUNS; repeat++) {
-    await runOne(candidate, 'local-small-group', repeat);
-    await runOne(candidate, 'local-dense-group', repeat);
-    await runOne(candidate, 'local-marquee', repeat);
+    for (const scenario of ['synthetic-compat', 'local-compat', 'local-small-group', 'local-dense-group']) {
+      for (const root of repeat % 2 ? rootsToCompare : [...rootsToCompare].reverse()) await runOne(root, scenario, repeat);
+    }
   }
+  for (let repeat = 1; repeat <= RUNS; repeat++) await runOne(candidate, 'local-marquee', repeat);
   const metrics = [...new Set(samples.map(sample => `${String(sample.root)}:${String(sample.scenario)}`))].map(key => {
     const [rootName, scenario] = key.split(':');
     const selected = samples.filter(sample => sample.root === rootName && sample.scenario === scenario && sample.result);
@@ -492,40 +557,46 @@ test('bounded fresh candidate vs frozen baseline: gestures, group moves, marquee
       return { [scenario === 'local-marquee' ? 'marquee' : 'groupMove']: (result as { frameGapP95Ms: number | null }).frameGapP95Ms };
     });
     const keys = Object.keys(p95[0] ?? {});
-    return { root: rootName, scenario, measures: Object.fromEntries(keys.map(name => [name, summarize(p95.map(item => Number((item as Record<string, number>)[name])).filter(Number.isFinite))])) };
+    const measures = Object.fromEntries(keys.map(name => [name, summarize(p95.map(item => (item as Record<string, number>)[name]!).filter(Number.isFinite))]));
+    if (scenario === 'local-compat') measures.firstUsablePaint = summarize(selected.map(sample => (sample.result as Record<string, number>).firstUsablePaint!).filter(Number.isFinite));
+    if (scenario === 'local-small-group' || scenario === 'local-dense-group') {
+      measures.dropToFinalRoute = summarize(selected.map(sample => (sample.result as Record<string, number>).dropToFinalRouteMs!).filter(Number.isFinite));
+    }
+    return { root: rootName, scenario, measures };
   });
+  const pairedComparisons = baseline ? ['synthetic-compat', 'local-compat', 'local-small-group', 'local-dense-group'].map(scenario => {
+    const medianFor = (rootName: string, field: string) => {
+      const summary = metrics.find(item => item.root === rootName && item.scenario === scenario)?.measures[field];
+      return summary?.repeats === RUNS ? summary.medianMs ?? null : null;
+    };
+    const fields = scenario.endsWith('compat') ? ['drag', 'pan', 'zoom'] : ['groupMove'];
+    if (scenario === 'local-compat') fields.push('firstUsablePaint');
+    return Object.fromEntries(fields.map(field => {
+      const baselineMedianMs = medianFor('baseline', field), candidateMedianMs = medianFor('candidate', field);
+      const allowedRegressionMs = baselineMedianMs === null ? null : Math.max(baselineMedianMs * 0.1, 16.7);
+      const deltaMs = baselineMedianMs === null || candidateMedianMs === null ? null : candidateMedianMs - baselineMedianMs;
+      return [`${scenario}.${field}`, { baselineMedianMs, candidateMedianMs, deltaMs, allowedRegressionMs,
+        exceedsProvisionalTolerance: deltaMs !== null && allowedRegressionMs !== null && deltaMs > allowedRegressionMs }];
+    }));
+  }) : [];
+  for (const comparison of pairedComparisons) for (const [scenario, value] of Object.entries(comparison)) {
+    if (value.deltaMs === null || value.exceedsProvisionalTolerance) errors.push({ scenario, repeat: RUNS, message: JSON.stringify(value) });
+  }
   const report = {
     status: errors.length ? 'completed-with-errors' : 'complete',
     candidate: { root: candidateRoot, buildMode: 'konva-preview-test (optimized Vite production bundle with movement diagnostic marks)', artificialStartupDelayMs: 0 },
     baseline: BASELINE_ROOT ? { root: BASELINE_ROOT, artifact: 'frozen bundle served without rebuild', artificialStartupDelayMs: 0 } : null,
-    baselineSetup: 'Set KONVA_PROBE_BASELINE_BUNDLE to a frozen production bundle directory; without it, candidate-only measurements run for portable CI.',
+    baselineSetup: 'Set KONVA_PROBE_BASELINE_BUNDLE to a frozen production bundle directory; without it, candidate-only measurements run for portable CI. Remembered group-move scenarios run five matched baseline/candidate pairs when configured.',
     fixture: { synthetic: '450 cards / 700 wires', local: '450 remembered cards / 700 remembered assignments, warm IndexedDB fixture; REST intercepted to avoid external dependencies' },
     viewport: { width: WIDTH, height: HEIGHT }, repeats: RUNS, idleWindowMs: IDLE_WINDOW_MS,
-    scenarios: ['synthetic-compat (baseline + candidate)', 'local-small-group (2 selected)', 'local-dense-group (5 selected)', 'local-marquee (box over 5 cards)'],
+    scenarios: metrics.map(({ root, scenario }) => ({ root, scenario })),
     idleMeasurement: 'drawScene/drawHit calls during the following 700ms; counters reset immediately before the physical gesture',
     localHarnessNetwork: 'REST startup calls are intentionally stubbed as 503 to preserve warm remembered evidence; their HTTP statuses, console messages, and request failures remain raw per-run diagnostics, while post-input network starts are separately counted.',
-    metrics, errors, runs: samples
+    metrics, pairedComparisons, errors, runs: samples
   };
   await mkdir(dirname(reportPath), { recursive: true });
   const output = await open(reportPath, 'wx');
   try { await output.writeFile(`${JSON.stringify(report, null, 2)}\n`); } finally { await output.close(); }
   process.stdout.write(`BOUNDED_GESTURE_REPORT=${reportPath}\n`);
   expect(errors, JSON.stringify(errors, null, 2)).toEqual([]);
-  for (const sample of samples) {
-    if (!sample.result) continue;
-    const result = sample.result as Record<string, unknown>;
-    if (sample.scenario === 'local-small-group' || sample.scenario === 'local-dense-group') {
-        expect(result.rigid, `${String(sample.root)} ${String(sample.scenario)} repeat ${String(sample.repeat)}`).toBe(true);
-      expect((result as { laneSettlementCalls: number }).laneSettlementCalls, 'movement should settle incident lanes at most once').toBeLessThanOrEqual(1);
-    }
-    if (sample.scenario === 'synthetic-compat') {
-      const compatibility = result as { drag: { frameGapP95Ms: number | null; moved: boolean; cameraUnchanged: boolean }; pan: { moved: boolean }; zoom: { changed: boolean } };
-      expect(compatibility.drag.frameGapP95Ms, `${String(sample.root)} ${String(sample.scenario)} repeat ${String(sample.repeat)}`).not.toBeNull();
-      expect(compatibility.drag.moved).toBe(true);
-      expect(compatibility.drag.cameraUnchanged).toBe(true);
-      expect(compatibility.pan.moved).toBe(true);
-      expect(compatibility.zoom.changed).toBe(true);
-    }
-    if (sample.scenario === 'local-marquee') expect(result.selectedCount, `marquee repeat ${String(sample.repeat)}`).toBe(5);
-  }
 });

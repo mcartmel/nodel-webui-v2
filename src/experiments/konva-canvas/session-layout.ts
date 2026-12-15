@@ -141,15 +141,24 @@ export function writeSessionLayout(
   camera?: SessionCamera,
   requiredCards?: ReadonlySet<string>
 ): boolean {
+  return saveSessionLayout(getStorage, cards, camera, requiredCards) === 'saved';
+}
+
+export function saveSessionLayout(
+  getStorage: () => Pick<Storage, 'setItem'>,
+  cards: Iterable<readonly [string, SessionCardPosition]>,
+  camera?: SessionCamera,
+  requiredCards?: ReadonlySet<string>
+): 'saved' | 'limit' | 'quota' | 'unavailable' {
   let key: string;
   try { key = sessionLayoutStorageKey(window.location.pathname) ?? SESSION_LAYOUT_STORAGE_KEY; } catch { key = SESSION_LAYOUT_STORAGE_KEY; }
   try {
     const { text, seen } = encodeSnapshot(cards, camera);
-    if (requiredCards) for (const id of requiredCards) if (!seen.has(id)) return false;
+    if (requiredCards) for (const id of requiredCards) if (!seen.has(id)) return 'limit';
     getStorage().setItem(key, text);
-    return true;
+    return 'saved';
   }
-  catch { return false; } // Preserve the previous atomic snapshot.
+  catch (error) { return error instanceof DOMException && error.name === 'QuotaExceededError' ? 'quota' : 'unavailable'; }
 }
 
 export function captureSessionCamera(position: Point, scale: number, viewport: Viewport): SessionCamera | undefined {

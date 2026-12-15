@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { readablePortsEnabled, sceneCanvasCount, showFullArtwork } from './scene-acceptance';
 
 const experimentOrigin = new URL(process.env.KONVA_EXPERIMENT_URL ?? 'http://127.0.0.1:4181').origin;
 const json = (body: unknown) => ({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
@@ -6,6 +7,8 @@ const json = (body: unknown) => ({ status: 200, contentType: 'application/json',
 type RailSnapshot = {
   name: string;
   count: string;
+  countVisible: boolean;
+  countListening: boolean;
   y: number;
   bandHeight: number;
   pageTarget: { x: number; y: number; width: number; height: number };
@@ -25,7 +28,7 @@ async function captureRails(page: Page): Promise<RailSnapshot[]> {
   return page.evaluate(() => {
     type Shape = {
       name(): string; text(): string; x(): number; y(): number; width(): number; height(): number;
-      visible(): boolean; find(selector: string): Shape[]; getAbsolutePosition(top?: Shape): { x: number; y: number };
+      visible(): boolean; isListening(): boolean; find(selector: string): Shape[]; getAbsolutePosition(top?: Shape): { x: number; y: number };
     };
     type Stage = Shape & { find(selector: string): Shape[]; x(): number; y(): number; scaleX(): number; scaleY(): number; container(): HTMLElement };
     const stage = (window as Window & { Konva?: { stages?: Stage[] } }).Konva?.stages?.[0];
@@ -47,9 +50,9 @@ async function captureRails(page: Page): Promise<RailSnapshot[]> {
       const label = group.find('Text')[0];
       if (!page || !count || !alias || !label) throw new Error('Overflow rail is missing a hit target or count');
       const origin = group.getAbsolutePosition(stage);
-      const socketOffsets = group.find('Circle').filter(socket => socket.name().startsWith('overflow-takeoff-')).map(socket => socket.y()).sort((a, b) => a - b);
+       const socketOffsets = group.find('Circle').filter(socket => socket.name().startsWith('overflow-takeoff-') && socket.visible()).map(socket => socket.y()).sort((a, b) => a - b);
       return {
-        name: group.name(), count: label.text(), y: group.y(), bandHeight: count.height(),
+        name: group.name(), count: label.text(), countVisible: label.visible(), countListening: count.isListening(), y: group.y(), bandHeight: count.height(),
         pageTarget: target(page), countTarget: target(count), aliasTarget: target(alias), originX: screenRect.left + stage.x() + origin.x * stage.scaleX(), socketOffsets,
         cardHeight: cardRect?.height() ?? 0, firstRowY: rowCenters[0] ?? 0, lastRowY: rowCenters.at(-1) ?? 0,
         topCenterGap: (rowCenters[0] ?? 0) - 62, bottomCenterGap: (cardRect?.height() ?? 0) - (rowCenters.at(-1) ?? 0), scale: stage.scaleX()
@@ -80,15 +83,18 @@ test('real topology overflow rails share measured bands, hit targets, and page b
 
   await page.goto('/topology-canvas.html?source=local');
   await expect(page.locator('[data-fixture-summary]')).toContainText('1 complete');
-  await expect(page.locator('.canvas-stage canvas')).toHaveCount(2);
+  await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
+  await showFullArtwork(page);
   await expect.poll(async () => (await captureRails(page)).length).toBeGreaterThanOrEqual(1);
+  // Growth keeps the camera fixed. Reframe explicitly before clicking the bottom rail.
+  await page.getByRole('button', { name: 'Reset view' }).click();
 
   const before = await captureRails(page);
   const bottom = before.find(rail => rail.name === 'overflow-rail-right');
   expect(bottom).toBeDefined();
   expect(Number(bottom!.count)).toBeGreaterThanOrEqual(100);
   expect(bottom!.bandHeight).toBe(24);
-  expect(bottom!.socketOffsets).toEqual([6, 18]);
+  expect(bottom!.socketOffsets).toEqual([12]);
   expect(bottom!.countTarget.height).toBeCloseTo(24 * bottom!.scale, 1);
   expect(bottom!.aliasTarget.height).toBeCloseTo(10 * bottom!.scale, 1);
   expect(bottom!.pageTarget.width).toBeGreaterThanOrEqual(20 * bottom!.scale);
@@ -107,6 +113,18 @@ test('real topology overflow rails share measured bands, hit targets, and page b
   await page.screenshot({ path: testInfo.outputPath('overflow-local-before.png'), animations: 'disabled' });
 
   await page.getByRole('button', { name: 'Zoom in' }).click();
+  // Route framing can put the card near the canvas floor. Bring the physical
+  // rail clear of the stage edge without changing scale or the card footprint.
+  const stageBox = (await page.locator('.canvas-stage').boundingBox())!;
+  const railAtZoom = (await captureRails(page)).find(rail => rail.name === 'overflow-rail-right')!;
+  const panDistance = Math.max(0, Math.ceil(railAtZoom.pageTarget.y - stageBox.y - stageBox.height + 95));
+  if (panDistance) {
+    const origin = { x: stageBox.x + 12, y: stageBox.y + stageBox.height - 40 };
+    await page.mouse.move(origin.x, origin.y);
+    await page.mouse.down();
+    await page.mouse.move(origin.x, origin.y - panDistance, { steps: 5 });
+    await page.mouse.up();
+  }
   const zoomedBottom = (await captureRails(page)).find(rail => rail.name === 'overflow-rail-right')!;
   expect(zoomedBottom.scale).toBeGreaterThan(bottom!.scale);
   expect(zoomedBottom.pageTarget.height).toBeCloseTo(24 * zoomedBottom.scale, 1);
@@ -116,13 +134,16 @@ test('real topology overflow rails share measured bands, hit targets, and page b
   await clickCanvasTarget(page, zoomedBottom.pageTarget);
   await expect.poll(async () => (await captureRails(page)).some(rail => rail.name === 'overflow-rail-right-above')).toBe(true);
   const both = await captureRails(page);
+  expect(both.filter(rail => rail.name.startsWith('overflow-rail-left')).map(({ name, count }) => ({ name, count })))
+    .toEqual([{ name: leftBottom.name, count: leftBottom.count }]);
   const above = both.find(rail => rail.name === 'overflow-rail-right-above')!;
   const below = both.find(rail => rail.name === 'overflow-rail-right')!;
   expect(Number(above.count)).toBeGreaterThan(0);
   expect(Number(below.count)).toBeGreaterThan(0);
   expect(above.bandHeight).toBe(below.bandHeight);
   expect(above.pageTarget.height).toBeCloseTo(below.pageTarget.height, 1);
-  expect(above.socketOffsets).toEqual(below.socketOffsets);
+  expect(above.socketOffsets).toEqual([12]);
+  expect(below.socketOffsets).toEqual([12]);
   await page.screenshot({ path: testInfo.outputPath('overflow-local-both.png'), animations: 'disabled' });
 
   // Click the physical count target, not a programmatic Konva event: it must
@@ -144,6 +165,54 @@ test('real topology overflow rails share measured bands, hit targets, and page b
   const returned = await captureRails(page);
   expect(returned.find(rail => rail.name === 'overflow-rail-right')?.cardHeight).toBe(bottom!.cardHeight);
   expect(returned.find(rail => rail.name === 'overflow-rail-right')?.firstRowY).toBe(bottom!.firstRowY);
+  if (readablePortsEnabled) {
+    await page.keyboard.press('p');
+    await expect(page.getByRole('button', { name: 'Auto ports' })).toBeVisible();
+    await page.getByRole('button', { name: 'Expand ports' }).click();
+    expect((await captureRails(page)).find(rail => rail.name === 'overflow-rail-right')?.cardHeight).toBe(110 + 16 * 26);
+    await expect(page.getByRole('button', { name: 'Auto ports' })).toBeEnabled();
+    await page.getByRole('button', { name: 'Auto ports' }).click();
+    await page.keyboard.press('Escape');
+    const lowerRight = async () => (await captureRails(page)).find(rail => rail.name === 'overflow-rail-right')!;
+    const anchor = (await lowerRight()).pageTarget;
+    await page.getByRole('button', { name: 'View', exact: true }).click();
+    await page.locator('[data-node-detail-choice][value="adaptive"]').check();
+    await page.keyboard.press('Escape');
+
+    const zoom = () => page.evaluate(() => {
+      const stage = (window as Window & { Konva?: { stages?: { scaleX(): number }[] } }).Konva?.stages?.[0];
+      if (!stage) throw new Error('Canvas stage is missing');
+      return stage.scaleX();
+    });
+    for (let i = 0; i < 40; i++) {
+      const scale = await zoom();
+      if (scale >= .49 && scale <= .54) break;
+      await page.mouse.move(anchor.x + anchor.width / 2, anchor.y + anchor.height / 2);
+      await page.keyboard.down('Control');
+      try { await page.mouse.wheel(0, scale > .54 ? 100 : -100); }
+      finally { await page.keyboard.up('Control'); }
+      await expect.poll(zoom).not.toBe(scale);
+    }
+    await expect.poll(async () => (await lowerRight())?.countVisible).toBe(true);
+    const half = await lowerRight();
+    expect(half.scale).toBeGreaterThanOrEqual(.49);
+    expect(half.scale).toBeLessThanOrEqual(.54);
+    await clickCanvasTarget(page, half.pageTarget);
+    await expect.poll(async () => (await captureRails(page)).some(rail => rail.name === 'overflow-rail-right-above')).toBe(true);
+    const paged = await lowerRight();
+    expect(paged.countVisible).toBe(true);
+    expect(paged.countListening).toBe(true);
+    await clickCanvasTarget(page, paged.countTarget);
+    await expect(page.locator('#topology-binding-chooser')).toBeVisible();
+    await page.keyboard.press('Escape');
+
+    await page.getByRole('button', { name: 'Zoom out' }).click();
+    await expect.poll(async () => (await lowerRight()).countVisible).toBe(false);
+    const smaller = await lowerRight();
+    expect(smaller.countListening).toBe(false);
+    await clickCanvasTarget(page, smaller.countTarget);
+    await expect(page.locator('#topology-binding-chooser')).not.toContainText('Choose an exact binding');
+  }
 });
 
 test('synthetic topology remains compact and network-silent with the shared rail geometry', async ({ page }, testInfo) => {
@@ -155,7 +224,7 @@ test('synthetic topology remains compact and network-silent with the shared rail
   });
   await page.goto('/topology-canvas.html?nodes=9');
   await expect(page.locator('[data-fixture-summary]')).toHaveText('9 nodes · 14 edges');
-  await expect(page.locator('.canvas-stage canvas')).toHaveCount(2);
+  await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
   const geometry = await page.evaluate(() => {
     type Shape = { find(selector: string): Shape[]; name(): string; visible(): boolean; width(): number; height(): number; text(): string };
     const stage = (window as Window & { Konva?: { stages?: Array<{ find(selector: string): Shape[] }> } }).Konva?.stages?.[0];

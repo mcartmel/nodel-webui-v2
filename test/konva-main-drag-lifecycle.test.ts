@@ -105,7 +105,8 @@ describe('Konva layout save integration', () => {
     expect(begin).toContain('setPersistenceGesture(true)');
     expect(begin).not.toContain('sessionLayoutWriter?.schedule()');
     expect(handler('dragmove')).not.toContain('sessionLayoutWriter');
-    expect(begin).toMatch(/if \(moved\) \{[^]*settleMovedCards\(mounted, after\)/u);
+    expect(begin).toContain('const settled = moved && !transactional');
+    expect(begin).toMatch(/if \(settled\) \{[^]*settleMovedCards\(mounted, after\)/u);
     const persist = mainSource.slice(mainSource.indexOf('function settleMovedCards'), mainSource.indexOf('function beginSceneMovement'));
     expect(persist).toContain('rememberedState.operatorPositionsSettled(durable,');
     expect(persist).toMatch(/pendingSessionMoveIds\.add\(id\);\s*sessionLayoutWriter\.schedule\(\)/u);
@@ -128,7 +129,7 @@ describe('Konva layout save integration', () => {
   it('updates placement occupancy for cards moved by Arrange', () => {
     const start = mainSource.indexOf('function arrangeScene(');
     const arrange = mainSource.slice(start, mainSource.indexOf('\n}', start));
-    expect(arrange).toMatch(/group\.position\(point\);\s*localFraming\.updateCard\(node\);\s*if \(rememberedState\) syncEdgeCardGeometry\(node\);/u);
+    expect(arrange).toMatch(/group\.position\(point\);\s*localFraming\.updateCard\(node\);\s*if \(rememberedOccupancy\) syncEdgeCardGeometry\(node\);/u);
     expect(mainSource).toContain('if (node) rememberedOccupancy?.update(origin ? { ...node, ...origin } : node)');
   });
 

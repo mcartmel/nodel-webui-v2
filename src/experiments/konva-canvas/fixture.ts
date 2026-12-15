@@ -215,13 +215,33 @@ function portPointAt(node: FixtureNode, entry: PortLayoutEntry | PortAttachment,
   return {
     x: position.x + (entrySide(entry) === 'left' ? 0 : node.width),
     y: position.y + ('role' in entry
-      ? node.footprint!.railTop(entry.direction) + overflowSocketOffset(entry.direction, entry.role)
-      : portRowCenter(entry.row))
+      ? node.footprint!.railTop(entry.direction) + node.footprint!.overflowSocketOffset(entry.side, entry.direction, entry.role)
+      : !('port' in entry) && entry.compact ? node.footprint!.compactRowCenter() : portRowCenter(entry.row))
   };
 }
 
 export function portPoint(node: FixtureNode, portId: string, position: Point = node): Point {
   return portPointAt(node, portEntry(node, portId), position);
+}
+
+export function routeSocket(node: FixtureNode, portId: string): { point: Point; side: PortSide } {
+  const entry = portEntry(node, portId);
+  return { point: portPointAt(node, entry, node), side: entrySide(entry) };
+}
+
+/** Reservation compatibility, not logical binding identity. A recycled row
+ * acquires the new port's key; only a real overflow rail groups hidden ports. */
+export function wireAttachmentKey(edge: FixtureEdge, node: FixtureNode, end: 'from' | 'to', socket = routeSocket(node, edge[end].portId)): string {
+  const { portId } = edge[end];
+  const entry = portEntry(node, portId);
+  const overflow = 'role' in entry ? [entry.direction, entry.role] : undefined;
+  const port = overflow ? undefined : portLayout(node.ports).byId.get(portId)?.port;
+  return JSON.stringify([node.id, socket.side, overflow ?? portId, port?.localKind, port?.direction, end,
+    edge.bindingKind, !!edge.historical, socket.point.x, socket.point.y]);
+}
+
+export function hasRouteSocket(node: FixtureNode | undefined, portId: string): boolean {
+  return !!(node?.footprint ? node.footprint.attachment(portId) : node && portLayout(node.ports).byId.has(portId));
 }
 
 export function edgeCurve(edge: FixtureEdge, nodes: ReadonlyMap<string, FixtureNode>, positions?: ReadonlyMap<string, Point>): Curve {
@@ -530,7 +550,7 @@ export function curvePoint(curve: Curve, t: number): Point {
   };
 }
 
-export function curveArrow(curve: Curve, socket = curve.end): { t: number; tip: Point; left: Point; right: Point } | undefined {
+export function curveArrow(curve: Curve, socket = curve.end, inset = ARROW_TIP_INSET): { t: number; tip: Point; left: Point; right: Point } | undefined {
   const distanceToSocket = (t: number) => {
     const point = curvePoint(curve, t);
     return Math.hypot(point.x - socket.x, point.y - socket.y);
@@ -539,14 +559,14 @@ export function curveArrow(curve: Curve, socket = curve.end): { t: number; tip: 
   // Search backwards first so a bend further up the wire doesn't pick the bracket.
   let near = 1;
   let far = 31 / 32;
-  while (far > 0 && distanceToSocket(far) < ARROW_TIP_INSET) {
+  while (far > 0 && distanceToSocket(far) < inset) {
     near = far;
     far -= 1 / 32;
   }
-  if (far === 0 && distanceToSocket(far) < ARROW_TIP_INSET) return;
+  if (far === 0 && distanceToSocket(far) < inset) return;
   for (let i = 0; i < 12; i += 1) {
     const middle = (near + far) / 2;
-    if (distanceToSocket(middle) < ARROW_TIP_INSET) near = middle;
+    if (distanceToSocket(middle) < inset) near = middle;
     else far = middle;
   }
   const t = (near + far) / 2;

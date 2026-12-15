@@ -1,12 +1,65 @@
 import { expect, test, type Page } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { sceneCanvasCount } from './scene-acceptance';
+import type { KonvaWindow } from './scene-acceptance';
+
+declare const window: KonvaWindow;
 
 const receiver = 'Receiver';
 const longPrefix = 'A structured endpoint label for the shared receiver — command channel ';
 const aliases = Array.from({ length: 100 }, (_, index) => `${longPrefix}${String(index + 1).padStart(3, '0')}`);
+const traceDraws = { wires: { scene: 0, hit: 0 }, 'trace-ink': { scene: 1, hit: 0 }, cards: { scene: 1, hit: 0 } };
 
-async function installFanout(page: Page, rollback = false): Promise<string[]> {
+async function clickFanBranch(page: Page, point: { x: number; y: number }, visibleAliases: string[] = []) {
+  await page.mouse.click(point.x, point.y);
+  const status = page.locator('.canvas-failure');
+  const chooser = page.locator('.canvas-binding-chooser');
+  await expect.poll(async () => await chooser.isVisible() || (await status.textContent())?.includes('Action call selected: Publisher')).toBe(true);
+  if (await chooser.isVisible()) {
+    const rows = chooser.locator('[data-binding-id]');
+    expect(await rows.count()).toBeGreaterThan(1);
+    const next = chooser.getByRole('button', { name: 'Next page' });
+    const firstHidden = async () => rows.evaluateAll((items, visible) => items.findIndex(item => {
+      const alias = item.querySelector('.canvas-binding-endpoint-name')?.textContent?.trim();
+      return alias !== undefined && !visible.includes(alias);
+    }), visibleAliases);
+    let index = visibleAliases.length ? await firstHidden() : 0;
+    while (index < 0 && await next.isEnabled()) {
+      await next.click();
+      index = await firstHidden();
+    }
+    expect(index, 'The physically clicked overlap includes a hidden alias').toBeGreaterThanOrEqual(0);
+    const row = rows.nth(index);
+    const alias = await row.locator('.canvas-binding-endpoint-name').first().textContent();
+    await row.click();
+    await expect(chooser).toBeVisible();
+    await expect(chooser.locator('#topology-binding-count')).toHaveText('Exact binding');
+    await expect(chooser.locator('.canvas-binding-detail')).toContainText(alias?.trim() ?? '');
+    await expect(status).toContainText(`Action call selected: Publisher, ${alias?.trim()} to Receiver, Accept`);
+  }
+  await expect(status).toContainText('Action call selected: Publisher');
+}
+
+async function openThemeControl(page: Page) {
+  const selector = page.getByRole('combobox', { name: 'Theme' });
+  if (!await selector.isVisible()) await page.getByRole('button', { name: 'View', exact: true }).click();
+  return selector;
+}
+
+async function selectTheme(page: Page, theme: 'light' | 'dark'): Promise<void> {
+  const selector = await openThemeControl(page);
+  await selector.selectOption(theme);
+  await page.keyboard.press('Escape');
+}
+
+async function waitForRoutes(page: Page): Promise<void> {
+  const canvas = page.locator('.canvas-stage');
+  if (await canvas.getAttribute('data-route-ready') !== null) await expect(canvas).toHaveAttribute('data-route-ready', 'true');
+  await frame(page);
+}
+
+async function installFanout(page: Page, rollback = false, singleEvent = false, overlapFixture = false): Promise<string[]> {
   const requests: string[] = [];
   await page.route('**/*', async (route) => {
     const url = new URL(route.request().url());
@@ -21,8 +74,12 @@ async function installFanout(page: Page, rollback = false): Promise<string[]> {
     const match = /^\/nodes\/(Publisher|Receiver)\/REST\/remote$/.exec(url.pathname);
     if (match) {
       requests.push(url.pathname);
-      const bindings = match[1] === 'Publisher'
-        ? { actions: Object.fromEntries(aliases.map((alias) => [alias, { node: receiver, action: 'Accept' }])) }
+      const bindings = singleEvent
+        ? { events: match[1] === receiver ? { Subscribe: { node: 'Publisher', event: 'Broadcast' } } : {} }
+        : match[1] === 'Publisher'
+        ? { actions: Object.fromEntries(overlapFixture
+          ? [['0 Prior single', { node: receiver, action: 'Separate' }], ...aliases.slice(0, 20).map(alias => [alias, { node: receiver, action: 'Accept' }])]
+          : aliases.map(alias => [alias, { node: receiver, action: 'Accept' }])) }
         : { actions: {} };
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(bindings) });
       return;
@@ -39,13 +96,13 @@ async function installFanout(page: Page, rollback = false): Promise<string[]> {
   });
   await page.goto(`/topology-canvas.html?source=local${rollback ? '&rememberedMap=off' : ''}`);
   await expect(page.locator('[data-fixture-summary]')).toContainText('2 nodes');
-  await expect(page.locator('.canvas-stage canvas')).toHaveCount(2);
+  await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
   await expect.poll(() => requests.length).toBe(2);
-  await page.waitForFunction(() => {
+  await page.waitForFunction(wireCount => {
     const stage = window.Konva?.stages[0];
-    return stage && stage.width() > 1 && stage.find('.topology-wire').length === 100;
-  });
-  await page.waitForTimeout(200);
+    return stage && stage.width() > 1 && stage.find('.topology-wire').length === wireCount;
+  }, singleEvent ? 1 : overlapFixture ? 21 : 100);
+  await waitForRoutes(page);
   return requests;
 }
 
@@ -112,17 +169,25 @@ async function hitWirePoint(page: Page, between: [string, string], fromOverflow 
       }
     }
     for (const wire of stage.find('.topology-wire')) {
-      const curves: any[] = [];
-      let current: any;
+      type Point = { x: number; y: number };
+      type Curve = { start: Point; c1: Point; c2: Point; end: Point };
+      const curves: Curve[] = [];
+      let pending: Curve[] = [];
+      let start: Point | undefined;
       const context = { strokeStyle: '', fillStyle: '', lineWidth: 0,
-        beginPath() { current = undefined; }, moveTo(x: number, y: number) { current = { start: { x, y } }; },
-        bezierCurveTo(x1: number, y1: number, x2: number, y2: number, x: number, y: number) { if (current) { current.c1 = { x: x1, y: y1 }; current.c2 = { x: x2, y: y2 }; current.end = { x, y }; } },
-        lineTo() {}, closePath() {}, fill() {}, stroke() { if (current?.c1 && current?.c2 && current?.end) curves.push(current); current = undefined; } };
+        beginPath() { start = undefined; pending = []; }, moveTo(x: number, y: number) { start = { x, y }; },
+        bezierCurveTo(x1: number, y1: number, x2: number, y2: number, x: number, y: number) {
+          const end = { x, y };
+          if (start) pending.push({ start, c1: { x: x1, y: y1 }, c2: { x: x2, y: y2 }, end });
+          start = end;
+        },
+        lineTo() {}, closePath() {}, fill() {}, stroke() { curves.push(...pending); } };
       wire.getSceneFunc().call(wire, context, wire);
+      const near = (point: Point) => ends.find((item) => Math.hypot(item.point.x - point.x, item.point.y - point.y) < 1);
+      if (!curves.length) continue;
+      const first = near(curves[0]!.start), last = near(curves.at(-1)!.end);
+      if (!first || !last || first.overflow !== fromOverflow || first.owner !== titles[0] || last.owner !== titles[1]) continue;
       for (const curve of curves) {
-        const near = (point: { x: number; y: number }) => ends.find((item) => Math.hypot(item.point.x - point.x, item.point.y - point.y) < 1);
-        const first = near(curve.start), last = near(curve.end);
-        if (!first || !last || first.overflow !== fromOverflow || !titles.includes(first.owner) || !titles.includes(last.owner)) continue;
         for (const t of [0.5, 0.4, 0.6]) {
           const u = 1 - t;
           const world = { x: u ** 3 * curve.start.x + 3 * u ** 2 * t * curve.c1.x + 3 * u * t ** 2 * curve.c2.x + t ** 3 * curve.end.x,
@@ -169,10 +234,10 @@ test('trusted socket groups, exact wire narrowing, chooser structure, and stable
   expect(initial.socketCount).toBeGreaterThan(0);
 
   const unselectedPixels = await snapshot(page, 'light-unselected');
-  await page.selectOption('[data-theme-select]', 'dark');
+  await selectTheme(page, 'dark');
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await snapshot(page, 'dark-unselected');
-  await page.selectOption('[data-theme-select]', 'light');
+  await selectTheme(page, 'light');
 
   const sharedSocket = await socketPoint(page, 'Receiver', 'Accept');
   await page.evaluate(() => {
@@ -204,11 +269,11 @@ test('trusted socket groups, exact wire narrowing, chooser structure, and stable
   expect(grouped.sockets.filter((socket: { connectionSelected: boolean }) => socket.connectionSelected)).toHaveLength(1);
   const selectedSocketPixels = await snapshot(page, 'light-socket-selected');
   expect(selectedSocketPixels.equals(unselectedPixels)).toBe(false);
-  await page.selectOption('[data-theme-select]', 'dark');
+  await selectTheme(page, 'dark');
   await snapshot(page, 'dark-socket-selected');
-  await page.selectOption('[data-theme-select]', 'light');
+  await selectTheme(page, 'light');
 
-  await page.keyboard.press('Escape');
+  await page.locator('.canvas-stage').press('Escape');
   await frame(page);
   const target = await hitWirePoint(page, ['Publisher', 'Receiver']);
   await page.mouse.click(target.x, target.y);
@@ -230,9 +295,9 @@ test('trusted socket groups, exact wire narrowing, chooser structure, and stable
   expect(exact.description).toContain('Action call selected: Publisher');
   expect(exact.description).toContain('to Receiver, Accept');
   await snapshot(page, 'light-wire-selected');
-  await page.selectOption('[data-theme-select]', 'dark');
+  await selectTheme(page, 'dark');
   await snapshot(page, 'dark-wire-selected');
-  await page.selectOption('[data-theme-select]', 'light');
+  await selectTheme(page, 'light');
 
   const focus = page.locator('.canvas-stage');
   await focus.focus();
@@ -250,7 +315,13 @@ test('trusted socket groups, exact wire narrowing, chooser structure, and stable
   expect(await longRow.getAttribute('aria-label')).toContain(longPrefix);
   expect(await longRow.evaluate((row) => row.getBoundingClientRect().right <= innerWidth)).toBe(true);
   await snapshot(page, 'light-structured-chooser');
-  await page.selectOption('[data-theme-select]', 'dark');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(focus).toBeFocused();
+  await selectTheme(page, 'dark');
+  await focus.press('p');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('[data-binding-id]')).toHaveCount(8);
   await snapshot(page, 'dark-structured-chooser');
   await page.keyboard.press('Escape');
   await expect(dialog).toBeHidden();
@@ -329,7 +400,7 @@ test('native touch socket drift selects without dragging; deliberate movement st
   const movedSocket = await socketPoint(page, receiver, 'Accept');
   const body = { ...movedSocket, x: movedSocket.x + 25 };
   await touch('touchStart', 0, 0, body);
-  await touch('touchMove', 0, 4, body);
+  await touch('touchMove', 0, 12, body);
   await touch('touchEnd');
   expect(moved(dragged, (await sceneState(page)).positions)).toEqual([target.cardId]);
 });
@@ -350,8 +421,9 @@ test('native mouse socket drift and drag honor slop, and exact wires name hidden
   await frame(page);
   const wire = await hitWirePoint(page, ['Publisher', receiver], true);
   const visibleNames = await page.evaluate(() => window.Konva!.stages[0]!.find('Circle').filter(socket => socket.name().startsWith('socket-')).map(socket => socket.getAttr('accessibleDescription')));
-  await page.mouse.click(wire.x, wire.y);
-  await expect(status).toContainText('Action call selected: Publisher,');
+  // An overflow branch can be coincident with another binding. The first
+  // click must expose the candidates rather than implicitly select one.
+  await clickFanBranch(page, wire, visibleNames);
   const match = /Action call selected: Publisher, (.*?) to Receiver, Accept/.exec((await status.textContent()) ?? '');
   expect(aliases).toContain(match?.[1]);
   expect(visibleNames).not.toContain(match?.[1]);
@@ -400,7 +472,7 @@ test('stationary native mouse and touch socket taps repaint without hit rebuilds
       };
       layer.on('draw.socketTiming', () => {
         count.scene++;
-        if (timing.up === undefined || timing.scene !== undefined || !Object.values(counts).every(layer => layer.scene)) return;
+        if (timing.up === undefined || timing.scene !== undefined || !counts['trace-ink']?.scene || !counts.cards?.scene) return;
         const sample = timing;
         sample.scene = performance.now();
         // Next animation-frame callback follows the rendering opportunity that
@@ -432,7 +504,7 @@ test('stationary native mouse and touch socket taps repaint without hit rebuilds
       await expect(status).toHaveText('Accept, 100 action connections selected.');
       await frame(page);
       const { counts, timing } = await monitor.evaluate(read => read());
-      expect(counts).toEqual({ wires: { scene: 1, hit: 0 }, cards: { scene: 1, hit: 0 } });
+      expect(counts).toEqual(traceDraws);
       expect(timing).toMatchObject({ down: expect.any(Number), up: expect.any(Number), scene: expect.any(Number), afterPaint: expect.any(Number) });
       expect((await sceneState(page)).positions).toEqual(before);
       samples.push({ pointer, downToAfterPaintMs: timing.afterPaint! - timing.down!, releaseToAfterPaintMs: timing.afterPaint! - timing.up!, releaseToSceneMs: timing.scene! - timing.up! });
@@ -491,7 +563,7 @@ test('incident socket updates are distinct from scene repaint and do not rebuild
   expect(selected.selected).toBeLessThan(100); // shared socket and takeoff; do not mutate one shape per binding
   expect(selected.updatedShapes).toBe(selected.selected);
   expect(selected.writes).toBe(selected.selected);
-  expect(selected.counts).toEqual({ wires: { scene: 1, hit: 0 }, cards: { scene: 1, hit: 0 } });
+  expect(selected.counts).toEqual(traceDraws);
   await page.keyboard.press('Space');
   await frame(page);
   expect(await measure.evaluate(read => read())).toEqual(selected);
@@ -500,8 +572,14 @@ test('incident socket updates are distinct from scene repaint and do not rebuild
   await page.locator('[data-view="zoom-in"]').click();
   await frame(page);
   const zoomed = await measure.evaluate(read => read());
-  expect(zoomed.counts).toEqual({ wires: { scene: 2, hit: 1 }, cards: { scene: 2, hit: 1 } });
+  expect(zoomed.counts.wires).toEqual({ scene: 1, hit: 1 });
+  expect(zoomed.counts['trace-ink']).toEqual({ scene: 2, hit: 1 });
+  // A camera draw can be followed by one card-only presentation pass.
+  expect([1, 2]).toContain(zoomed.counts.cards!.hit);
+  expect(zoomed.counts.cards!.scene).toBe(selected.counts.cards!.scene + zoomed.counts.cards!.hit);
   expect(zoomed.writes).toBe(selected.writes);
+  await frame(page);
+  expect(await measure.evaluate(read => read())).toEqual(zoomed);
 });
 
 async function sceneInteractionPoints(page: Page) {
@@ -604,7 +682,8 @@ test('0ms real scene previews reverse boxes, settles membership, and cancels whi
   await expect(status).toHaveText('1 node selected');
   await expect(page.locator('.canvas-failure')).toContainText('100 action connections selected');
 
-  await page.selectOption('[data-theme-select]', 'dark');
+  await selectTheme(page, 'dark');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await page.keyboard.down('Shift');
   await page.mouse.move(points.low.x, points.low.y);
   await page.mouse.down();
@@ -653,8 +732,7 @@ test('0ms real scene previews reverse boxes, settles membership, and cancels whi
   await page.keyboard.up('Space');
   expect((await moveSelectionInk(page))).toMatchObject({ marquee: false, ids: all, camera: points.camera });
   await expect(page.locator('.canvas-failure')).toContainText('100 action connections selected');
-  await page.mouse.click(wire.x, wire.y);
-  await expect(page.locator('.canvas-failure')).toContainText('Action call selected: Publisher');
+  await clickFanBranch(page, wire);
   expect((await moveSelectionInk(page)).ids).toEqual(all);
 
   // The chooser owns Escape and returns focus without dropping membership.
@@ -664,8 +742,10 @@ test('0ms real scene previews reverse boxes, settles membership, and cancels whi
   await page.keyboard.press('Escape');
   await expect(page.locator('.canvas-binding-chooser')).toBeHidden();
   await expect(status).toHaveText('2 nodes selected');
-  await page.getByRole('combobox', { name: 'Theme' }).focus();
+  await expect(diagram).toBeFocused();
+  await (await openThemeControl(page)).focus();
   await page.keyboard.press('Escape');
+  await expect(page.getByRole('button', { name: 'View', exact: true })).toBeFocused();
   await expect(status).toHaveText('2 nodes selected');
 
   await pan.click();
@@ -795,6 +875,7 @@ test('Pan moves selected card set with native drag, preserves selection, undoes 
 test('0ms synthetic scene handles trusted pen, touch drift, a second finger, and cancellation without ghost clicks', async ({ page }) => {
   await page.goto('/topology-canvas.html?nodes=9');
   await page.waitForFunction(() => (window.Konva?.stages[0]?.width() ?? 0) > 1);
+  await waitForRoutes(page);
   await page.getByRole('button', { name: 'Select tool' }).click();
   const { cards, low, high, camera } = await sceneInteractionPoints(page);
   const status = page.locator('[data-selection-status]');
@@ -820,10 +901,356 @@ test('0ms synthetic scene handles trusted pen, touch drift, a second finger, and
 
   await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ ...high, id: 3 }] });
   await client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...low, id: 3 }] });
+  await expect.poll(() => moveSelectionInk(page)).toMatchObject({ marquee: true, camera });
   await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   await expect(status).toHaveText('9 nodes selected');
   expect((await moveSelectionInk(page)).camera).toEqual(camera);
   expect((await sceneState(page)).positions).toEqual(positions);
+});
+
+test('connection inspector follows completed mouse, touch, and keyboard gestures without consuming selection or Undo', async ({ page }) => {
+  await page.goto('/topology-canvas.html?nodes=9');
+  await page.waitForFunction(() => (window.Konva?.stages[0]?.width() ?? 0) > 1);
+  await waitForRoutes(page);
+  const { cards } = await sceneInteractionPoints(page);
+  const first = cards.find(card => card.id === 'room-controller')!;
+  const second = cards.find(card => card.id !== first.id && card.body.x < 800)!;
+  const panel = page.getByRole('dialog', { name: /^Connection details/ });
+  const stage = page.locator('.canvas-stage');
+  const subject = panel.locator('.canvas-binding-node-name');
+  const select = page.getByRole('button', { name: 'Select tool' });
+  const positions = (await sceneState(page)).positions;
+
+  await page.mouse.move(first.body.x, first.body.y);
+  await page.mouse.down();
+  await expect(panel).toBeHidden();
+  await page.mouse.move(first.body.x + 4, first.body.y);
+  await page.mouse.up();
+  await expect(subject).toHaveText(first.label);
+  await expect(stage).toBeFocused();
+  expect((await sceneState(page)).positions).toEqual(positions);
+  await expect(panel.getByRole('button', { name: /Auto ports|Expand ports|Remove from saved map/ })).toHaveCount(0);
+
+  await page.mouse.move(first.body.x, first.body.y);
+  await page.mouse.down();
+  await page.mouse.move(first.body.x + 30, first.body.y + 16);
+  await page.mouse.move(first.body.x, first.body.y);
+  await page.mouse.up();
+  await expect(subject).toHaveText(first.label);
+  expect((await sceneState(page)).positions).toEqual(positions);
+
+  await select.click();
+  await page.keyboard.down('Shift');
+  await page.mouse.click(second.body.x, second.body.y);
+  await page.keyboard.up('Shift');
+  await expect(subject).toHaveText(first.label);
+  const client = await page.context().newCDPSession(page);
+  await client.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 2 });
+  await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ ...second.body, id: 1 }] });
+  await expect(subject).toHaveText(first.label);
+  await client.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+  await expect(subject).toHaveText(first.label);
+  await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ ...second.body, id: 2 }] });
+  await client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...second.body, x: second.body.x + 4, id: 2 }] });
+  await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await expect(subject).toHaveText(second.label);
+  expect((await moveSelectionInk(page)).ids).toEqual([second.id]);
+  await client.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+
+  await page.mouse.move(second.body.x, second.body.y);
+  await page.mouse.down();
+  await page.mouse.move(second.body.x + 34, second.body.y + 20);
+  await page.mouse.up();
+  const movedPositions = (await sceneState(page)).positions;
+  expect(movedPositions.filter((position, index) => JSON.stringify(position) !== JSON.stringify(positions[index])).map(([id]) => id)).toEqual([second.id]);
+  await expect(subject).toHaveText(second.label);
+
+  await page.keyboard.press('p');
+  await expect(panel.getByRole('heading')).toBeFocused();
+  const rows = panel.locator('[data-binding-id]');
+  await rows.first().focus();
+  await page.keyboard.press('Enter');
+  await expect(rows.first()).toBeFocused();
+  await expect(panel.getByRole('button', { name: 'Back to all bindings' })).toBeVisible();
+  expect((await moveSelectionInk(page)).ids).toEqual([second.id]);
+  await page.keyboard.press('Control+z');
+  await page.keyboard.press('Meta+z');
+  expect((await sceneState(page)).positions).toEqual(movedPositions);
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await expect(stage).toBeFocused();
+  expect((await moveSelectionInk(page)).ids).toEqual([second.id]);
+  await page.keyboard.press('Control+z');
+  expect((await sceneState(page)).positions).toEqual(positions);
+
+  await page.mouse.click(second.body.x, second.body.y);
+  await expect(panel).toBeHidden();
+  await page.keyboard.press('p');
+  await expect(subject).toHaveText(second.label);
+  const blank = await page.evaluate(() => {
+    const stage = window.Konva!.stages[0]!;
+    const rect = stage.getContent().getBoundingClientRect();
+    const point = { x: 100, y: rect.height - 60 };
+    if (stage.getIntersection(point)) throw new Error('Expected canvas blank space');
+    return { x: rect.left + point.x, y: rect.top + point.y };
+  });
+  await page.mouse.click(blank.x, blank.y);
+  await expect(panel).toBeHidden();
+});
+
+test('exact connection inspector reports event ownership, preserves the move set, and respects Hidden', async ({ page }) => {
+  const requests = await installFanout(page, false, true);
+  const panel = page.getByRole('dialog', { name: /^Connection details/ });
+  const stage = page.locator('.canvas-stage');
+  const { cards } = await sceneInteractionPoints(page);
+  const publisher = cards.find(card => card.label === 'Publisher')!;
+  await page.getByRole('button', { name: 'Select tool' }).click();
+  await page.mouse.click(publisher.body.x, publisher.body.y);
+  await expect(panel).toBeHidden();
+  const { x, y } = await hitWirePoint(page, ['Publisher', receiver]);
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await expect(panel).toBeHidden();
+  await page.mouse.up();
+  await expect(panel).toContainText('Exact binding');
+  await expect(panel).toContainText('Event delivery: Publisher, Broadcast to Receiver, Subscribe, Owner');
+  await expect(panel).toContainText('Alias: Subscribe · Owner: Receiver · Current');
+  await expect(stage).toBeFocused();
+  expect((await moveSelectionInk(page)).ids).toEqual([publisher.id]);
+  await panel.getByRole('button', { name: 'Back to all bindings' }).click();
+  await expect(panel.locator('[data-binding-id]')).toHaveCount(1);
+  await expect(panel).not.toContainText('Exact binding');
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+
+  await page.getByRole('button', { name: 'View', exact: true }).click();
+  await page.getByRole('radio', { name: 'Hidden' }).check();
+  await page.keyboard.press('Escape');
+  await page.mouse.click(x, y);
+  await expect(panel).toBeHidden();
+  expect(requests).toHaveLength(2);
+});
+
+test('0ms real wire overlap replaces single trace across pages, narrows on choose, and restores on Escape or Close', async ({ page }, testInfo) => {
+  test.skip(process.env.VITE_KONVA_ROUTING === '0' || process.env.VITE_KONVA_READABLE === '0', 'Requires overlap picking and wire visibility controls');
+  await installFanout(page, false, false, true);
+  const panel = page.getByRole('dialog', { name: /^Connection details/ });
+  const count = panel.locator('#topology-binding-count');
+  const announcement = page.locator('.canvas-failure');
+  const { cards } = await sceneInteractionPoints(page);
+  const publisher = cards.find(card => card.label === 'Publisher')!;
+  await page.getByRole('button', { name: 'Select tool' }).click();
+  await page.mouse.click(publisher.title.x, publisher.title.y);
+  await expect(page.locator('[data-selection-status]')).toHaveText('1 node selected');
+  const view = page.getByRole('button', { name: 'View', exact: true });
+  await frame(page);
+
+  // Use actual paths to locate a single wire and a shared segment. Native
+  // mouse input below (not a shape fire or DOM event) exercises the picker.
+  const measure = await page.evaluateHandle(() => {
+    const stage = window.Konva!.stages[0]!;
+    const origin = stage.getContent().getBoundingClientRect();
+    const paint = stage.findOne<import('konva/lib/Shape.js').Shape>('.connection-selection-paint')!;
+    const wires = stage.find<import('konva/lib/Shape.js').Shape>('.topology-wire');
+    const pathContext = () => {
+      const paths: { key: string; path: Path2D; points: number[][] }[] = [];
+      let points: number[][] = [], path = new Path2D();
+      const stroke = () => { if (points.length > 1) paths.push({ key: JSON.stringify(points), path, points }); };
+      const context = { paths, beginPath() { points = []; path = new Path2D(); },
+        moveTo(x: number, y: number) { points.push([x, y]); path.moveTo(x, y); },
+        bezierCurveTo(...coords: [number, number, number, number, number, number]) { points.push(coords); path.bezierCurveTo(...coords); },
+        lineTo() {}, closePath() {}, strokeShape: stroke, fillShape() {}, fill() {},
+        stroke() { if (this.strokeStyle === '#b45309') stroke(); }, strokeStyle: '', fillStyle: '', lineWidth: 0 };
+      return context;
+    };
+    const geometry = wires.map(wire => {
+      const context = pathContext();
+      const hit = wire.getHitFunc();
+      hit.call(wire, context as unknown as Parameters<typeof hit>[0], wire);
+      return { wire, paths: context.paths };
+    });
+    const hitContext = document.createElement('canvas').getContext('2d')!;
+    hitContext.lineWidth = 14;
+    const transform = stage.getAbsoluteTransform();
+    const inverse = transform.copy().invert();
+    let single: { x: number; y: number; ids: string[] } | undefined;
+    let overlap: typeof single;
+    const priorId = wires.find(wire => wire.getAttr('bindingAlias') === '0 Prior single')!.id();
+    for (const { paths } of geometry) for (const { points } of paths) {
+      let [x0, y0] = points[0]!;
+      for (const [ax, ay, bx, by, x1, y1] of points.slice(1)) {
+        for (const t of [0.2, 0.5, 0.8]) {
+          const u = 1 - t;
+          const screen = transform.point({ x: u ** 3 * x0! + 3 * u * u * t * ax! + 3 * u * t * t * bx! + t ** 3 * x1!,
+            y: u ** 3 * y0! + 3 * u * u * t * ay! + 3 * u * t * t * by! + t ** 3 * y1! });
+          const point = { x: Math.round(screen.x), y: Math.round(screen.y) };
+          if (point.x < 10 || point.x > stage.width() - 440 || point.y < 10 || point.y > stage.height() - 10 ||
+              !stage.getIntersection(point)?.hasName('topology-wire')) continue;
+          const world = inverse.point(point);
+          const ids = geometry.filter(candidate => candidate.paths.some(({ path }) => hitContext.isPointInStroke(path, world.x, world.y))).map(({ wire }) => wire.id()).sort();
+          const client = { x: origin.left + point.x, y: origin.top + point.y, ids };
+          if (ids.length === 1 && ids[0] === priorId) single = client;
+          if (!ids.includes(priorId) && ids.length > (overlap?.ids.length ?? 0)) overlap = client;
+        }
+        x0 = x1; y0 = y1;
+      }
+    }
+    const hitDraws: Record<string, number> = {};
+    for (const layer of stage.getLayers()) {
+      const name = layer.name();
+      hitDraws[name] = 0;
+      const drawHit = layer.drawHit;
+      layer.drawHit = function (...args: Parameters<typeof drawHit>) {
+        hitDraws[name]!++;
+        return drawHit.apply(this, args);
+      };
+    }
+    return (ids: string[] = []) => {
+      const context = pathContext();
+      const scene = paint.getSceneFunc();
+      scene.call(paint, context as unknown as Parameters<typeof scene>[0], paint);
+      const chosenPaths = geometry.filter(({ wire }) => ids.includes(wire.id())).flatMap(({ paths }) => paths);
+      const endpoints = chosenPaths.flatMap(({ points }) => [points[0]!, points.at(-1)!.slice(-2)]);
+      const sockets = stage.find('Circle').filter(socket => /^(socket-|overflow-takeoff-)/.test(socket.name()));
+      return { single, overlap, hitDraws, amber: context.paths.map(({ key }) => key).sort(),
+        expected: chosenPaths.map(({ key }) => key).sort(),
+        expectedSockets: sockets.filter(socket => {
+          const point = socket.getAbsolutePosition(stage);
+          return socket.isVisible() && endpoints.some(([x, y]) => Math.hypot(point.x - x!, point.y - y!) < 1);
+        }).map(socket => socket.name()).sort(),
+        sockets: sockets.filter(socket => socket.getAttr('connectionSelected')).map(socket => socket.name()).sort(),
+        traceVisible: paint.isVisible(), listening: wires.filter(wire => wire.isListening()).map(wire => wire.id()).sort() };
+    };
+  });
+  const before = await measure.evaluate(read => read());
+  expect(before.single).toBeDefined();
+  expect(before.overlap?.ids).toHaveLength(20);
+  const { single, overlap } = before;
+  const click = ({ x, y }: { x: number; y: number }) => page.mouse.click(x, y);
+  const expectInk = async (ids: string[]) => {
+    const ink = await measure.evaluate((read, ids) => read(ids), ids);
+    expect(ink.expected).toHaveLength(ids.length);
+    expect(ink.amber).toEqual(ink.expected);
+    expect(ink.sockets).toEqual(ink.expectedSockets);
+    expect(ink.listening).toEqual(before.listening);
+    return ink.sockets;
+  };
+  const unchanged = { ink: await moveSelectionInk(page), scene: await sceneState(page) };
+  // With no prior inspector, cancelling a physical 20-wire bundle leaves the
+  // inspector closed and does not change selection or canvas geometry.
+  await click(overlap!);
+  await expect(count).toHaveText(`overlapping wire targets · ${overlap!.ids.length} bindings`);
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  expect(await sceneState(page)).toEqual(unchanged.scene);
+  await click(overlap!);
+  await panel.getByRole('button', { name: 'Close' }).click();
+  await expect(panel).toBeHidden();
+
+  await click(single!);
+  await expect(count).toHaveText('Exact binding');
+  const prior = await announcement.textContent();
+  expect(prior).toContain('0 Prior single');
+  const priorSockets = await expectInk(single!.ids);
+  expect(priorSockets).toHaveLength(2);
+  await click(overlap!);
+  await expect(count).toHaveText(`overlapping wire targets · ${overlap!.ids.length} bindings`);
+  await expect(announcement).toHaveText(`Overlapping wire targets: ${overlap!.ids.length} bindings highlighted.`);
+  await snapshot(page, 'overlap-trace-active');
+  const overlapSockets = await expectInk(overlap!.ids);
+  expect(overlapSockets.some(socket => !priorSockets.includes(socket))).toBe(true);
+  expect(priorSockets.some(socket => !overlapSockets.includes(socket))).toBe(true);
+  await page.keyboard.press('Escape');
+  await expect(count).toHaveText('Exact binding');
+  await expect(announcement).toHaveText(prior!);
+  expect(await expectInk(single!.ids)).toEqual(priorSockets);
+  await click(overlap!);
+  await panel.getByRole('button', { name: 'Close' }).click();
+  await expect(count).toHaveText('Exact binding');
+  await expect(announcement).toHaveText(prior!);
+  expect(await expectInk(single!.ids)).toEqual(priorSockets);
+
+  await click(overlap!);
+  const rows = panel.locator('[data-binding-id]');
+  const next = panel.getByRole('button', { name: 'Next page' });
+  const listed: string[] = [];
+  for (;;) {
+    listed.push(...await rows.evaluateAll(buttons => buttons.map(button => button.getAttribute('data-binding-id')!)));
+    await expectInk(overlap!.ids);
+    if (!await next.isEnabled()) break;
+    await next.click();
+  }
+  expect(listed.sort()).toEqual(overlap!.ids);
+  const chosen = rows.last();
+  const chosenId = (await chosen.getAttribute('data-binding-id'))!;
+  const chosenAlias = (await chosen.locator('.canvas-binding-endpoint-name').first().textContent())?.trim();
+  await chosen.click();
+  await expect(panel).toBeVisible();
+  await expect(count).toHaveText('Exact binding');
+  await expect(panel.locator('.canvas-binding-detail')).toContainText(chosenAlias ?? '');
+  await expect(panel.locator('.canvas-binding-detail')).toContainText('Owner: Publisher');
+  await expect(announcement).toContainText('to Receiver, Accept');
+  await expectInk([chosenId]);
+  await click(overlap!);
+  await expect(count).toContainText('overlapping wire targets');
+  await panel.getByRole('button', { name: 'Close' }).click();
+  await expectInk([chosenId]);
+  await frame(page);
+  expect(await moveSelectionInk(page)).toEqual(unchanged.ink);
+  expect(await sceneState(page)).toEqual(unchanged.scene);
+  const after = await measure.evaluate(read => read());
+  expect(after.hitDraws).toEqual(before.hitDraws);
+
+  // In Selected-only, an existing exact trace intentionally filters picking
+  // to one wire. Clear it first, then test that preview does not change hits.
+  await page.locator('.canvas-stage').focus();
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await page.mouse.click(publisher.title.x, publisher.title.y);
+  await expect(page.locator('[data-selection-status]')).toHaveText('1 node selected');
+  await view.click();
+  await page.getByRole('radio', { name: 'Selected connections only' }).check();
+  await page.keyboard.press('Escape');
+  await page.mouse.move(overlap!.x, overlap!.y);
+  await frame(page);
+  const beforeSelected = await measure.evaluate(read => read());
+  await click(overlap!);
+  await expect(count).toHaveText(`overlapping wire targets · ${overlap!.ids.length} bindings`);
+  await expectInk(overlap!.ids);
+  await frame(page);
+  expect((await measure.evaluate(read => read())).hitDraws).toEqual(beforeSelected.hitDraws);
+
+  await view.click();
+  await page.getByRole('radio', { name: 'Hidden' }).check();
+  await page.keyboard.press('Escape');
+  expect((await measure.evaluate(read => read())).traceVisible).toBe(false);
+  await click(overlap!);
+  await expect(panel).toBeHidden();
+  await testInfo.attach('overlap trace evidence', { body: JSON.stringify({ previous: single!.ids, overlap: overlap!.ids, chosenId, priorSockets, overlapSockets, hitDraws: after.hitDraws }, null, 2), contentType: 'application/json' });
+  await snapshot(page, 'overlap-trace-hidden');
+});
+
+test('connection inspector remains nonmodal and dismissible at a narrow viewport', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 640 });
+  await page.goto('/topology-canvas.html?nodes=9');
+  const stage = page.locator('.canvas-stage');
+  await stage.focus();
+  await page.keyboard.press('p');
+  const panel = page.getByRole('dialog', { name: /^Connection details/ });
+  const close = panel.getByRole('button', { name: 'Close' });
+  await expect(close).toBeInViewport();
+  const panelBox = (await panel.boundingBox())!;
+  const stageBox = (await stage.boundingBox())!;
+  expect(panelBox.x - stageBox.x).toBeGreaterThanOrEqual(44);
+  await page.keyboard.press('Shift+Tab');
+  await expect(stage).toBeFocused();
+  await expect(panel).toBeVisible();
+  // Re-enter via the explicit shortcut; the native close control remains in view.
+  await page.keyboard.press('p');
+  await close.click();
+  await expect(panel).toBeHidden();
+  await expect(stage).toBeFocused();
 });
 
 test('0ms synthetic Select announces the focused card and traces a keyboard-inspected socket without changing membership', async ({ page }) => {
@@ -887,7 +1314,7 @@ test('450-card selection border stays readable at fitted and wheel zoom in both 
 
   const probes = [];
   for (const theme of ['light', 'dark']) {
-    await page.selectOption('[data-theme-select]', theme);
+    await selectTheme(page, theme);
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
     await page.getByRole('button', { name: 'Reset view', exact: true }).click();
     let fittedScale = 0;
@@ -984,7 +1411,7 @@ test('0ms rigid group uses one world delta, cancels outside, and leaves nonmembe
   expect((await sceneState(page)).positions).toEqual(before);
   expect((await moveSelectionInk(page)).camera).toEqual(points.camera);
   await expect(status).toHaveText('5 nodes selected');
-  await expect(page.locator('.canvas-stage')).toBeFocused();
+  await expect(page.getByRole('button', { name: 'Undo last move' })).toBeFocused();
   await expect(page.getByRole('button', { name: 'Undo last move' })).toBeDisabled();
 
   for (const shortcut of ['Control+z', 'Meta+z']) {

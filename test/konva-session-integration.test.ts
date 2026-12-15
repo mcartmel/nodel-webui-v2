@@ -98,6 +98,7 @@ describe('live canvas session integration', () => {
   let width: number;
   let height: number;
   let resize: ResizeObserverCallback;
+  let elementFromPointDescriptor: PropertyDescriptor | undefined;
   const resizeTo = (w: number, h: number) => {
     width = w; height = h;
     resize([{ contentRect: new DOMRect(0, 0, w, h) }] as ResizeObserverEntry[], {} as ResizeObserver);
@@ -114,6 +115,7 @@ describe('live canvas session integration', () => {
     window.sessionStorage.clear();
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, 0, width, height));
     vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    elementFromPointDescriptor = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
     vi.stubGlobal('ResizeObserver', class {
       constructor(callback: ResizeObserverCallback) { resize = callback; }
       observe() { /* driven by resizeTo */ }
@@ -128,6 +130,8 @@ describe('live canvas session integration', () => {
 
   afterEach(() => {
     window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false }));
+    if (elementFromPointDescriptor) Object.defineProperty(document, 'elementFromPoint', elementFromPointDescriptor);
+    else Reflect.deleteProperty(document, 'elementFromPoint');
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -136,7 +140,9 @@ describe('live canvas session integration', () => {
   async function mount(graph: LocalGraph) {
     const { createLocalRenderer } = await import('../src/experiments/konva-canvas/main');
     const Konva = (await import('konva')).default;
-    const shell = { generation: 1, releaseReason: 'deadline', on: () => () => {}, update: () => {}, setControls: () => {}, setArrangePreflight: () => {} } as unknown as TopologyStartupShell;
+    const shell = { generation: 1, releaseReason: 'deadline', on: () => () => {}, update: () => {}, setControls: () => {},
+      setArrangePreflight: () => {}, setArrangeCommit: () => {}, setArrangePolicy: () => {},
+      onArrangePolicy: () => {}, onArrangeApplied: () => {} } as unknown as TopologyStartupShell;
     const view = await createLocalRenderer(shell);
     expect(view.renderer.mount(graph, () => {})).toBe(true);
     return { view, stage: Konva.stages.at(-1)!, advanceGeneration: () => { Object.assign(shell, { generation: shell.generation + 1 }); } };
@@ -345,6 +351,11 @@ describe('live canvas session integration', () => {
     ] });
     const { stage, view } = await mount(graph);
     resizeTo(900, 540);
+    const content = stage.getContent();
+    Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: (x: number, y: number) => {
+      const bounds = content.getBoundingClientRect();
+      return x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom ? content : null;
+    } });
     stage.position({ x: 0, y: 0 }).scale({ x: 0.5, y: 0.5 });
     const gate = stage.findOne<Konva.Group>(`#${idFor('Gate')}`)!;
     gate.position({ x: 380, y: 200 });
@@ -354,8 +365,15 @@ describe('live canvas session integration', () => {
     const point = slot.getAbsolutePosition();
     const rect = gate.findOne<Konva.Rect>('Rect')!;
     // jsdom has no hit canvas raster. Keep the real Stage transform, DOM
-    // listener order and Konva click handling, but supply the card hit here.
-    vi.spyOn(stage, 'getIntersection').mockImplementation(p => p.x >= point.x - 4 ? rect : null);
+    // listener order and Konva click handling, but supply known shape hits.
+    const pageHit = gate.findOne<Konva.Group>('.overflow-rail-right')!.findOne('.overflow-page-hit')!;
+    const pagePoint = pageHit.getAbsoluteTransform().point({ x: pageHit.width() / 2, y: pageHit.height() / 2 });
+    const pageHits = gate.find('.overflow-page-hit') as unknown as Konva.Rect[];
+    vi.spyOn(stage, 'getIntersection').mockImplementation(p => pageHits.find(hit => {
+      if (!hit.isVisible()) return false;
+      const center = hit.getAbsoluteTransform().point({ x: hit.width() / 2, y: hit.height() / 2 });
+      return Math.abs(p.x - center.x) < hit.width() / 2 && Math.abs(p.y - center.y) < hit.height() / 2;
+    }) ?? (p.x >= point.x - 4 ? rect : null));
     const pointer = (type: string, x = point.x + 2, y = point.y) => stage.container().dispatchEvent(Object.assign(
       new MouseEvent(type, { bubbles: true, button: 0, clientX: x, clientY: y }),
       { isPrimary: true, pointerId: 1, pointerType: 'touch' }
@@ -363,7 +381,8 @@ describe('live canvas session integration', () => {
     const mouse = new MouseEvent('mouseup', { button: 0 });
     const beforeWires = stage.find('.topology-wire');
     const wireLayer = beforeWires[0]!.getLayer()!;
-    const overlay = wireLayer.findOne('.connection-selection-paint')!;
+    const overlay = stage.findOne('.connection-selection-paint')!;
+    const overlayLayer = overlay.getLayer()!;
     expect(overlay.isListening()).toBe(false);
 
     pointer('pointerdown');
@@ -373,9 +392,8 @@ describe('live canvas session integration', () => {
     expect(status()).toContain('Gate1Output, 2 event connections selected.');
     expect(stage.find('.topology-wire')).toEqual(beforeWires);
 
-    pointer('pointerdown', 0, 0); // new press on the separate page control
-    pointer('pointerup', 0, 0);
-    gate.findOne<Konva.Group>('.overflow-rail-right')!.findOne('.overflow-page-hit')!.fire('click', { evt: mouse }, true);
+    pointer('pointerdown', pagePoint.x, pagePoint.y);
+    pointer('pointerup', pagePoint.x, pagePoint.y);
     expect(ring()).toBeUndefined();
     expect(slot.getAttr('connectionSelected')).toBe(false);
     const rail = gate.findOne<Konva.Group>('.overflow-rail-right-above')!;
@@ -386,20 +404,29 @@ describe('live canvas session integration', () => {
     view.renderer.patch({ ...batch('pending'), results: [{ owner, lookupState: 'found', source: 'local', issues: [], attempts: [],
       ...prepareRemoteOwnerInspection(owner, { events: { Later: { node: 'Gate', event: 'Gate1Output' } } }) }] });
     expect(status()).toContain('Gate1Output, 3 event connections selected.');
-    expect(wireLayer.getChildren().at(-1)).toBe(overlay);
+    expect(overlayLayer.getChildren().at(-1)).toBe(overlay);
+    expect(overlayLayer.getZIndex()).toBeGreaterThanOrEqual(wireLayer.getZIndex());
+    expect(overlayLayer.getZIndex()).toBeLessThan(gate.getLayer()!.getZIndex());
     expect(stage.find('.topology-wire').slice(0, beforeWires.length)).toEqual(beforeWires);
 
-    rail.findOne('.overflow-page-hit')!.fire('click', { evt: mouse }, true);
+    const backPageHit = rail.findOne('.overflow-page-hit')!;
+    const backPoint = backPageHit.getAbsoluteTransform().point({ x: backPageHit.width() / 2, y: backPageHit.height() / 2 });
+    pointer('pointerdown', backPoint.x, backPoint.y);
+    pointer('pointerup', backPoint.x, backPoint.y);
     expect(ring()).toBe(slot);
     expect(slot.getAttr('connectionSelected')).toBe(true);
     const switchWire = projectLocalGraph(graph).edges.find(edge => edge.bindingAlias === 'Switch')!;
+    pointer('pointerdown', 0, 0); // settle the previous simulated control gesture on blank canvas
+    pointer('pointerup', 0, 0);
     wireLayer.findOne(`#${switchWire.id}`)!.fire('click', { evt: mouse }, true);
     expect(status()).toContain('Event delivery selected');
     expect(stage.find('Circle').filter(shape => shape.getAttr('connectionSelected'))).toHaveLength(2);
     expect(slot.getAttr('connectionSelected')).toBe(true);
 
     stage.container().focus();
-    const key = (key: string) => stage.container().dispatchEvent(new KeyboardEvent('keydown', { key, cancelable: true }));
+    expect(document.activeElement).toBe(stage.container());
+    const key = (key: string) => stage.container().dispatchEvent(new KeyboardEvent('keydown', { key, cancelable: true, bubbles: true }));
+    document.querySelector<HTMLDialogElement>('dialog[open]')?.close(); // jsdom does not implement native Escape dismissal
     key('Escape');
     expect(status()).toBe('Connection selection cleared.');
     pointer('pointerdown');

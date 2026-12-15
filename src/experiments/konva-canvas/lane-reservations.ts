@@ -1,4 +1,6 @@
 import { cardHeight, inspectRail, MIN_LANE_CLEARANCE, type FixtureEdge, type FixtureNode, type LaneOffset, type RailGeometry } from './fixture';
+import { expandRect, RouteSpatialIndex } from './route-spatial-index';
+import type { RouteReservation } from './world-route';
 
 export type LaneFamily = RailGeometry['family'];
 export interface LaneSegment {
@@ -222,4 +224,102 @@ export class LocalLaneReservations {
   }
 
   clear(): void { this.buckets.clear(); this.reverse.clear(); this.fans.clear(); }
+}
+
+type Track = RouteReservation['tracks'][number];
+type IndexedTrack = { edgeId: string; horizontal: boolean; offset: number; start: number; end: number; sharedTakeoff?: string };
+const trackInterval = (edgeId: string, { from, to, sharedTakeoff }: Track): IndexedTrack => {
+  const horizontal = from.y === to.y;
+  const a = horizontal ? from.x : from.y, b = horizontal ? to.x : to.y;
+  return { edgeId, horizontal, offset: horizontal ? from.y : from.x, start: Math.min(a, b), end: Math.max(a, b),
+    ...(sharedTakeoff ? { sharedTakeoff } : {}) };
+};
+const trackRect = ({ horizontal, start, end, offset }: IndexedTrack) => horizontal
+  ? { x: start, y: offset, width: end - start, height: 0 } : { x: offset, y: start, width: 0, height: end - start };
+
+/** Gated allocator indexes the full world's accepted runs, not the endpoint pairs. */
+export class WorldLaneReservations {
+  private readonly horizontal = RouteSpatialIndex.reservations<IndexedTrack>(384, PITCH);
+  private readonly vertical = RouteSpatialIndex.reservations<IndexedTrack>(PITCH, 384);
+  private readonly reverse = new Map<string, IndexedTrack[]>();
+  private peak: number | undefined;
+
+  score(reservation: RouteReservation, budget: { remaining: number }, fast = false,
+    crossingBudget = { remaining: 72 }): { parallel: number; crossings: number } | undefined {
+    let parallel = 0, crossings = 0;
+    const tracks = reservation.tracks.map(segment => trackInterval(reservation.edgeId, segment));
+    for (const track of tracks) {
+      const r = trackRect(track);
+      const rect = track.horizontal ? { ...r, y: r.y - PITCH, height: 2 * PITCH } : { ...r, x: r.x - PITCH, width: 2 * PITCH };
+      const complete = (track.horizontal ? this.horizontal : this.vertical).query(rect, budget, other => {
+        if (track.edgeId !== other.edgeId && Math.abs(track.offset - other.offset) < PITCH && track.start < other.end && other.start < track.end &&
+          !(track.sharedTakeoff && track.sharedTakeoff === other.sharedTakeoff)) {
+          parallel++;
+          if (fast) return false;
+        }
+        return undefined;
+      });
+      if (!complete) return;
+      if (fast && parallel) return { parallel, crossings };
+    }
+    // Perpendicular crossings are a preference, not a failed clearance
+    // certificate. Bound them separately so a dense crossing cannot consume
+    // the parallel search budget or prevent a separated reservation.
+    for (const track of tracks) {
+      if (!crossingBudget.remaining || crossings >= 3) break;
+      (track.horizontal ? this.vertical : this.horizontal).query(trackRect(track), crossingBudget, other => {
+        if (track.edgeId !== other.edgeId && track.start < other.offset && other.offset < track.end && other.start < track.offset && track.offset < other.end) {
+          crossings++;
+          if (crossings >= 3) return false;
+        }
+        return undefined;
+      });
+    }
+    return { parallel, crossings };
+  }
+
+  replace(reservation: RouteReservation | undefined, edgeId: string): void {
+    this.remove(edgeId);
+    if (!reservation?.tracks.length) return;
+    const tracks = reservation.tracks.map(segment => trackInterval(edgeId, segment));
+    this.reverse.set(edgeId, tracks);
+    for (const track of tracks) (track.horizontal ? this.horizontal : this.vertical).set(track, trackRect(track));
+    this.peak = undefined;
+  }
+
+  remove(edgeId: string): void {
+    const tracks = this.reverse.get(edgeId);
+    if (!tracks) return;
+    for (const track of tracks) (track.horizontal ? this.horizontal : this.vertical).remove(track);
+    this.reverse.delete(edgeId);
+    this.peak = undefined;
+  }
+
+  /** Bounded comparison metric: distinct wires with overlapping intervals in
+   * a local four-pitch corridor. Unfinished dense probes are not counted. */
+  peakTracks(): number {
+    if (this.peak !== undefined) return this.peak;
+    let peak = 0;
+    const budget = { remaining: 24_000 };
+    for (const tracks of this.reverse.values()) for (const track of tracks) {
+      if (!budget.remaining) return this.peak = peak;
+      const events: { at: number; edgeId: string; change: 1 | -1 }[] = [];
+      (track.horizontal ? this.horizontal : this.vertical).query(expandRect(trackRect(track), 3 * PITCH), budget, other => {
+        const start = Math.max(track.start, other.start), end = Math.min(track.end, other.end);
+        if (other.horizontal !== track.horizontal || other.offset < track.offset || other.offset > track.offset + 3 * PITCH || start >= end ||
+          (track.sharedTakeoff && track.sharedTakeoff === other.sharedTakeoff && track.edgeId !== other.edgeId)) return;
+        events.push({ at: start, edgeId: other.edgeId, change: 1 }, { at: end, edgeId: other.edgeId, change: -1 });
+      });
+      events.sort((a, b) => a.at - b.at || a.change - b.change);
+      const active = new Map<string, number>();
+      for (const { edgeId, change } of events) {
+        const count = (active.get(edgeId) ?? 0) + change;
+        if (count) active.set(edgeId, count); else active.delete(edgeId);
+        peak = Math.max(peak, active.size);
+      }
+    }
+    return this.peak = peak;
+  }
+
+  clear(): void { this.reverse.clear(); this.horizontal.clear(); this.vertical.clear(); this.peak = undefined; }
 }

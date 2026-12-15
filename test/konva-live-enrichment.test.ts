@@ -619,9 +619,20 @@ describe('Konva enrichment projection', () => {
     h.accept('Alpha', { actions: Object.fromEntries(names.map(name => [name, { node: name, action: 'Run' }])) });
     const peers = names.map(name => h.node(name)).sort((a, b) => a.y - b.y);
     expect(owner).toMatchObject(before);
-    for (const [i, peer] of peers.entries()) {
-      expect(peer.x).toBe(owner.x + owner.width + 150);
-      if (i > 0) expect(peer.y).toBeGreaterThanOrEqual(peers[i - 1]!.y + cardHeight(peers[i - 1]!));
+    const columns = new Map<number, typeof peers>();
+    for (const peer of peers) {
+      const column = columns.get(peer.x) ?? [];
+      column.push(peer);
+      columns.set(peer.x, column);
+    }
+    expect(columns.size).toBeGreaterThan(1);
+    expect(columns.size).toBeLessThanOrEqual(8);
+    for (const [columnX, column] of columns) {
+      expect(columnX).toBeGreaterThanOrEqual(owner.x + owner.width + 150);
+      const ordered = column.sort((a, b) => a.y - b.y);
+      for (let i = 1; i < ordered.length; i += 1) {
+        expect(ordered[i]!.y).toBeGreaterThanOrEqual(ordered[i - 1]!.y + cardHeight(ordered[i - 1]!));
+      }
     }
   });
 

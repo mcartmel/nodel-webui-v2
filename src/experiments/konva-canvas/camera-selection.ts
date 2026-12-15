@@ -38,7 +38,7 @@ export interface Selection {
 }
 
 export type SocketId = FixtureEdge['from'];
-export type TraceTarget = { edgeId: string } | { port: SocketId; label: string };
+export type TraceTarget = { edgeId: string; preservePortWindows?: true } | { port: SocketId; label: string };
 type PortIndex = ReadonlyMap<string, ReadonlyMap<string, ReadonlySet<string>>>;
 
 export interface Trace {
@@ -54,6 +54,11 @@ export function sameSocket(a: SocketId, b: SocketId): boolean {
 
 export function traceConnections(target: TraceTarget | undefined, edges: ReadonlyMap<string, FixtureEdge>, index: PortIndex): Trace {
   const candidates = !target ? [] : 'edgeId' in target ? [target.edgeId] : index.get(target.port.nodeId)?.get(target.port.portId) ?? [];
+  return { ...traceWireSet(candidates, edges), target };
+}
+
+/** Paint only these wires and their endpoints, without expanding through the port index. */
+export function traceWireSet(candidates: Iterable<string>, edges: ReadonlyMap<string, FixtureEdge>): Trace {
   const edgeIds = new Set<string>();
   const ports = new Map<string, Set<string>>();
   const kinds = new Set<FixtureEdge['bindingKind']>();
@@ -68,7 +73,7 @@ export function traceConnections(target: TraceTarget | undefined, edges: Readonl
       points.add(portId);
     }
   }
-  return { target, edgeIds, ports, kinds };
+  return { target: undefined, edgeIds, ports, kinds };
 }
 
 export function traceChanges(previous: Trace, next: Trace): { wiresChanged: boolean; sockets: SocketId[] } {

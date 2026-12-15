@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { sceneCanvasCount } from './scene-acceptance';
 
 type SceneCard = { title: string; x: number; y: number };
 type SceneBounds = { left: number; right: number; top: number; bottom: number };
@@ -98,7 +99,7 @@ async function physicallyDropOffscreenAndCheck(page: Page, title: string): Promi
 
 test('synthetic card dragend refreshes edge navigation after dragmove has already synchronized the node', async ({ page }) => {
   await page.goto('/topology-canvas.html?nodes=9');
-  await expect(page.locator('.canvas-stage canvas')).toHaveCount(2);
+  await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
   await physicallyDropOffscreenAndCheck(page, 'Schedule');
 });
 
@@ -108,7 +109,7 @@ test('local/real card dragend refreshes edge navigation without changing zoom', 
   await page.route('**/nodes/DragFixture/REST/remote', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: '{}' }));
   await page.goto('/topology-canvas.html?source=local');
   await expect(page.locator('[data-fixture-summary]')).toContainText('1 complete');
-  await expect(page.locator('.canvas-stage canvas')).toHaveCount(2);
+  await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
   // Discovery can complete before the painted startup controls collapse. Let
   // ResizeObserver apply that viewport change before measuring a card drag.
   await expect(page.locator('[data-topology-scrim]')).toBeHidden();

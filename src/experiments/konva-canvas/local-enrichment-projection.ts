@@ -19,6 +19,7 @@ export interface LocalEnrichmentProjectionOptions {
   readonly deferredNodeIds?: Iterable<string>;
   readonly frameBatchSize?: number;
   readonly viewportHeight?: number | (() => number);
+  readonly viewportWidth?: number | (() => number);
 }
 
 export interface LocalProjectionCounts {
@@ -79,6 +80,7 @@ export class LocalEnrichmentProjection {
   private readonly revealQueue = new Set<string>();
   private readonly frameBatchSize: number;
   private readonly viewportHeight: number | (() => number) | undefined;
+  private readonly viewportWidth: number | (() => number) | undefined;
   private showAll = false;
   private disconnectedOrdinal = 0;
   private disconnectedAnchor?: { x: number; y: number };
@@ -89,6 +91,7 @@ export class LocalEnrichmentProjection {
     this.knownConnections = new Set(graph.connections.keys());
     this.frameBatchSize = Math.max(1, Math.floor(options.frameBatchSize ?? 8));
     this.viewportHeight = options.viewportHeight;
+    this.viewportWidth = options.viewportWidth;
     const initiallyDisplayed = options.displayedNodeIds ?? initial.nodes.map(({ id }) => this.nodeIdFromCard(id));
     for (const id of initiallyDisplayed) this.displayedNodeIds.add(id);
     for (const id of options.deferredNodeIds ?? []) if (!this.displayedNodeIds.has(id)) this.deferredNodeIds.add(id);
@@ -147,6 +150,11 @@ export class LocalEnrichmentProjection {
     return height !== undefined && Number.isFinite(height) && height > 0 ? height : 0;
   }
 
+  private currentViewportWidth(): number {
+    const width = typeof this.viewportWidth === 'function' ? this.viewportWidth() : this.viewportWidth;
+    return width !== undefined && Number.isFinite(width) && width > 0 ? width : 0;
+  }
+
   private placeConnectedBatch(cards: readonly ProjectedLocalNode[], wires: readonly ProjectedLocalEdge[], scene: LiveLocalScene): void {
     if (!cards.length) return;
     const cardsById = new Map(cards.map(card => [card.id, card]));
@@ -176,19 +184,33 @@ export class LocalEnrichmentProjection {
         peers.sort((a, b) => a.id < b.id ? -1 : 1);
         if (peers.length === 1) Object.assign(peers[0]!, placeEnrichedPeer(peers[0]!, anchor, side, occupied));
         else {
-          // Pack siblings in one flow column. Sweep each obstacle once, not
-          // once per trial slot; reserve the entire group before the next seed.
+          // Pack siblings into viewport-sized height-balanced columns. Sweep
+          // each obstacle once, then reserve the whole group before next seed.
           const gap = 28, width = Math.max(...peers.map(card => card.width));
-          const x = side === 1 ? anchor.x + anchor.width + 150 : anchor.x - width - 150;
-          const obstacles = occupied.filter(card => card.x < x + width + gap && x < card.x + card.width + gap).sort((a, b) => a.y - b.y);
-          let cursor = 0, y = anchor.y - peers.reduce((sum, card) => sum + cardHeight(card) + gap, 0) / 2;
-          for (const card of peers) {
-            const height = cardHeight(card);
-            while (cursor < obstacles.length && obstacles[cursor]!.y < y + height + gap) {
-              const other = obstacles[cursor++]!;
-              y = Math.max(y, other.y + cardHeight(other) + gap);
+          const viewHeight = Math.max(320, this.currentViewportHeight() || 768);
+          const columns = peers.length > 12 ? Math.max(2, Math.min(8,
+            Math.ceil(peers.reduce((sum, card) => sum + cardHeight(card) + gap, 0) / (viewHeight * 1.5)))) : 1;
+          let start = 0;
+          for (let column = 0; column < columns; column += 1) {
+            const remainingColumns = columns - column;
+            const maxEnd = peers.length - (remainingColumns - 1);
+            const target = peers.slice(start).reduce((sum, card) => sum + cardHeight(card) + gap, 0) / remainingColumns;
+            let end = start, columnHeight = 0;
+            while (end < maxEnd && (columnHeight < target || end === start)) columnHeight += cardHeight(peers[end++]!) + gap;
+            if (column === columns - 1) end = peers.length;
+            const group = peers.slice(start, end);
+            start = end;
+            const x = side === 1 ? anchor.x + anchor.width + 150 + column * (width + 150) : anchor.x - width - 150 - column * (width + 150);
+            const obstacles = occupied.filter(card => card.x < x + width + gap && x < card.x + card.width + gap).sort((a, b) => a.y - b.y);
+            let cursor = 0, y = anchor.y - columnHeight / 2;
+            for (const card of group) {
+              const height = cardHeight(card);
+              while (cursor < obstacles.length && obstacles[cursor]!.y < y + height + gap) {
+                const other = obstacles[cursor++]!;
+                y = Math.max(y, other.y + cardHeight(other) + gap);
+              }
+              Object.assign(card, { x, y }); y += height + gap;
             }
-            Object.assign(card, { x, y }); y += height + gap;
           }
         }
         for (const card of peers) { occupied.push(card); queue.push(card); }
@@ -216,7 +238,7 @@ export class LocalEnrichmentProjection {
         return !!from && !!to && unplacedIds.has(from) && unplacedIds.has(to);
       }))
     };
-    const positions = placeLocalGraph(subgraph, { viewportHeight: this.currentViewportHeight() });
+    const positions = placeLocalGraph(subgraph, { viewportHeight: this.currentViewportHeight(), viewportWidth: this.currentViewportWidth() });
     const laidOut = [...positions.values()];
     const minimumX = Math.min(0, ...laidOut.map(({ x }) => x));
     const minimumY = Math.min(0, ...laidOut.map(({ y }) => y));

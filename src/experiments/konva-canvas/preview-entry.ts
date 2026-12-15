@@ -48,6 +48,7 @@ function selectSource() {
 function onPageHide(event: PageTransitionEvent) {
   if (event.persisted) {
     frozen = true;
+    shell?.setLayoutFrozen(true);
     view?.setFrozen(true);
     preview?.freeze();
     return;
@@ -67,6 +68,7 @@ function onPageShow(event: PageTransitionEvent) {
   if (!event.persisted || !active()) return;
   syncSizeSelect();
   frozen = false;
+  shell?.setLayoutFrozen(false);
   preview?.resume();
   view?.setFrozen(false);
 }
@@ -119,11 +121,13 @@ if (localMode && shell) {
     },
     failed: renderFailed
   };
-  const module = import('./main');
+  // Queue the small discovery/storage chunks before the canvas renderer. The
+  // first IDB transaction can then overlap Konva transfer and initialization.
+  const storageModule = remembered ? import('./remembered-view-state') : undefined;
   const coordinator = import('./preview-coordinator');
   const ownerEvidence = new Map<string, RememberedOwnerEvidence>();
   let transferred = false;
-  const discovery = remembered ? Promise.all([coordinator, import('./remembered-view-state'), import('./remembered-map-evidence')])
+  const discovery = storageModule ? Promise.all([coordinator, storageModule, import('./remembered-map-evidence')])
     .then(([{ startRememberedLocalPreview }, { RememberedViewState }, evidence]) => {
       if (!active()) return;
       state = new RememberedViewState();
@@ -148,7 +152,7 @@ if (localMode && shell) {
       if (frozen) run.freeze();
       return run;
     });
-  const renderer = module.then(async (renderers) => {
+  const renderer = import('./main').then(async (renderers) => {
     if (!active()) return;
     const run = await discovery;
     if (!active() || !run) return;

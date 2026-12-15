@@ -83,8 +83,8 @@ export function createMemoryRememberedAdapter(): RememberedAdapter {
 
 /** Use a single object store so metadata CAS and any combination of row changes share a transaction. */
 export function createIndexedDbRememberedAdapter({
-  getFactory = () => globalThis.indexedDB, name = REMEMBERED_DB_NAME, openTimeoutMs = 1_500
-}: { getFactory?: () => IDBFactory | undefined; name?: string; openTimeoutMs?: number } = {}): RememberedAdapter & ExistingLayoutReader {
+  getFactory = () => globalThis.indexedDB, name = REMEMBERED_DB_NAME, openTimeoutMs = 1_500, transactionTimeoutMs = 5_000
+}: { getFactory?: () => IDBFactory | undefined; name?: string; openTimeoutMs?: number; transactionTimeoutMs?: number } = {}): RememberedAdapter & ExistingLayoutReader {
   function open(signal?: AbortSignal): Promise<IDBDatabase>;
   function open(signal: AbortSignal | undefined, existingOnly: true): Promise<IDBDatabase | undefined>;
   function open(signal?: AbortSignal, existingOnly = false): Promise<IDBDatabase | undefined> {
@@ -147,7 +147,8 @@ export function createIndexedDbRememberedAdapter({
   }
 
   const range = (scope: string, table: RememberedTable) => IDBKeyRange.bound([scope, table], [scope, `${table}\0`], false, true);
-  function transaction<T>(db: IDBDatabase, mode: IDBTransactionMode, start: (rows: IDBObjectStore, set: (result: T) => void) => void,
+  function transaction<T>(db: IDBDatabase, mode: IDBTransactionMode,
+    start: (rows: IDBObjectStore, set: (result: T) => void, fail: (error: unknown) => void) => void,
     signal?: AbortSignal): Promise<T> {
     return new Promise((resolve, reject) => {
       if (signal?.aborted) { reject(new RememberedAdapterError('aborted')); return; }
@@ -156,16 +157,20 @@ export function createIndexedDbRememberedAdapter({
       let result: T;
       let failure: RememberedAdapterError | undefined;
       const abort = () => { try { tx.abort(); } catch { /* Already committing/completed. */ } };
-      const cleanup = () => signal?.removeEventListener('abort', abort);
+      // Don't race the promise with a timeout: only the transaction's terminal
+      // event can tell us whether cancellation won or the bytes already committed.
+      const timer = setTimeout(() => { failure = new RememberedAdapterError('blocked'); abort(); }, transactionTimeoutMs);
+      const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); };
       tx.oncomplete = () => { cleanup(); resolve(result); };
-      tx.onerror = (event) => { failure = fault((event.target as IDBRequest).error ?? tx.error); };
+      tx.onerror = (event) => { failure ??= fault((event.target as IDBRequest).error ?? tx.error); };
       tx.onabort = () => {
         cleanup();
         reject(signal?.aborted ? new RememberedAdapterError('aborted') : failure ?? fault(tx.error));
       };
       signal?.addEventListener('abort', abort, { once: true });
-      try { start(tx.objectStore(REMEMBERED_DB_ROWS), (value) => { result = value; }); }
-      catch { failure = new RememberedAdapterError('unavailable'); abort(); }
+      const fail = (error: unknown) => { failure = fault(error instanceof DOMException ? error : null); abort(); };
+      try { start(tx.objectStore(REMEMBERED_DB_ROWS), (value) => { result = value; }, fail); }
+      catch (error) { fail(error); }
     });
   }
 
@@ -240,19 +245,21 @@ export function createIndexedDbRememberedAdapter({
     async write(scope, change, guard) {
       const db = await open(guard?.signal);
       try {
-        return await transaction<RememberedWriteOutcome>(db, 'readwrite', (rows, set) => {
+        return await transaction<RememberedWriteOutcome>(db, 'readwrite', (rows, set, fail) => {
           const request = rows.get(key(scope, 'meta'));
           request.onsuccess = () => {
-            if (request.result !== change.expectedMeta) { set('conflict'); return; }
-            if (guard && (guard.signal?.aborted || !guard.check())) { set('obsolete'); return; }
-            for (const table of change.reset ?? []) rows.delete(range(scope, table));
-            for (const [table, id, body] of change.rows) {
-              const rowKey = key(scope, table, id);
-              if (body === null) rows.delete(rowKey);
-              else rows.put(body, rowKey);
-            }
-            rows.put(change.meta, key(scope, 'meta'));
-            set('committed');
+            try {
+              if (guard && (guard.signal?.aborted || !guard.check())) { set('obsolete'); return; }
+              if (request.result !== change.expectedMeta) { set('conflict'); return; }
+              for (const table of change.reset ?? []) rows.delete(range(scope, table));
+              for (const [table, id, body] of change.rows) {
+                const rowKey = key(scope, table, id);
+                if (body === null) rows.delete(rowKey);
+                else rows.put(body, rowKey);
+              }
+              rows.put(change.meta, key(scope, 'meta'));
+              set('committed');
+            } catch (error) { fail(error); }
           };
         }, guard?.signal);
       } finally { db.close(); }

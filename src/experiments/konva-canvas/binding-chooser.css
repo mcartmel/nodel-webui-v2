@@ -43,8 +43,8 @@
   z-index: 2;
   right: 10px;
   bottom: 10px;
-  width: min(420px, calc(100% - 20px));
-  max-height: calc(100% - 20px);
+  width: min(420px, calc(100% - 76px));
+  max-height: min(calc(100% - 20px), 75dvh);
   overflow: auto;
   overscroll-behavior: contain;
   border: 1px solid rgb(var(--nodel-border));
@@ -54,14 +54,28 @@
   color: rgb(var(--nodel-fg));
   background: rgb(var(--nodel-surface-raised));
   font-size: 13px;
+  box-sizing: border-box;
+}
+
+.canvas-binding-header {
+  position: sticky;
+  top: -12px;
+  z-index: 1;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  background: rgb(var(--nodel-surface-raised));
 }
 
 .canvas-binding-chooser h2 { font-size: 15px; margin: 0; }
-.canvas-binding-chooser p { margin: 5px 0; color: rgb(var(--nodel-muted)); }
+.canvas-binding-chooser p { margin: 5px 0; color: rgb(var(--nodel-muted)); overflow-wrap: anywhere; }
 .canvas-binding-chooser .canvas-binding-node-name { overflow-wrap: anywhere; color: rgb(var(--nodel-fg)); font-weight: 600; }
 .canvas-binding-chooser ol { padding-inline-start: 2em; margin: 8px 0; }
 .canvas-binding-chooser li + li { margin-top: 4px; }
 .canvas-binding-chooser li button { width: 100%; text-align: start; white-space: normal; }
+.canvas-binding-chooser li button[aria-pressed="true"] { border-color: rgb(var(--nodel-accent)); }
 .canvas-binding-chooser .canvas-binding-kind { display: block; margin-bottom: 4px; font-size: 11px; font-weight: 700; }
 .canvas-binding-chooser .canvas-binding-kind-action { color: rgb(var(--nodel-topology-action)); }
 .canvas-binding-chooser .canvas-binding-kind-event { color: rgb(var(--nodel-topology-event-strong)); }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { graphBounds, traceChanges, traceConnections, type SocketId } from '../src/experiments/konva-canvas/camera-selection';
+import { graphBounds, traceChanges, traceConnections, traceWireSet, type SocketId } from '../src/experiments/konva-canvas/camera-selection';
 import { PORT_ROW_HEIGHT } from '../src/experiments/konva-canvas/fixture';
 import { hitsSocket, SocketGesture, socketHitRadius } from '../src/experiments/konva-canvas/socket-gesture';
 import type { FixtureEdge, FixtureNode } from '../src/experiments/konva-canvas/fixture';
@@ -63,6 +63,21 @@ describe('Konva camera and selection helpers', () => {
     const trace = traceConnections({ port: a, label: 'c' }, lookup, byPort);
     expect(trace.edgeIds).toEqual(new Set(['loop']));
     expect(traceChanges(trace, traceConnections(undefined, lookup, byPort))).toEqual({ wiresChanged: true, sockets: [a] });
+  });
+
+  it('traces exactly a multi-wire hit set, not the prior trace or any parallel or incident edge', () => {
+    const group = Array.from({ length: 20 }, (_, i) => edge(`hit-${i}`, 'gate', `receiver-${i}`));
+    const prior = edge('previous', 'other', 'prior');
+    const { lookup, byPort } = indexed([...group, prior,
+      edge('non-hit parallel', 'gate', 'receiver-0'), edge('non-hit incident', 'gate', 'another')]);
+    const before = traceConnections({ edgeId: prior.id }, lookup, byPort);
+    const ids = group.map(({ id }) => id);
+    const preview = traceWireSet([...ids, ids[0]!, 'deleted'], lookup);
+    expect(preview.edgeIds).toEqual(new Set(ids));
+    expect(preview.ports).toEqual(new Map([['gate', new Set(['out'])], ...group.map(({ to }) => [to.nodeId, new Set([to.portId])] as const)]));
+    expect(traceChanges(preview, before)).toEqual({ wiresChanged: true, sockets: [
+      socket('gate', 'out'), ...group.map(({ to }) => to), prior.from, prior.to
+    ] });
   });
 
   it('re-resolves only the logical port against appended inventory, without depending on visibility', () => {

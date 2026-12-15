@@ -1,7 +1,12 @@
 import type { PreviewDiscoveryOutcome, PreviewPaintSource, PreviewRelease } from './preview-coordinator';
+import type { LayoutCommandResult, LayoutPolicy, LayoutProposal } from './layout-proposal';
+import { renderArrangePreview } from './arrange-preview';
 
 export type StartupShellAction = 'show-now' | 'preview-release' | 'show-all-discovered' | 'arrange-by-connections';
 export type PreviewReleaseReason = PreviewRelease;
+type LayoutCommit = (temporary: boolean) => Promise<LayoutCommandResult>;
+type GroupLayoutKind = 'group' | 'move' | 'arrange';
+type GroupLayoutCommand = { commit: LayoutCommit; kind: GroupLayoutKind };
 
 export interface StartupShellCounts {
   discovered: number;
@@ -34,7 +39,14 @@ export interface TopologyStartupShell {
   update(counts: StartupShellCounts): void;
   settled(result?: StartupShellSettlement): void;
   setControls(options: { showAll?: boolean; arrange?: boolean }): void;
-  setArrangePreflight(callback: () => boolean): void;
+  setArrangePreflight(callback: (signal: AbortSignal) => boolean | LayoutProposal | Promise<boolean | LayoutProposal>,
+    validate?: () => boolean, canOpen?: () => boolean): void;
+  setArrangeCommit(callback: (temporary: boolean) => Promise<LayoutCommandResult>): void;
+  setArrangePolicy(policy: LayoutPolicy): void;
+  onArrangePolicy(callback: (policy: LayoutPolicy) => void): void;
+  onArrangeApplied(callback: (policy: LayoutPolicy) => void): void;
+  saveGroupLayout(callback: LayoutCommit, kind?: GroupLayoutKind): boolean;
+  setLayoutFrozen(frozen: boolean): void;
   setRendererError(): void;
   retain(): void;
   setGeneration(): number;
@@ -63,8 +75,21 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
   const showNow = doc.querySelector<HTMLButtonElement>('[data-topology-show-now]');
   const showAll = doc.querySelector<HTMLButtonElement>('[data-topology-show-all]');
   const arrange = doc.querySelector<HTMLButtonElement>('[data-topology-arrange]');
+  const arrangeSplit = doc.querySelector<HTMLElement>('[data-arrange-split]');
+  const arrangePolicyPicker = doc.querySelector<HTMLSelectElement>('[data-arrange-policy]');
+  const arrangeReview = doc.querySelector<HTMLElement>('[data-arrange-review]');
+  const reviewPolicy = doc.querySelector<HTMLSelectElement>('[data-arrange-review-policy]');
   const arrangeDialog = doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]');
   const arrangeForm = doc.querySelector<HTMLFormElement>('[data-topology-arrange-form]');
+  const arrangeStatus = doc.querySelector<HTMLElement>('[data-topology-arrange-status]');
+  const layoutStatus = doc.querySelector<HTMLElement>('[data-topology-layout-status]');
+  const savingStatus = doc.querySelector<HTMLElement>('[data-topology-layout-saving]');
+  const arrangeConfirm = doc.querySelector<HTMLButtonElement>('[data-topology-arrange-confirm]');
+  const arrangeCancel = doc.querySelector<HTMLButtonElement>('[data-topology-arrange-cancel]');
+  const arrangeTemporary = doc.querySelector<HTMLButtonElement>('[data-topology-arrange-temporary]');
+  const arrangeTitle = doc.getElementById('topology-arrange-title');
+  const arrangeDescription = doc.getElementById('topology-arrange-description');
+  const defaultTitle = arrangeTitle?.textContent ?? '';
   const fixtureSummary = doc.querySelector<HTMLElement>('[data-fixture-summary]');
   const shortSummary = doc.querySelector<HTMLElement>('[data-topology-short-summary]');
   const accessibleSummary = doc.querySelector<HTMLElement>('[data-topology-accessible-summary]');
@@ -85,8 +110,32 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
   let lastCounts: StartupShellCounts = { discovered: 0, shown: 0, inspected: 0, state: 'discovering' };
   let terminalQualifier = '';
   let showRequested = Boolean(win.__topologyShowNowRequested);
-  let arrangePreflight: (() => boolean) | undefined;
+  let arrangePreflight: Parameters<TopologyStartupShell['setArrangePreflight']>[0] | undefined;
+  let canOpenArrange: (() => boolean) | undefined;
+  let arrangeValidation: (() => boolean) | undefined;
   let arrangeDialogGeneration: number | undefined;
+  let arrangeCommit: LayoutCommit | undefined;
+  let arrangePolicy: LayoutPolicy = 'automatic';
+  let reviewOpenedWith: LayoutPolicy = 'automatic';
+  let onArrangePolicy: (policy: LayoutPolicy) => void = () => {};
+  let onArrangeApplied: (policy: LayoutPolicy) => void = () => {};
+  let groupRecovery: GroupLayoutCommand | undefined;
+  let operation: { generation: number; interrupted: boolean } | undefined;
+  let layoutFrozen = false;
+  let savingTimer: number | undefined;
+  let slowTimer: number | undefined;
+  let preparingArrange = false;
+  let preflightSerial = 0;
+  let preflightController: AbortController | undefined;
+  let recoverable = false;
+  let recovery = false;
+
+  const clearSavingStatus = () => {
+    win.clearTimeout(savingTimer);
+    win.clearTimeout(slowTimer);
+    savingTimer = slowTimer = undefined;
+    if (savingStatus) { savingStatus.textContent = ''; delete savingStatus.dataset.slow; }
+  };
 
   const emit = (action: StartupShellAction) => {
     for (const callback of listeners.get(action) ?? []) callback();
@@ -169,21 +218,189 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
   win.addEventListener('topology-show-now', onShowNow);
   showNow?.addEventListener('click', onShowNow);
   showAll?.addEventListener('click', () => { emit('show-all-discovered'); dispatch('show-all-discovered'); });
-  arrange?.addEventListener('click', () => {
-    if (!realMode || !arrangeDialog || arrangeDialog.open || !arrangePreflight?.()) return;
-    arrangeDialogGeneration = generation;
-    arrangeDialog.showModal();
+  arrangePolicyPicker?.addEventListener('change', () => {
+    if (operation || layoutFrozen) { arrangePolicyPicker.value = arrangePolicy; return; }
+    const value = arrangePolicyPicker.value;
+    if (value !== 'automatic' && value !== 'directional' && value !== 'balanced') return;
+    arrangePolicy = value;
+    onArrangePolicy(value);
   });
-  arrangeDialog?.addEventListener('cancel', () => arrange?.focus());
+  const startLayoutDialog = (group?: GroupLayoutCommand) => {
+    if (!arrangeDialog) return;
+    arrangeDialogGeneration = generation;
+    recoverable = recovery = false;
+    groupRecovery = group;
+    if (arrangeReview) arrangeReview.hidden = !!group || !arrangeCommit;
+    if (reviewPolicy) reviewPolicy.value = arrangePolicy;
+    if (arrangeConfirm) { arrangeConfirm.hidden = false; arrangeConfirm.textContent = 'Confirm'; }
+    if (arrangeTemporary) arrangeTemporary.hidden = true;
+    if (arrangeStatus) arrangeStatus.textContent = '';
+    if (arrangeTitle) arrangeTitle.textContent = !group ? defaultTitle : group.kind === 'group' ? 'Save group layout'
+      : group.kind === 'move' ? 'Undo move' : 'Undo Arrange';
+    if (arrangeDescription) {
+      if (group) arrangeDescription.textContent = group.kind === 'group' ? 'This move is too large for temporary reload protection. Save all positions together.'
+        : 'Restore the previous layout together, without changing the camera or connections.';
+      else {
+        arrangeDescription.textContent = 'Reposition automatically placed cards using ';
+        const policyLabel = doc.createElement('span');
+        policyLabel.dataset.arrangePolicyLabel = '';
+        policyLabel.textContent = arrangePolicy[0]!.toUpperCase() + arrangePolicy.slice(1);
+        arrangeDescription.append(policyLabel, '. Manually pinned cards will stay where they are.');
+      }
+    }
+    arrangeDialog.showModal();
+  };
+  const prepareArrange = () => {
+    if (!arrangeDialog || !arrangePreflight) return;
+    const serial = ++preflightSerial;
+    preflightController?.abort();
+    const controller = preflightController = new AbortController();
+    preparingArrange = true;
+    recoverable = false;
+    const miniatures = arrangeReview?.querySelector<HTMLElement>('[data-arrange-miniatures]');
+    const summary = arrangeReview?.querySelector('[data-arrange-summary]');
+    if (miniatures) miniatures.hidden = true;
+    if (summary) summary.textContent = '';
+    if (arrangeStatus) arrangeStatus.textContent = 'Checking layout candidates…';
+    if (arrangeConfirm) { arrangeConfirm.disabled = true; arrangeConfirm.hidden = false; }
+    if (arrangeTemporary) arrangeTemporary.hidden = true;
+    void Promise.resolve().then(() => !controller.signal.aborted && arrangePreflight!(controller.signal)).then(ready => {
+      if (serial !== preflightSerial || controller.signal.aborted || !arrangeDialog.open || arrangeDialogGeneration !== generation) return;
+      preparingArrange = false;
+      if (arrangeConfirm) arrangeConfirm.disabled = false;
+      if (ready) {
+        if (arrangeStatus) arrangeStatus.textContent = '';
+        if (typeof ready !== 'boolean' && arrangeReview) renderArrangePreview(arrangeReview, ready);
+      }
+      else {
+        if (layoutStatus) layoutStatus.textContent = 'No safe layout change proposed.';
+        closeArrange();
+      }
+    }).catch(() => {
+      if (serial !== preflightSerial || !arrangeDialog.open) return;
+      preparingArrange = false;
+      if (arrangeStatus) arrangeStatus.textContent = 'Layout proposal unavailable. Cancel and try again.';
+      if (arrangeConfirm) arrangeConfirm.disabled = true;
+      arrangeCancel?.focus();
+    });
+  };
+  arrange?.addEventListener('click', () => {
+    if (!realMode || !arrangeDialog || doc.querySelector('dialog[open]') || operation || layoutFrozen || !arrangePreflight || canOpenArrange?.() === false) return;
+    reviewOpenedWith = arrangePolicy;
+    startLayoutDialog();
+    prepareArrange();
+  });
+  reviewPolicy?.addEventListener('change', () => {
+    const value = reviewPolicy.value;
+    if (!arrangeDialog?.open || recovery || operation || (value !== 'automatic' && value !== 'directional' && value !== 'balanced')) return;
+    arrangePolicy = value;
+    if (arrangePolicyPicker) arrangePolicyPicker.value = value;
+    onArrangePolicy(value);
+    const label = arrangeDescription?.querySelector('[data-arrange-policy-label]');
+    if (label) label.textContent = reviewPolicy.selectedOptions[0]?.textContent ?? value;
+    prepareArrange();
+  });
+  const setDialogBusy = (busy: boolean) => {
+    for (const button of [arrangeConfirm, arrangeCancel, arrangeTemporary]) if (button) button.disabled = busy;
+    if (reviewPolicy) reviewPolicy.disabled = busy || recovery;
+  };
+  const closeArrange = (applied = false, restoreFocus = true) => {
+    preflightSerial += 1;
+    preflightController?.abort(); preflightController = undefined; preparingArrange = false;
+    if (arrangeStatus) arrangeStatus.textContent = '';
+    const group = groupRecovery !== undefined;
+    groupRecovery = undefined;
+    recoverable = recovery = false;
+    setDialogBusy(false);
+    if (!group && !applied && arrangePolicy !== reviewOpenedWith) {
+      arrangePolicy = reviewOpenedWith;
+      if (arrangePolicyPicker) arrangePolicyPicker.value = arrangePolicy;
+      onArrangePolicy(arrangePolicy);
+    }
+    arrangeDialogGeneration = undefined;
+    if (arrangeDialog?.open) arrangeDialog.close();
+    if (!group && restoreFocus) arrange?.focus();
+  };
+  const invalidateLayoutUI = () => {
+    operation = undefined;
+    clearSavingStatus();
+    if (arrangeDialogGeneration !== undefined) closeArrange(false, false);
+    else setDialogBusy(false);
+  };
+  arrangeDialog?.addEventListener('cancel', event => { event.preventDefault(); if (!operation) closeArrange(); });
+  const runLayout = async (commit: LayoutCommit, temporary: boolean, group?: GroupLayoutCommand, fromDialog = false) => {
+    const token = operation = { generation, interrupted: false };
+    clearSavingStatus();
+    if (fromDialog) {
+      if (arrangeStatus) {
+        arrangeStatus.textContent = temporary ? 'Applying temporary layout…' : 'Saving layout…';
+        arrangeStatus.focus();
+      }
+      setDialogBusy(true);
+    } else if (savingStatus) {
+      savingTimer = win.setTimeout(() => {
+        if (operation === token && !layoutFrozen) savingStatus.textContent = 'Saving layout…';
+      }, 250);
+      slowTimer = win.setTimeout(() => {
+        if (operation === token && !layoutFrozen) savingStatus.dataset.slow = 'true';
+      }, 2000);
+    }
+    let result: LayoutCommandResult;
+    try { result = await commit(temporary); }
+    catch { result = { status: 'failed', warning: { section: 'storage', code: 'unavailable' } }; }
+    if (operation !== token || token.generation !== generation) return;
+    operation = undefined;
+    clearSavingStatus();
+    if (result.status === 'committed' || result.status === 'temporary' || result.status === 'unchanged') {
+      const applied = result.status !== 'unchanged';
+      if (!group && applied) onArrangeApplied(arrangePolicy);
+      if (layoutStatus) {
+        if (result.status === 'temporary') layoutStatus.textContent = 'Temporary layout — not saved. Export the current view before reloading.';
+        else if (!group || group.kind === 'group' || !applied) layoutStatus.textContent = applied ? 'Layout saved.' : 'Layout unchanged.';
+        else if (layoutStatus.textContent === 'Layout saved.') layoutStatus.textContent = '';
+      }
+      if (fromDialog) closeArrange(applied, !token.interrupted);
+      if (!group && applied) { emit('arrange-by-connections'); dispatch('arrange-by-connections'); }
+      return;
+    }
+    // A retained page may finish a real commit, but not reopen an old prompt.
+    if (token.interrupted || layoutFrozen) {
+      if (fromDialog) closeArrange(false, false);
+      return;
+    }
+    const message = result.status === 'conflict' ? 'Saved layout changed in another tab. Cancel, export this layout if needed, then reload.'
+      : result.status === 'failed' ? `Layout not saved (${result.warning.code === 'limit' ? 'durable limit reached' : result.warning.code}).`
+      : 'The layout changed before it could be saved. Try the operation again.';
+    if (!fromDialog) {
+      if (result.status === 'obsolete' || !arrangeDialog || doc.querySelector('dialog[open]')) {
+        if (layoutStatus) layoutStatus.textContent = message;
+        return;
+      }
+      startLayoutDialog(group);
+    }
+    recovery = true;
+    recoverable = result.status === 'failed' && result.warning.code !== 'invalid';
+    setDialogBusy(false);
+    if (arrangeConfirm) { arrangeConfirm.hidden = !recoverable; arrangeConfirm.textContent = 'Retry'; }
+    if (arrangeTemporary) arrangeTemporary.hidden = !recoverable;
+    if (arrangeStatus) arrangeStatus.textContent = message;
+    if (fromDialog) arrangeCancel?.focus();
+  };
   arrangeForm?.addEventListener('submit', (event) => {
     event.preventDefault();
-    if (!arrangeDialog?.open) return;
-    const confirmed = (event.submitter as HTMLButtonElement | null)?.value === 'confirm';
+    if (!arrangeDialog?.open || operation || layoutFrozen || arrangeDialogGeneration !== generation) return;
+    const action = (event.submitter as HTMLButtonElement | null)?.value;
+    if (action === 'cancel') { closeArrange(); return; }
+    if (preparingArrange) return;
+    const confirmed = action === 'confirm';
+    const commit = groupRecovery?.commit ?? arrangeCommit;
+    if (commit && (confirmed || action === 'temporary')) {
+      if ((!recovery && confirmed) || recoverable) void runLayout(commit, !confirmed, groupRecovery, true);
+      return;
+    }
     const currentGeneration = arrangeDialogGeneration === generation;
-    arrangeDialog.close();
-    arrangeDialogGeneration = undefined;
-    arrange?.focus();
-    if (confirmed && realMode && currentGeneration && arrangePreflight?.()) {
+    closeArrange();
+    if (confirmed && realMode && currentGeneration && (arrangeValidation?.() ?? true)) {
       emit('arrange-by-connections');
       dispatch('arrange-by-connections');
     }
@@ -276,14 +493,32 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
     setControls(options) {
       if (!realMode) return;
       if (showAll) showAll.hidden = !options.showAll;
-      if (arrange) arrange.hidden = !options.arrange;
+      if (arrangeSplit) { arrangeSplit.hidden = !options.arrange; if (arrange) arrange.hidden = false; }
+      else if (arrange) arrange.hidden = !options.arrange;
     },
-    setArrangePreflight(callback) { arrangePreflight = callback; },
+    setArrangePreflight(callback, validate, canOpen) { arrangePreflight = callback; arrangeValidation = validate; canOpenArrange = canOpen; },
+    setArrangeCommit(callback) { arrangeCommit = callback; },
+    setArrangePolicy(policy) { arrangePolicy = policy; if (arrangePolicyPicker) arrangePolicyPicker.value = policy; },
+    onArrangePolicy(callback) { onArrangePolicy = callback; },
+    onArrangeApplied(callback) { onArrangeApplied = callback; },
+    saveGroupLayout(commit, kind = 'group') {
+      if (!realMode || operation || layoutFrozen || doc.querySelector('dialog[open]')) return false;
+      void runLayout(commit, false, { commit, kind });
+      return true;
+    },
+    setLayoutFrozen(frozen) {
+      layoutFrozen = frozen;
+      if (!frozen) return;
+      clearSavingStatus();
+      if (operation) operation.interrupted = true;
+      else if (arrangeDialogGeneration !== undefined) closeArrange(false, false);
+    },
     setRendererError() {
       if (!realMode) return;
       terminal = true;
       released = true;
       terminalOutcome = 'renderer-unavailable';
+      invalidateLayoutUI();
       hideStartup();
       if (status) status.textContent = 'Canvas rendering is unavailable.';
       terminalQualifier = 'Renderer unavailable';
@@ -292,6 +527,7 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
     retain() {
       if (!realMode) return;
       generation += 1;
+      invalidateLayoutUI();
       released = true;
       painted ??= 'live';
       terminal = false;
@@ -300,6 +536,7 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
     },
     setGeneration() {
       generation += 1;
+      invalidateLayoutUI();
       return generation;
     },
     on(action, callback) {
