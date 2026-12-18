@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { BINDINGS_PER_PAGE, BindingChooser, bindingChoices, bindingIdentity, currentBinding } from '../src/experiments/konva-canvas/binding-chooser';
 import { CardFootprint, createCardFootprint } from '../src/experiments/konva-canvas/card-footprint';
 import { NODE_WIDTH, portPoint, type FixtureEdge, type FixtureNode, type FixturePort } from '../src/experiments/konva-canvas/fixture';
@@ -39,6 +40,98 @@ function overflowScene() {
 afterEach(() => document.body.replaceChildren());
 
 describe('Konva overflow binding chooser', () => {
+  it('keeps inspector actions while dropping route representation controls', () => {
+    const { publisher, edges, nodes } = scene();
+    const host = document.createElement('div');
+    document.body.append(host);
+    const source = vi.fn(), destination = vi.fn(), toggle = vi.fn();
+    const ui = new BindingChooser(host, {
+      read: () => ({ name: publisher.name, choices: bindingChoices(publisher, edges.slice(0, 1), nodes),
+        overflowBySide: { left: 0, right: 0 }, canExpand: false, canCompact: false }),
+      select: () => true, isTraced: () => true, restoreFocus: () => undefined, resize: () => '',
+      connection: () => ({ detail: 'Binding evidence remains available.', source, destination,
+        toggle: { label: 'Hide connection', active: false, run: toggle } })
+    });
+    ui.inspect({ nodeId: publisher.id, binding: { id: edges[0]!.id, identity: bindingIdentity(edges[0]!) } });
+    expect(host.textContent).toContain('Binding evidence remains available.');
+    expect([...host.querySelectorAll('button')].map(button => button.textContent)).toEqual(expect.arrayContaining([
+      'Go to source', 'Go to destination', 'Hide connection'
+    ]));
+    expect(host.querySelector('select, [class*="representation"]')).toBeNull();
+    host.querySelector<HTMLButtonElement>('button')?.click();
+    ui.destroy();
+  });
+
+  it('keeps direct-style and visibility controls but removes legacy routing controls from the page', () => {
+    const page = readFileSync('topology-canvas.html', 'utf8');
+    expect(page).toContain('data-direct-style');
+    expect(page).toContain('data-wire-visibility-choice');
+    expect(page).not.toContain('data-connection-focus');
+    expect(page).toContain('data-node-detail-choice');
+    expect(page).not.toMatch(/data-wire-preferences|data-wire-comparison|data-router-engine|data-connection-representation|prefer-trunks|prefer-flags|schematic-view-hint|shared-channels/);
+    expect(page).not.toMatch(/name="wire-style"|value="routed"|value="whole-map"/);
+  });
+
+  it('exposes labelled Custom row controls through a typed renderer callback', () => {
+    const { publisher } = scene();
+    const host = document.createElement('div');
+    document.body.append(host);
+    const resizeFootprint = vi.fn(() => 'Custom sizing saved.');
+    const ui = new BindingChooser(host, {
+      read: () => ({ name: publisher.name, choices: [], overflowBySide: { left: 0, right: 0 }, canExpand: false, canCompact: false,
+        footprintMode: 'custom', footprintRows: 24, fittedRows: 20 }),
+      select: () => true, isTraced: () => false, restoreFocus: () => undefined, resize: () => '', resizeFootprint
+    });
+    ui.inspect({ nodeId: publisher.id });
+    const input = host.querySelector<HTMLInputElement>('input[aria-label="Custom physical port rows"]')!;
+    expect(input.value).toBe('24');
+    input.value = '25';
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    expect(resizeFootprint).toHaveBeenCalledWith({ nodeId: publisher.id }, { mode: 'custom', rows: 25 });
+    expect(host.querySelector('[role="status"]')?.textContent).toContain('Custom sizing saved.');
+    ui.destroy();
+  });
+
+  it('keeps the Custom numeric label visually hidden in exact-binding details', () => {
+    const { publisher } = scene();
+    const host = document.createElement('div');
+    const style = document.createElement('style');
+    style.textContent = readFileSync('src/experiments/konva-canvas/binding-chooser.css', 'utf8');
+    document.head.append(style);
+    document.body.append(host);
+    const ui = new BindingChooser(host, {
+      read: () => ({ name: publisher.name, choices: [], overflowBySide: { left: 0, right: 0 }, canExpand: false, canCompact: false }),
+      select: () => true, isTraced: () => true, restoreFocus: () => undefined, resize: () => ''
+    });
+    ui.inspect({ nodeId: publisher.id, binding: { id: 'exact', identity: 'exact' } });
+    const label = host.querySelector<HTMLLabelElement>('label')!;
+    expect(label.hidden).toBe(true);
+    expect(getComputedStyle(label).display).toBe('none');
+    ui.destroy();
+    style.remove();
+  });
+
+  it('does not intercept native spinbutton arrow keys for list navigation', () => {
+    const { publisher } = scene();
+    const host = document.createElement('div');
+    document.body.append(host);
+    const ui = new BindingChooser(host, {
+      read: () => ({ name: publisher.name, choices: [], overflowBySide: { left: 0, right: 0 }, canExpand: false, canCompact: false,
+        footprintMode: 'custom', footprintRows: 24 }),
+      select: () => true, isTraced: () => false, restoreFocus: () => undefined, resize: () => ''
+    });
+    ui.inspect({ nodeId: publisher.id });
+    const input = host.querySelector<HTMLInputElement>('input[type="number"]')!;
+    input.focus();
+    for (const key of ['ArrowUp', 'ArrowDown']) {
+      const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      input.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(false);
+      expect(document.activeElement).toBe(input);
+    }
+    ui.destroy();
+  });
+
   it('lists exact event bindings and their owner even when one local endpoint hosts every wire', () => {
     const { publisher, subscriber, edges, nodes } = scene();
     expect(publisher.footprint!.overflowCount('right')).toBe(0);
@@ -115,7 +208,7 @@ describe('Konva overflow binding chooser', () => {
       { id: 'endpoint', label: 'Loop endpoint', direction: 'in', side: 'left', localKind: 'local-action' }
     ]);
     const edge: FixtureEdge = {
-      id: 'self-loop', ownerId: node.id, bindingKind: 'action', bindingAlias: 'Loop alias', selfLoop: true,
+      id: 'self-loop', ownerId: node.id, bindingKind: 'action', bindingAlias: 'Loop alias',
       from: { nodeId: node.id, portId: 'alias' }, to: { nodeId: node.id, portId: 'endpoint' }
     };
     const host = document.createElement('div');
@@ -161,6 +254,37 @@ describe('Konva overflow binding chooser', () => {
     ui.destroy();
   });
 
+  it('opens exact details with native row activation and restores the original Ports button without renderer actions', () => {
+    const { publisher, edges, nodes } = scene();
+    const edge = edges[0]!;
+    const host = document.createElement('div');
+    const ports = document.createElement('button');
+    ports.textContent = 'Ports and bindings';
+    document.body.append(ports, host);
+    const select = vi.fn(() => true);
+    const restoreFocus = vi.fn((previous: HTMLElement | undefined) => previous?.focus());
+    const ui = new BindingChooser(host, {
+      read: ({ binding }) => ({ name: publisher.name, choices: binding ? bindingChoices(undefined, [edge], nodes)
+        : bindingChoices(publisher, edges, nodes), overflowBySide: { left: 0, right: 0 }, canExpand: false, canCompact: false }),
+      select, isTraced: () => true, restoreFocus, resize: () => ''
+    });
+    ports.focus();
+    ui.inspect({ nodeId: publisher.id }, true);
+    const row = host.querySelector<HTMLButtonElement>('[data-binding-id]')!;
+    row.focus();
+    row.click(); // Pointer, Enter and Space all activate the same native button.
+    expect(select).toHaveBeenCalledExactlyOnceWith({ nodeId: publisher.id }, expect.objectContaining({ id: edge.id }), false);
+    expect(row.isConnected).toBe(false);
+    expect(host.querySelector('#topology-binding-count')?.textContent).toBe('Exact binding');
+    expect(host.querySelector('.canvas-binding-detail')?.textContent).toContain('Alias: Alias 0');
+    expect([...host.querySelectorAll('button')].some(button => button.textContent === 'Back to all bindings' && !button.hidden)).toBe(true);
+    expect(document.activeElement).toBe(host.querySelector('h2'));
+    ui.dismiss();
+    expect(restoreFocus).toHaveBeenCalledExactlyOnceWith(ports);
+    expect(document.activeElement).toBe(ports);
+    ui.destroy();
+  });
+
   it('filters direction and role independently, deduplicating self bindings without merging shared fan-out', () => {
     const { publisher, subscriber, edges, nodes } = scene();
     const source = publisher.ports[0]!;
@@ -172,7 +296,7 @@ describe('Konva overflow binding chooser', () => {
     const footprint = publisher.footprint = new CardFootprint({ left: 0, right: 1 });
     footprint.append(publisher.ports);
     footprint.reveal(visible.id);
-    const selfLoop = { ...edges[0]!, id: 'self', from: { nodeId: publisher.id, portId: alias.id }, to: { nodeId: publisher.id, portId: sink.id }, selfLoop: true };
+    const selfLoop = { ...edges[0]!, id: 'self', from: { nodeId: publisher.id, portId: alias.id }, to: { nodeId: publisher.id, portId: sink.id } };
     const next = { ...edges[1]!, id: 'next', from: { nodeId: publisher.id, portId: below.id }, to: { nodeId: subscriber.id, portId: subscriber.ports[1]!.id } };
     const wires = [...edges, selfLoop, next];
     expect(bindingChoices(publisher, wires, nodes, { side: 'right', direction: 'above', role: 'local' }).map(({ id }) => id)).toEqual(edges.map(({ id }) => id));
@@ -182,14 +306,14 @@ describe('Konva overflow binding chooser', () => {
     expect(bindingChoices(publisher, wires, nodes).filter(({ id }) => id === 'self')).toHaveLength(1);
   });
 
-  it('keeps keyboard row activation in the inspector and restores it after a one-off choice', () => {
+  it('restores the paged inspector after one-off binding choices and clears stale selection', () => {
     const { publisher, edges, nodes } = overflowScene();
     const host = document.createElement('div');
     const cardControl = document.createElement('button');
     document.body.append(cardControl, host);
     let traced: string | undefined;
     const selected = vi.fn((_context, { id }: { id: string }) => { traced = id; return true; });
-    const restoreFocus = vi.fn(() => cardControl.focus());
+    const restoreFocus = vi.fn((previous: HTMLElement | undefined) => previous?.focus());
     const ui = new BindingChooser(host, {
       read: ({ side }) => ({
         name: publisher.name, choices: bindingChoices(publisher, edges, nodes, side), ...(side ? { overflowPorts: 1 } : {}),
@@ -213,13 +337,17 @@ describe('Konva overflow binding chooser', () => {
     expect(dialog.querySelectorAll('[data-binding-id]')).toHaveLength(2);
     key(document.activeElement, 'ArrowDown');
     expect((document.activeElement as HTMLElement).dataset.bindingId).toBe('listen-9');
-    // The native button provides Enter/Space activation; click is the resulting action.
+    // Commit a temporary choice while keeping the existing paged inspector.
+    ui.choose({ nodeId: publisher.id, side: 'right' }, true);
+    key(document.activeElement, 'PageDown');
+    key(document.activeElement, 'ArrowDown');
     (document.activeElement as HTMLButtonElement).click();
-    expect(selected).toHaveBeenLastCalledWith({ nodeId: publisher.id, side: 'right' }, expect.objectContaining({ id: 'listen-9' }), false);
+    expect(selected).toHaveBeenLastCalledWith({ nodeId: publisher.id, side: 'right' }, expect.objectContaining({ id: 'listen-9' }), true);
     expect(dialog.hidden).toBe(false);
+    expect(document.activeElement?.getAttribute('data-binding-id')).toBe('listen-9');
     expect(dialog.querySelector('[aria-pressed="true"][data-binding-id]')?.textContent).toContain('Alias 9');
     expect(dialog.textContent).toContain('Owner: Subscriber');
-    button('Expand ports').click();
+    button('Fit all ports').click();
     expect(dialog.querySelector('[role="status"]')?.textContent).toBe('Not enough room to expand.');
     ui.choose({ nodeId: publisher.id, side: 'right' }, true);
     ui.dismiss();
@@ -239,6 +367,7 @@ describe('Konva overflow binding chooser', () => {
     expect(dialog.querySelector('.canvas-binding-detail')?.textContent).toBe('');
     ui.dismiss();
     expect(selected).toHaveBeenCalledTimes(2);
+    expect(restoreFocus).toHaveBeenCalledExactlyOnceWith(cardControl);
     expect(document.activeElement).toBe(cardControl);
     expect(dialog.hidden).toBe(true);
     ui.destroy();
@@ -255,9 +384,11 @@ describe('Konva overflow binding chooser', () => {
       select: () => true, isTraced: () => true, restoreFocus: () => undefined, resize: () => ''
     });
     ui.inspect({ nodeId: publisher.id }, true);
+    host.querySelector<HTMLButtonElement>('[data-binding-id]')!.focus();
+    ui.choose({ nodeId: publisher.id }, true);
+    host.querySelector<HTMLButtonElement>('[data-binding-id]')!.click();
     const row = host.querySelector<HTMLButtonElement>('[data-binding-id]')!;
     row.focus();
-    row.click();
     expect(row.getAttribute('aria-pressed')).toBe('true');
     choices = bindingChoices(publisher, [{ ...edge, to: { ...edge.to, portId: 'replacement' } }], nodes);
     ui.refresh();
@@ -404,6 +535,7 @@ describe('Konva overflow binding chooser', () => {
     const chosen = host.querySelector<HTMLButtonElement>('[data-binding-id]')!;
     const chosenId = chosen.dataset.bindingId!;
     const chosenAlias = graph.get(chosenId)!.bindingAlias!;
+    chosen.focus();
     chosen.click();
     const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!;
     expect(dialog.hidden).toBe(false);
@@ -412,6 +544,7 @@ describe('Konva overflow binding chooser', () => {
     expect(dialog.querySelector('.canvas-binding-detail')?.textContent).toContain(chosenAlias);
     expect(dialog.querySelector('.canvas-binding-detail')?.textContent).toContain('Owner: Subscriber');
     expect(dialog.querySelectorAll('[data-binding-id]')).toHaveLength(0);
+    expect(document.activeElement).toBe(dialog.querySelector('h2'));
     ui.destroy();
   });
 });

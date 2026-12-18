@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import type Konva from 'konva';
+import type { Point } from '../src/experiments/konva-canvas/fixture';
 import { hydratedWithin20s } from './konva-rollout';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
@@ -9,8 +9,6 @@ import { build, createServer, type ViteDevServer } from 'vite';
 import type * as Adapter from '../src/experiments/konva-canvas/remembered-map-adapter';
 import type * as Model from '../src/experiments/konva-canvas/remembered-map-model';
 import type * as Store from '../src/experiments/konva-canvas/remembered-map-store';
-import { RetainedRouting, ROUTE_WORK } from '../src/experiments/konva-canvas/retained-routing';
-import type { Curve, FixtureEdge, FixtureNode, Point } from '../src/experiments/konva-canvas/fixture';
 import type { LocalGraph, LocalSnapshot } from '../src/experiments/konva-canvas/local-graph';
 import type { LocalCardFootprint } from '../src/experiments/konva-canvas/local-placement';
 
@@ -32,14 +30,8 @@ test.beforeAll(async () => {
   const builtRoot = resolve(runRoot, 'bundle');
   // Serve the application from Vite's optimized production bundle. The source
   // middleware is exposed only for browser-side IDB fixture seeding helpers.
-  const routingFlag = JSON.stringify(process.env.VITE_KONVA_ROUTING ?? '1');
-  await build({ configFile: 'vite.konva.config.ts', mode: 'konva-preview-test', define: { 'import.meta.env.VITE_KONVA_ROUTING': routingFlag },
-    // Read actual retained entries on demand only after the timed idle window.
-    plugins: [{ name: 'test-retained-snapshot', enforce: 'pre', transform(code, id) {
-      if (id.endsWith('/konva-canvas/main.ts')) return `${code}\nwindow.__retained = () => ({ routing, edgeById, wireGeometry, wireStyle });`;
-      return null;
-    } }], build: { outDir: builtRoot, emptyOutDir: true } });
-  vite = await createServer({ configFile: 'vite.konva.config.ts', mode: 'konva-preview-test', cacheDir: resolve(runRoot, 'vite-cache'), define: { 'import.meta.env.VITE_KONVA_ROUTING': routingFlag }, server: { middlewareMode: true, ws: false }, optimizeDeps: { noDiscovery: true, include: ['konva'] } });
+  await build({ configFile: 'vite.konva.config.ts', mode: 'konva-preview-test', build: { outDir: builtRoot, emptyOutDir: true } });
+  vite = await createServer({ configFile: 'vite.konva.config.ts', mode: 'konva-preview-test', cacheDir: resolve(runRoot, 'vite-cache'), server: { middlewareMode: true, ws: false }, optimizeDeps: { noDiscovery: true, include: ['konva'] } });
   http = createHttpServer((request, response) => {
     const pathname = new URL(request.url ?? '/', 'http://127.0.0.1').pathname;
     if (pathname.startsWith('/src/')) {
@@ -74,7 +66,7 @@ async function installStore(page: Page) {
     const w = window as unknown as Window & { rememberedPerfStore: (path: string) => Store.RememberedMapStore };
     w.rememberedPerfStore = path => {
       const scope = m.rememberedMapScope(path);
-      return new RememberedMapStore(scope, a.createIndexedDbRememberedAdapter(), m.legacyRememberedReader(scope, () => sessionStorage));
+      return new RememberedMapStore(scope, a.createIndexedDbRememberedAdapter());
     };
   }, '/src/experiments/konva-canvas/remembered-map-');
 }
@@ -107,20 +99,6 @@ async function seed(page: Page, path: string, cardCount: number, wireCount: numb
     return { status: result.status, estimatedCachePayloadBytes: new TextEncoder().encode(JSON.stringify({ cards, assignments, positions: [...positions],
       camera: { cx: 450, cy: 290, scale: 0.6 } })).length };
   }, { path, cardCount, wireCount, pinned, scrambleConnections });
-}
-
-function measureRouteSearchLimits() {
-  const nodes: FixtureNode[] = Array.from({ length: 450 }, (_, i) => ({ id: `n${i}`, name: `Node ${i}`,
-    x: i % 30 * 220, y: Math.floor(i / 30) * 168, width: 218,
-    ports: [{ id: 'out', label: 'Out', direction: 'out', side: 'right' }, { id: 'in', label: 'In', direction: 'in', side: 'left' }] }));
-  const byId = new Map(nodes.map(node => [node.id, node]));
-  const edges: FixtureEdge[] = Array.from({ length: 700 }, (_, i) => ({ id: `e${i}`,
-    from: { nodeId: `n${i % nodes.length}`, portId: 'out' }, to: { nodeId: `n${(i * 37 + 113) % nodes.length}`, portId: 'in' } }));
-  const router = new RetainedRouting(), started = performance.now();
-  for (const node of nodes) router.updateCard(node, new Set());
-  for (const edge of edges) router.settle(edge, byId);
-  return { elapsedMs: performance.now() - started, cards: nodes.length, wires: edges.length,
-    workCaps: ROUTE_WORK, routeFailures: { ...router.failures }, searchBudgetFailureRate: router.failures['search-budget'] / edges.length };
 }
 
 async function clearRemembered(page: Page, path: string) {
@@ -285,8 +263,7 @@ interface RouteStatusSnapshot {
   readyAtMs: number | null;
   lastRouteDrawAtMs: number | null;
   mounted: number;
-  failures: { 'socket-buried': number; 'search-budget': number; 'lane-congested': number };
-  style: string;
+  style: 'straight' | 'curved' | 'soft';
 }
 
 interface RouteObservation {
@@ -313,11 +290,11 @@ async function observeRouteStatus(page: Page, expectedWires: number, markName?: 
           typeof value.mounted !== 'number' || !Number.isFinite(value.mounted) || typeof value.stylePending !== 'boolean' || typeof value.gesture !== 'boolean' ||
           !(value.readyAtMs === null || typeof value.readyAtMs === 'number' && Number.isFinite(value.readyAtMs)) ||
           !(value.lastRouteDrawAtMs === null || typeof value.lastRouteDrawAtMs === 'number' && Number.isFinite(value.lastRouteDrawAtMs)) ||
-          !value.failures || typeof value.style !== 'string') throw new Error(`route timing/status fields invalid: ${raw}`);
+           (value.style !== 'straight' && value.style !== 'curved' && value.style !== 'soft')) throw new Error(`wire timing/status fields invalid: ${raw}`);
       if (host?.dataset.routeReady !== String(value.ready)) throw new Error(`route readiness attribute/status disagree: ${host?.dataset.routeReady} vs ${value.ready}`);
       status = { ready: value.ready, pending: value.pending, stylePending: value.stylePending, gesture: value.gesture,
         revision: value.revision, readyAtMs: value.readyAtMs, lastRouteDrawAtMs: value.lastRouteDrawAtMs,
-        mounted: value.mounted, failures: value.failures, style: value.style };
+         mounted: value.mounted, style: value.style };
     } catch (error) { parseError = String(error); }
     const perf = window as unknown as Window & { rememberedPerf?: { drawOps: number } };
     const atMs = performance.now();
@@ -513,72 +490,16 @@ async function measure(page: Page, run: string, url: string, expected: { cards: 
       routeReadyStableDuringIdle, idleDrawOpsIn700ms }, ...metrics };
 }
 
-// Sample the installed centerlines, not a second run of the router. Tile the
-// real hit buffers at working zoom; restore the camera before any user input.
-async function auditColdFallbacks(page: Page, expected: RouteStatusSnapshot) {
-  return page.evaluate(expected => {
-    type Stage = Konva.Stage;
-    const app = window as unknown as { Konva: { stages: Stage[] }; __retained(): {
-      routing: RetainedRouting; edgeById: Map<string, FixtureEdge>; wireGeometry: Map<string, { curves: Curve[] }>; wireStyle: string
-    } };
-    const stage = app.Konva.stages[0]!;
-    const { routing, edgeById, wireGeometry, wireStyle } = app.__retained();
-    const bodies = stage.find<Konva.Group>('.topology-card').map(card => ({ id: card.id(),
-      ...card.findOne('Rect')!.getClientRect({ relativeTo: stage, skipShadow: true, skipStroke: true }) }));
-    const tiles = new Map<string, Array<{ id: string; x: number; y: number }>>();
-    const rows = [];
-    const width = stage.width() - 20, height = stage.height() - 20;
-    for (const [id, edge] of edgeById) {
-      const retained = routing.get(id);
-      if (!retained || wireGeometry.get(id) !== retained.styles[wireStyle as keyof typeof retained.styles]) throw new Error(`Unsettled ${id}`);
-      if (!retained.failure) continue;
-      const blockers = new Set<string>();
-      for (const { start: a, control1: b, control2: c, end: d } of wireGeometry.get(id)!.curves) {
-        const steps = Math.max(1, Math.ceil(1.5 * Math.max(Math.hypot(a.x-b.x,a.y-b.y), Math.hypot(b.x-c.x,b.y-c.y), Math.hypot(c.x-d.x,c.y-d.y))));
-        const nearby = bodies.filter(rect => rect.id !== edge.from.nodeId && rect.id !== edge.to.nodeId &&
-          rect.x < Math.max(a.x,b.x,c.x,d.x) && rect.x + rect.width > Math.min(a.x,b.x,c.x,d.x) &&
-          rect.y < Math.max(a.y,b.y,c.y,d.y) && rect.y + rect.height > Math.min(a.y,b.y,c.y,d.y));
-        for (let i = 0; i <= steps; i++) {
-          const t = i / steps, u = 1 - t;
-          const x = u**3*a.x + 3*u*u*t*b.x + 3*u*t*t*c.x + t**3*d.x;
-          const y = u**3*a.y + 3*u*u*t*b.y + 3*u*t*t*c.y + t**3*d.y;
-          for (const r of nearby) if (x > r.x && x < r.x+r.width && y > r.y && y < r.y+r.height) blockers.add(r.id);
-          if (i % 4 && i !== steps) continue;
-          const key = `${Math.floor(x/width)},${Math.floor(y/height)}`;
-          if (!tiles.has(key)) tiles.set(key, []);
-          tiles.get(key)!.push({ id, x, y });
-        }
-      }
-      rows.push({ id, reason: retained.failure, blockers: [...blockers] });
-    }
-    if (rows.length !== Object.values(expected.failures).reduce((a,b) => a+b, 0) || bodies.length !== 450 || edgeById.size !== 700) throw new Error('Cold snapshot mismatch');
-    const picked = new Map<string, Point>();
-    const position = stage.position(), scale = stage.scale();
-    try {
-      stage.scale({ x: 1, y: 1 });
-      for (const [key, points] of tiles) {
-        if (points.every(p => picked.has(p.id))) continue;
-        const [col, row] = key.split(',').map(Number);
-        stage.position({ x: 10-col!*width, y: 10-row!*height });
-        stage.drawHit();
-        for (const { id, x, y } of points) {
-          if (picked.has(id)) continue;
-          const hit = stage.getIntersection({ x: x + stage.x(), y: y + stage.y() });
-          if (hit?.hasName('topology-wire') && hit.id() === id) picked.set(id, { x, y });
-        }
-      }
-    } finally { stage.scale(scale); stage.position(position); stage.draw(); }
-    return { wireStyle, total: rows.length, occluded: rows.filter(r => r.blockers.length).length, individuallyPicked: picked.size,
-      limitation: 'Sampled centerlines ≤2 world units; excludes stroke/arrow. Konva top hit at 1x, not DOM clicks, chooser or fit zoom; misses inconclusive.',
-      rows: rows.map(row => ({ ...row, hitAt: picked.get(row.id) ?? null })) };
-  }, expected);
-}
-
 async function gesture(page: Page, expectedWires: number) {
   const routeBefore = expectedWires > 0 ? await waitForRouteReady(page, expectedWires) : undefined;
   const before = await visibleSnapshot(page, { sampleInk: true });
   if (!before.targetId || !before.pointer || !before.position) throw new Error('No visible card geometry is available for a real drag');
-  await page.evaluate(() => { const p = (window as unknown as Window & { rememberedPerf: { frames: number[]; active: boolean } }).rememberedPerf; p.frames.length = 0; p.active = true; });
+  const gestureStartedAtMs = await page.evaluate(() => {
+    const p = (window as unknown as Window & { rememberedPerf: { frames: number[]; active: boolean } }).rememberedPerf;
+    p.frames.length = 0;
+    p.active = true;
+    return performance.now();
+  });
   const started = performance.now();
   await page.mouse.move(before.pointer.x, before.pointer.y); await page.mouse.down();
   await page.mouse.move(before.pointer.x - 90, before.pointer.y - 55, { steps: 12 });
@@ -600,14 +521,18 @@ async function gesture(page: Page, expectedWires: number) {
   const dy = mid.position && before.position ? mid.position.y - before.position.y : 0;
   const finalDrawAtMs = routeAfter?.status?.lastRouteDrawAtMs ?? null;
   const routeReadyAtMs = routeAfter?.status?.readyAtMs ?? null;
-  const releaseToVerifiedFinalDrawMs = finalDrawAtMs !== null ? finalDrawAtMs - releaseAtMs : null;
-  const releaseToRouteReadyMs = routeReadyAtMs !== null ? routeReadyAtMs - releaseAtMs : null;
+  // Direct ink can already show the final endpoints at pointerup. Do not
+  // require an extra paint from an unchanged release just to time it.
+  const finalGeometryPaintedDuringGesture = finalDrawAtMs !== null && finalDrawAtMs >= gestureStartedAtMs;
+  const releaseToVerifiedFinalDrawMs = finalGeometryPaintedDuringGesture ? Math.max(0, finalDrawAtMs - releaseAtMs) : null;
+  const releaseToRouteReadyMs = routeReadyAtMs !== null ? Math.max(0, routeReadyAtMs - releaseAtMs) : null;
   return { durationMs: ended - started, frames: gaps.length, frameGapP95Ms: gaps.length ? gaps[Math.ceil(gaps.length * .95) - 1] : null,
     draggedCardId: before.targetId, visibleCardCountBefore: before.visibleCardCount, visibleCardCountDuring: mid.visibleCardCount,
     movedGeometryDuringGesture: Math.abs(dx) + Math.abs(dy) > 5, cardInkBefore: before.cardInkPixels, cardInkAfter: after.cardInkPixels,
     wireInkBefore: before.wireInkPixels, wireInkAfter: after.wireInkPixels,
     releaseAtMs, routeRevisionBeforeRelease: routeBefore?.status?.revision ?? null, routeRevisionAfterRelease: routeAfter?.status?.revision ?? null,
-    finalDrawAtMs, routeReadyAtMs, releaseToVerifiedFinalDrawMs, releaseToRouteReadyMs,
+    finalDrawAtMs, finalDrawAlreadyPaintedAtRelease: finalGeometryPaintedDuringGesture && finalDrawAtMs <= releaseAtMs,
+    routeReadyAtMs, releaseToVerifiedFinalDrawMs, releaseToRouteReadyMs,
     releaseToFinalDrawWithinOld700ms: releaseToVerifiedFinalDrawMs === null ? null : releaseToVerifiedFinalDrawMs <= 700 };
 }
 
@@ -615,10 +540,10 @@ async function gesture(page: Page, expectedWires: number) {
 async function styleToRedraw(page: Page) {
   const view = page.locator('[data-view-preferences]');
   await view.click();
-  const routed = page.locator('[data-wire-choice][value="routed"]');
-  const curved = page.locator('[data-wire-choice][value="curved"]');
-  await expect(routed).toBeVisible();
-  if (!(await routed.isChecked())) await selectStyleAndWaitForDraw(page, routed);
+  const straight = page.locator('[data-direct-style][value="straight"]');
+  const curved = page.locator('[data-direct-style][value="curved"]');
+  await expect(straight).toBeVisible();
+  if (!(await straight.isChecked())) await selectStyleAndWaitForDraw(page, straight);
   const timing = await selectStyleAndWaitForDraw(page, curved);
   const actualStyle = await curved.isChecked();
   const { styleSelectionStartMs, idleWindowEndMs } = await page.evaluate(() => ({
@@ -626,21 +551,18 @@ async function styleToRedraw(page: Page) {
     idleWindowEndMs: performance.getEntriesByName('harness:idle-window-end').at(-1)?.startTime ?? null
   }));
   await view.click();
-  return { selection: 'routed→curved', ...timing, wireLayerDrawSceneObserved: true, actualStyle,
+  return { selection: 'straight→curved', ...timing, wireLayerDrawSceneObserved: true, actualStyle,
     styleSelectionStartMs, idleWindowEndMs, idleWindowDisjoint: typeof styleSelectionStartMs === 'number' && idleWindowEndMs !== null && styleSelectionStartMs > idleWindowEndMs };
 }
 
 async function selectStyleAndWaitForDraw(page: Page, input: ReturnType<Page['locator']>) {
   const before = await waitForRouteReady(page, 700);
   const intended = await input.inputValue();
-  if (before.status?.style === intended) throw new Error(`No style transition to ${intended}`);
-  const selector = await input.evaluate(element => {
-    const choice = element as HTMLInputElement;
-    if (!choice.matches('[data-wire-choice][value="routed"], [data-wire-choice][value="curved"]')) throw new Error('Unknown wire style control');
-    return `[data-wire-choice][value="${choice.value}"]`;
-  });
-  await page.evaluate(selector => {
-    type Layer = { drawScene: (...args: unknown[]) => unknown };
+  if (!before.status || before.status.style === intended || (intended !== 'straight' && intended !== 'curved')) {
+    throw new Error(`No direct style transition to ${intended}`);
+  }
+  await page.evaluate(({ intended, revision }) => {
+    type Layer = { on(name: string, callback: () => void): void; off(name: string): void };
     type Stage = { findOne(selector: string): Layer | undefined };
     const stage = (window as unknown as { Konva?: { stages?: Stage[] } }).Konva?.stages?.[0];
     const layer = stage?.findOne('.wires');
@@ -648,29 +570,29 @@ async function selectStyleAndWaitForDraw(page: Page, input: ReturnType<Page['loc
     const state = window as unknown as Window & { __styleRedraw?: { start: number | null; selectionStartedAt?: number; latencyMs?: number; drawAt?: number } };
     const measurement: { start: number | null; selectionStartedAt?: number; latencyMs?: number; drawAt?: number } =
       state.__styleRedraw = { start: null as number | null };
-    const input = document.querySelector<HTMLInputElement>(selector);
+    const input = document.querySelector<HTMLInputElement>(`[data-direct-style][value="${intended}"]`);
     if (!input) throw new Error('Wire style control missing');
-    const drawScene = layer.drawScene.bind(layer);
-    layer.drawScene = (...args: unknown[]) => {
-      const result = drawScene(...args);
-      if (measurement.start !== null && (window as unknown as { __retained(): { wireStyle: string } }).__retained().wireStyle === input.value) {
-        measurement.drawAt = performance.now();
-        measurement.latencyMs = measurement.drawAt - measurement.start;
-      }
-      return result;
-    };
-    window.addEventListener('change', event => {
-      if (event.target !== input || !input.checked) throw new Error('Unexpected style change');
+    const host = document.querySelector<HTMLElement>('.canvas-stage');
+    layer.on('draw.rememberedPerfStyle', () => {
+      if (measurement.start === null) return;
+      const painted = JSON.parse(host?.dataset.routeStatus ?? '{}') as Partial<RouteStatusSnapshot>;
+      if (painted.style !== intended || (painted.revision ?? revision) <= revision || typeof painted.lastRouteDrawAtMs !== 'number' ||
+          painted.lastRouteDrawAtMs < measurement.start) return;
+      measurement.drawAt = painted.lastRouteDrawAtMs;
+      measurement.latencyMs = measurement.drawAt - measurement.start;
+      layer.off('draw.rememberedPerfStyle');
+    });
+    input.addEventListener('change', () => {
+      if (!input.checked) return;
       measurement.start = performance.now();
       measurement.selectionStartedAt = measurement.start;
       performance.mark('harness:style-selection-start');
     }, { once: true, capture: true });
-    return true;
-  }, selector);
+  }, { intended, revision: before.status.revision });
   await input.check();
   await page.waitForFunction(() => (window as unknown as Window & { __styleRedraw?: { latencyMs?: number } }).__styleRedraw?.latencyMs !== undefined,
     undefined, { timeout: 5_000 });
-  const after = await waitForRouteReady(page, 700, before.status?.revision);
+  const after = await waitForRouteReady(page, 700, before.status.revision);
   const timing = await page.evaluate(() => {
     const { latencyMs, drawAt } = (window as unknown as { __styleRedraw: { latencyMs: number; drawAt: number } }).__styleRedraw;
     return { latencyMs, drawAt };
@@ -763,7 +685,6 @@ test('remembered-map quantitative §6 performance matrix (1366x768)', async ({ b
   const reportPath = resolve(runRoot, profile ? `${profile}-profile.json` : 'remembered-map-perf.json');
   let currentScenario = 'setup';
   const scenarioFailures: Array<{ scenario: string; check: string; actual?: unknown }> = [];
-  const routeSearchLimitProbe = measureRouteSearchLimits();
   const check = (scenario: string, name: string, pass: boolean, actual?: unknown) => {
     if (!pass) scenarioFailures.push({ scenario, check: name, actual });
   };
@@ -806,7 +727,6 @@ test('remembered-map quantitative §6 performance matrix (1366x768)', async ({ b
       (result as Record<string, unknown>).initialCacheState = cacheState;
       (result as Record<string, unknown>).estimatedCachePayloadBytes = warm ? cacheState.estimatedCachePayloadBytes : 0;
       rows.push(result);
-      if (!warm) (result as Record<string, unknown>).coldFallbacks = await auditColdFallbacks(page, result.routeReady.status!);
       await writeFile(reportPath, `${JSON.stringify({ status: 'running', currentScenario, scenarioFailures, runs: rows }, null, 2)}\n`);
       let gestureResult: Awaited<ReturnType<typeof gesture>> | undefined;
       try {
@@ -893,7 +813,7 @@ test('remembered-map quantitative §6 performance matrix (1366x768)', async ({ b
     throw error;
   } finally { await page.close(); }
   if (profile) {
-    await writeFile(reportPath, `${JSON.stringify({ status: 'profile-only', scenarioFailures, routeSearchLimitProbe, arrangeProbe, runs: rows }, null, 2)}\n`);
+    await writeFile(reportPath, `${JSON.stringify({ status: 'profile-only', scenarioFailures, arrangeProbe, runs: rows }, null, 2)}\n`);
     expect(rows).toHaveLength(5);
     expect(scenarioFailures).toEqual([]);
     return;
@@ -968,7 +888,6 @@ test('remembered-map quantitative §6 performance matrix (1366x768)', async ({ b
       longTaskSummary: { count: rows.reduce((sum, row) => sum + Number(row.longTaskCount ?? 0), 0),
         maxPerRun: Math.max(0, ...rows.map(row => Number(row.longTaskCount ?? 0))),
         maxDurationMs: Math.max(0, ...rows.flatMap(row => (row.longTasks as Array<{ durationMs: number }> | undefined ?? []).map(task => task.durationMs))) },
-      retainedRouteSearchLimits: routeSearchLimitProbe,
       arrange450: arrangeProbe ?? null,
       absolute33msBudget: { thresholdMs: 33.3, passed: candidateGestureP95 !== null && candidateGestureP95 <= 33.3,
         note: 'Diagnostic only; §6 requires p95 comparison to the same-device baseline, not an absolute 33.3ms threshold.' },
@@ -984,7 +903,6 @@ test('remembered-map quantitative §6 performance matrix (1366x768)', async ({ b
     section6PerformanceExtension: { styleSelectionToActualWireRedrawMedianMs: styleRedrawMedianMs,
       samples: styleRedrawSamples.length, targetMs: 100,
       arrangeStableGeometryMs: arrangeProbe?.elapsedMs ?? null,
-      routeSearchLimitProbe: routeSearchLimitProbe,
       passed: styleRedrawSamples.length === 5 && styleRedrawMedianMs !== null && styleRedrawMedianMs <= 100 &&
         scenarioFailures.every(failure => failure.check !== 'style selection is disjoint from measured idle window') }
   };

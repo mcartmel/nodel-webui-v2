@@ -1,15 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildLocalGraph, localNodeKey, prepareRemoteOwnerInspection } from '../src/experiments/konva-canvas/local-graph';
-import { localCardId, LocalWirePairs } from '../src/experiments/konva-canvas/local-projection';
-import { createIndexedDbRememberedAdapter, createMemoryRememberedAdapter, RememberedAdapterError, type RememberedAdapter } from '../src/experiments/konva-canvas/remembered-map-adapter';
+import { directCurves } from '../src/experiments/konva-canvas/direct-wires';
+import { createIndexedDbRememberedAdapter, createMemoryRememberedAdapter, RememberedAdapterError, rememberedRowBytes } from '../src/experiments/konva-canvas/remembered-map-adapter';
 import { rememberedOwnerEvidence, RememberedScanEvidence, rememberedScanWarnings, startRememberedScanStream, type RememberedScanBatch } from '../src/experiments/konva-canvas/remembered-map-evidence';
-import { assignmentKey, rememberedMapScope, REMEMBERED_MAP_LIMITS, type RememberedAssignment } from '../src/experiments/konva-canvas/remembered-map-model';
+import { assignmentKey, canonicalRouteIdentity, decodeRememberedRoute, rememberedMapScope, rememberRepresentation, routeFingerprintInput,
+  REMEMBERED_MAP_LIMITS, type RememberedAssignment, type RememberedLayoutDelta } from '../src/experiments/konva-canvas/remembered-map-model';
+import { decodeRememberedRouteGeometry, type RememberedRouteGeometry } from '../src/experiments/konva-canvas/remembered-route-geometry';
 import { RememberedOverlay } from '../src/experiments/konva-canvas/remembered-map-overlay';
 import { RememberedProjection } from '../src/experiments/konva-canvas/remembered-projection';
 import { RememberedViewState } from '../src/experiments/konva-canvas/remembered-view-state';
 import { previewCacheFromRead, RememberedMapStore, type RememberedRead } from '../src/experiments/konva-canvas/remembered-map-store';
 import { RememberedMapSource, RememberedMapWriter } from '../src/experiments/konva-canvas/remembered-map-writer';
-import { fitsRememberedEditJournal, RememberedEditJournal } from '../src/experiments/konva-canvas/remembered-edit-journal';
+import { fitsRememberedEditJournal, fitsRememberedLayoutJournal, RememberedEditJournal } from '../src/experiments/konva-canvas/remembered-edit-journal';
 import { CardFootprint } from '../src/experiments/konva-canvas/card-footprint';
 import { createLayoutProposal, layoutRestoreClear, type ArrangementSnapshot } from '../src/experiments/konva-canvas/layout-proposal';
 
@@ -22,11 +24,92 @@ const wire = (alias = 'Trigger', targetKey = b.key, kind: RememberedAssignment['
   ({ kind, ownerKey: a.key, alias, targetKey, endpoint: 'Endpoint' });
 const cards = (...items: ReturnType<typeof card>[]) => new Map(items.map((row) => [row.key, row]));
 const assignments = (...rows: RememberedAssignment[]) => new Map(rows.map((row) => [assignmentKey(row), row]));
+const preferred = (assignment = wire(), y = -35) => ({ ...canonicalRouteIdentity(assignment)!, geometry: {
+  version: 1, family: 'corridor', source: { side: 'right', point: { x: 15, y: 0 } }, target: { side: 'left', point: { x: 155, y: 0 } },
+  sourceLead: { x: 25, y: 0 }, targetLead: { x: 145, y: 0 }, bends: [{ x: 25, y }, { x: 145, y }], cornerRadius: 6, elbow: 'spline'
+} as const });
+const digest = `sha256:${'a'.repeat(64)}`;
 const rev = (read: RememberedRead) => {
   if (read.revision === undefined) throw new Error('Expected readable revision');
   return read.revision;
 };
 const noGraph = () => buildLocalGraph({ locals: [] });
+
+it('keeps exact legacy hints through history changes and removes them only on explicit forget/clear', async () => {
+  const adapter = createMemoryRememberedAdapter();
+  const store = new RememberedMapStore(scope, adapter), stale = new RememberedMapStore(scope, adapter);
+  const baseline = rev(await store.read());
+  await stale.read();
+  const assignment = wire(), identity = canonicalRouteIdentity(assignment)!, key = routeFingerprintInput(identity);
+  const row = rememberRepresentation(identity, 'flag'), route = preferred();
+  const change = { positions: new Map([[a.key, pin(1)], [b.key, pin(100)]]), cards: cards(a, b, c), assignments: assignments(assignment),
+    representations: new Map([[key, row]]), routes: new Map([[assignmentKey(assignment), route]]) };
+  expect(await store.commit(baseline, change)).toMatchObject({ status: 'committed' });
+  expect(await stale.commitLayout(baseline, { representations: new Map([[key, { ...row, representation: 'trunk' }]]) })).toEqual({ status: 'conflict' });
+  const saved = await store.read();
+  expect(saved.layout?.representations?.get(key)).toEqual(row);
+  expect(await store.commitLayout(rev(saved), { representations: new Map([[key, { ...row, fingerprint: digest }]]), camera })).toMatchObject({ status: 'failed' });
+  expect((await store.read()).layout?.camera).toBeUndefined();
+  expect(await store.commit(rev(saved), { assignments: assignments(wire('Trigger', c.key)) })).toMatchObject({ status: 'committed' });
+  let changed = await store.read();
+  expect(changed.layout?.representations?.get(key)).toEqual(row);
+  expect(changed.layout?.routes?.get(assignmentKey(assignment))).toEqual(route);
+  const pending = { ownerKey: a.key, targetKey: b.key, representation: 'branch' as const };
+  expect(await store.commitLayout(rev(changed), { pendingRepresentations: new Map([[row.fingerprint, pending]]) })).toMatchObject({ status: 'committed' });
+  changed = await store.read();
+  expect(await store.forget(rev(changed), { key: b.key, check: () => true })).toMatchObject({ status: 'committed' });
+  changed = await store.read();
+  expect(changed.layout?.pendingRepresentations).toBeUndefined();
+  expect(changed.layout?.representations).toBeUndefined();
+  expect(changed.layout?.routes).toBeUndefined();
+  expect(await store.clear(rev(changed))).toMatchObject({ status: 'committed' });
+  expect((await store.read()).layout).toEqual({ cards: new Map() });
+});
+
+it('rejects an over-budget pending override merge without publishing its placements', async () => {
+  const store = new RememberedMapStore(scope, createMemoryRememberedAdapter());
+  const baseline = rev(await store.read()), row = { ownerKey: a.key, targetKey: b.key, representation: 'flag' as const };
+  const pendingRepresentations = new Map(Array.from({ length: REMEMBERED_MAP_LIMITS.representations + 1 }, (_, i) =>
+    [`sha256:${i.toString(16).padStart(64, '0')}`, row] as const));
+  expect(await store.commitLayout(baseline, { positions: new Map([[a.key, pin(1)]]), pendingRepresentations }))
+    .toEqual({ status: 'failed', warning: { section: 'pendingRepresentations', code: 'limit' } });
+  expect(await store.read()).toMatchObject({ revision: baseline });
+  expect((await store.read()).layout).toBeUndefined();
+});
+
+it('re-imports exact legacy hints at the combined route byte and representation count limits', async () => {
+  const store = new RememberedMapStore(scope, createMemoryRememberedAdapter());
+  const assignment = { ...wire(), ownerKey: localNodeKey('a'.repeat(900)), targetKey: localNodeKey('b'.repeat(900)) };
+  const route = preferred(assignment), id = assignmentKey(assignment);
+  const representation = rememberRepresentation(canonicalRouteIdentity(wire())!, 'flag');
+  const routeFingerprint = rememberRepresentation(route, 'individual').fingerprint;
+  const pendingRoute = { ownerKey: route.ownerKey, targetKey: route.targetKey, geometry: route.geometry };
+  const pendingRepresentation = { ownerKey: representation.ownerKey, targetKey: representation.targetKey, representation: representation.representation };
+  const acceptedBytes = rememberedRowBytes(id, JSON.stringify(route));
+  const pendingBytes = rememberedRowBytes(routeFingerprint, JSON.stringify(pendingRoute));
+  const count = Math.floor((REMEMBERED_MAP_LIMITS.routeBytes - acceptedBytes) / pendingBytes);
+  const filler = <T>(count: number, row: T) => new Map(Array.from({ length: count }, (_, i) => [`sha256:${i.toString(16).padStart(64, '0')}`, row] as const));
+  const pendingRoutes = filler(count, pendingRoute);
+  const pendingRepresentations = filler(REMEMBERED_MAP_LIMITS.representations - 1, pendingRepresentation);
+  const cards = new Map([[route.ownerKey, pin(3)], [route.targetKey, pin(4)], [a.key, pin(1)], [b.key, pin(2)]]);
+  await store.read();
+  expect(await store.commitLayout(0, { positions: cards, routes: new Map([[id, route]]), pendingRoutes,
+    representations: new Map([[routeFingerprintInput(representation), representation]]), pendingRepresentations })).toEqual({ status: 'committed', revision: 1 });
+
+  const moved = new Map(cards).set(a.key, pin(9));
+  const imported = { cards: moved, pendingRoutes: new Map([[routeFingerprint, pendingRoute]]),
+    pendingRepresentations: new Map([[representation.fingerprint, pendingRepresentation]]) };
+  expect(await store.mergeLayout(1, imported)).toMatchObject({ status: 'committed', revision: 2 });
+  const saved = await store.read();
+  expect(saved.warnings).toEqual([]);
+  expect(saved.layout?.cards).toEqual(moved);
+  expect(saved.layout?.routes?.get(id)).toEqual(route);
+  expect(saved.layout?.pendingRoutes?.size).toBe(count);
+  expect(saved.layout?.pendingRoutes?.has(routeFingerprint)).toBe(false);
+  expect(saved.layout?.representations?.get(routeFingerprintInput(representation))).toEqual(representation);
+  expect(saved.layout?.pendingRepresentations?.size).toBe(REMEMBERED_MAP_LIMITS.representations - 1);
+  expect(saved.layout?.pendingRepresentations?.has(representation.fingerprint)).toBe(false);
+});
 const complete: RememberedScanBatch = {
   results: [],
   paused: false, finish: 'complete', inventory: { local: 'known', state: 'complete', coverage: 'HTTP advertisements only', rows: 0,
@@ -74,7 +157,8 @@ it('distinguishes 255/256/257 rows, UTF-8 size, and denied journal storage', () 
     expect(journal.checkpoint(1, { cards })).toBe(size <= 256 ? 'protected' : 'oversized');
   }
   const row = pin(0);
-  const fixed = new TextEncoder().encode(JSON.stringify({ revision: 1, time: Date.now(), positions: [['', row]] })).byteLength;
+  const fixed = new TextEncoder().encode(JSON.stringify({ revision: 1, time: Date.now(), positions: [['', row]],
+    after: { receipt: '0'.repeat(32), skip: { positions: [0] } } })).byteLength;
   const boundary = 128 * 1024 - fixed;
   for (const key of ['a'.repeat(boundary), 'ü'.repeat(Math.floor(boundary / 2)) + 'a'.repeat(boundary % 2)]) {
     expect(fitsRememberedEditJournal(1, { cards: new Map([[key, row]]) })).toBe(true);
@@ -83,6 +167,102 @@ it('distinguishes 255/256/257 rows, UTF-8 size, and denied journal storage', () 
   const denied = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new DOMException('Denied', 'SecurityError'); });
   try { expect(journal.checkpoint(1, { cards: new Map([[a.key, row]]) })).toBe('unavailable'); }
   finally { denied.mockRestore(); }
+});
+
+it('validates legacy geometry and exact Java binding identity without constructing a route', () => {
+  const original = wire('Trïgger!', b.key, 'event');
+  const equivalent = { ...original, alias: 'TRIGGER', endpoint: 'End Point' };
+  expect(canonicalRouteIdentity(equivalent)).toEqual(canonicalRouteIdentity(original));
+  expect(routeFingerprintInput(canonicalRouteIdentity(original)!)).toBe(JSON.stringify([2, a.key, 'event', 'simple:trigger', b.key, 'simple:endpoint']));
+  const id = assignmentKey(original), old = preferred(original);
+  expect(decodeRememberedRoute(id, old)).toEqual(old);
+  expect(decodeRememberedRoute(assignmentKey({ ...original, alias: 'Different' }), old)).toBeUndefined();
+  expect(decodeRememberedRoute(id, { ...old, geometry: { ...old.geometry, renderer: 'curved' } })).toBeUndefined();
+  expect(decodeRememberedRouteGeometry({ ...old.geometry, bends: [{ x: 55, y: 25 }] })).toBeUndefined();
+  expect(decodeRememberedRouteGeometry({ ...old.geometry, bends: [{ x: 1e10, y: 25 }] })).toBeUndefined();
+});
+
+it('keeps legacy fork, lead and cubic validation while preserving the original bend list', () => {
+  const base = { version: 1, source: { side: 'right', point: { x: 0, y: 0 } }, target: { side: 'left', point: { x: 100, y: 25 } },
+    sourceLead: { x: 8, y: 0 }, targetLead: { x: 92, y: 25 } } as const;
+  const fork: RememberedRouteGeometry = { ...base, family: 'corridor', fork: 'source', cornerRadius: 4,
+    bends: [{ x: 20, y: 25 }, { x: 20, y: 25 }, { x: 40, y: 25 }] };
+  const direct: RememberedRouteGeometry = { ...base, family: 'direct', departure: 60, arrival: 40,
+    bends: [{ x: 8, y: 25 }] };
+  expect(decodeRememberedRouteGeometry(fork)).toEqual(fork);
+  expect(decodeRememberedRouteGeometry(direct)).toEqual(direct);
+  expect(decodeRememberedRouteGeometry({ ...fork, fork: 'target' })).toBeUndefined();
+  expect(decodeRememberedRouteGeometry({ ...fork, bends: [{ x: 80, y: 25 }] })).toBeUndefined();
+  expect(decodeRememberedRouteGeometry({ ...direct, departure: 61 })).toBeUndefined();
+  expect(decodeRememberedRouteGeometry({ ...direct, cornerRadius: 6 })).toBeUndefined();
+  expect(decodeRememberedRouteGeometry({ ...direct, sourceLead: { x: -8, y: 0 } })).toBeUndefined();
+  expect(decodeRememberedRouteGeometry({ ...direct, bends: [{ x: 16, y: 0 }, { x: 12, y: 0 }, { x: 12, y: 25 }] })).toBeUndefined();
+});
+
+it('commits all layout tables atomically; quota, retarget, bad rows, and forget do not leak across boundaries', async () => {
+  const adapter = createMemoryRememberedAdapter();
+  const store = new RememberedMapStore(scope, adapter);
+  const stale = new RememberedMapStore(scope, adapter);
+  const id = assignmentKey(wire());
+  const preference = preferred();
+  const pending = { ownerKey: a.key, targetKey: b.key, geometry: preference.geometry };
+  const delta: RememberedLayoutDelta = { positions: new Map([[a.key, pin(7)]]), routes: new Map([[id, preference]]),
+    pendingRoutes: new Map([[digest, pending]]), sizes: new Map([[a.key, { mode: 'compact', compactRows: { left: 4, right: 7 } }]]) };
+  await store.read();
+  await stale.read();
+  const write = vi.spyOn(adapter, 'write').mockRejectedValueOnce(new RememberedAdapterError('quota'));
+  expect(await store.commit(0, delta)).toEqual({ status: 'failed', warning: { section: 'storage', code: 'quota' } });
+  expect((await store.read()).layout).toBeUndefined();
+  expect(await store.commit(0, { ...delta, cards: cards(a, b, c), assignments: assignments(wire()) })).toEqual({ status: 'committed', revision: 1 });
+  expect(new Set(write.mock.lastCall?.[1].rows.map(([table]) => table))).toEqual(new Set(['layout', 'routes', 'pendingRoutes', 'sizes', 'cards', 'assignments']));
+  expect(await stale.commit(0, { routes: new Map([[id, null]]) })).toEqual({ status: 'conflict' });
+  write.mockRestore();
+  const read = adapter.read;
+  vi.spyOn(adapter, 'read').mockImplementationOnce(async key => {
+    const raw = await read(key);
+    return { ...raw, tables: { ...raw.tables, routes: new Map([...(raw.tables.routes ?? []), ['invalid', '{']]) } };
+  });
+  expect(await store.read()).toMatchObject({ layout: { cards: delta.positions, routes: delta.routes, sizes: delta.sizes }, warnings: [{ section: 'routes', code: 'invalid' }] });
+  expect(await store.commit(1, { assignments: assignments(wire('Trigger', c.key)) })).toEqual({ status: 'committed', revision: 2 });
+  expect((await store.read()).layout?.routes).toEqual(delta.routes);
+  expect((await store.read()).layout?.pendingRoutes?.get(digest)).toEqual(pending);
+  expect(await store.forget(2, { key: a.key, check: () => true })).toEqual({ status: 'committed', revision: 3 });
+  expect((await store.read()).layout).toEqual({ cards: new Map() });
+});
+
+it('preserves newer in-flight Undo edits only on the exact CAS receipt, not a foreign successor or clear', () => {
+  const nav = vi.spyOn(performance, 'getEntriesByType').mockReturnValue([{ type: 'reload' } as PerformanceNavigationTiming]);
+  const journal = new RememberedEditJournal();
+  const preference = preferred(), id = assignmentKey(wire());
+  const receipt = 'c'.repeat(32);
+  const edits = { positions: new Map([[a.key, pin(4)], [b.key, pin(9)]]), routes: new Map([[id, null]]),
+    sizes: new Map([[a.key, { mode: 'expand' as const }]]) };
+  const flight = { receipt, consumed: { positions: new Map([[a.key, pin(4)], [b.key, pin(7)]]), routes: new Map([[id, preference]]), sizes: edits.sizes } };
+  try {
+    expect(journal.checkpointDelta(12, edits, flight)).toBe('protected');
+    expect(new RememberedEditJournal().recoverDelta(12)).toEqual(edits);
+    expect(new RememberedEditJournal().recoverDelta(13, receipt)).toEqual({ positions: new Map([[b.key, pin(9)]]), routes: edits.routes, sizes: new Map() });
+    expect(new RememberedEditJournal().recoverDelta(13, 'b'.repeat(32))).toBeUndefined();
+    expect(journal.checkpointDelta(12, edits, flight)).toBe('protected');
+    expect(new RememberedEditJournal().recoverDelta(14, receipt)).toBeUndefined();
+  } finally { journal.clear(); nav.mockRestore(); }
+});
+
+it('uses combined journal bytes and honors independent durable sizing limits', async () => {
+  const routes = new Map(Array.from({ length: 512 }, (_, i) => {
+    const assignment = wire(`Alias-${i}`);
+    return [assignmentKey(assignment), preferred(assignment)] as const;
+  }));
+  const delta = { positions: new Map([[a.key, pin(4)]]), routes };
+  expect(fitsRememberedLayoutJournal(0, delta)).toBe(false);
+  const store = new RememberedMapStore(scope, createMemoryRememberedAdapter());
+  await store.read();
+  const sizes = new Map(Array.from({ length: 600 }, (_, i) => [`simple:card${i}`, { mode: 'compact' as const }]));
+  expect(await store.commitLayout(0, { ...delta, sizes })).toEqual({ status: 'committed', revision: 1 });
+  expect((await store.read()).layout?.sizes?.size).toBe(600);
+  const beyond = new Map(Array.from({ length: REMEMBERED_MAP_LIMITS.sizes }, (_, i) => [`simple:extra${i}`, { mode: 'expand' as const }]));
+  expect(await store.commitLayout(1, { positions: new Map([[a.key, pin(99)]]), sizes: beyond })).toEqual({ status: 'failed', warning: { section: 'sizes', code: 'limit' } });
+  expect((await store.read()).layout?.cards.get(a.key)).toEqual(pin(4));
 });
 
 it('atomically includes prior positions and camera, retaining newer queued rows and excluding history', async () => {
@@ -216,11 +396,9 @@ it('defers parallel wires until the ninth changed mounted card publishes its end
   const second = project.take(720, place);
   expect(second.cards.map(row => row.logicalKey)).toEqual([original[8]!.key]);
   expect(second.wires.map(row => row.edge?.bindingAlias)).toEqual(['First', 'Second']);
-  const pairs = new LocalWirePairs();
   for (const batch of [first, second]) {
     for (const row of batch.cards) nodes.set(row.id, row);
-    for (const row of batch.wires) pairs.add(row.edge!);
-    expect(() => pairs.update(batch.wires.map(({ id }) => id), nodes)).not.toThrow();
+    for (const row of batch.wires) expect(directCurves(row.edge!, nodes, 'curved').length).toBeGreaterThan(0);
   }
   expect(project.pending).toBe(false);
 });
@@ -266,47 +444,15 @@ describe('remembered store', () => {
     expect(() => rememberedMapScope('/topology-canvas.html?source=synthetic')).toThrow();
   });
 
-  it('migrates exact v1 renderer IDs to logical pending placements once and never recreates them after clear', async () => {
-    const raw = JSON.stringify({ version: 1, cards: [[localCardId(JSON.stringify(['node', a.key])), 8, 20, true]], camera });
-    const readLegacy = vi.fn(() => raw);
+  it('does not read, migrate or overwrite incompatible metadata', async () => {
     const adapter = createMemoryRememberedAdapter();
-    const tab = new RememberedMapStore(scope, adapter, readLegacy);
-    expect(await tab.read()).toMatchObject({ revision: 1, layout: { cards: new Map([[a.key, pin(8)]]), camera },
-      observations: { cards: [], assignments: [] } });
-    expect(await tab.clear(1)).toEqual({ status: 'committed', revision: 2 });
-    expect(await new RememberedMapStore(scope, adapter, readLegacy).read()).toMatchObject({ revision: 2, layout: { cards: new Map() } });
-    expect(readLegacy).toHaveBeenCalledTimes(1);
-  });
-
-  it('never migrates truncated, duplicate or malformed v1 layouts; quota failure leaves legacy available', async () => {
-    const id = localCardId(JSON.stringify(['node', a.key]));
-    const old = [id, 1, 20, true];
-    const adapter = createMemoryRememberedAdapter();
-    for (const rows of [[old, old], [old, ['n-empty', 1, 20, true]], [old, [id, 1e8, 20, false]]]) {
-      const store = new RememberedMapStore(scope, adapter, () => JSON.stringify({ version: 1, cards: rows }));
-      expect(await store.read()).toMatchObject({ revision: 0, warnings: [{ section: 'migration', code: 'invalid' }] });
-    }
-    const raw = JSON.stringify({ version: 1, cards: [old] });
-    const failing: RememberedAdapter = { read: adapter.read, write: vi.fn(adapter.write).mockRejectedValueOnce(new RememberedAdapterError('quota')) };
-    const migration = new RememberedMapStore(scope, failing, () => raw);
-    const warnings = await migration.read();
-    expect(warnings).toMatchObject({ revision: 0, layout: { cards: new Map([[a.key, pin(1)]]) }, warnings: [{ section: 'migration', code: 'quota' }] });
-    expect(rev(await new RememberedMapStore(scope, adapter).read())).toBe(0);
-    expect(await migration.commit(0, { positions: new Map([[b.key, pin(3)]]) })).toMatchObject({ status: 'committed' });
-    expect((await new RememberedMapStore(scope, adapter).read()).layout?.cards).toEqual(new Map([[a.key, pin(1)], [b.key, pin(3)]]));
-  });
-
-  it('retries migration only when a CAS winner wrote unrelated observations', async () => {
-    const adapter = createMemoryRememberedAdapter();
-    const other = new RememberedMapStore(scope, adapter);
-    await other.read();
-    const racing: RememberedAdapter = { read: adapter.read, write: vi.fn(adapter.write).mockImplementationOnce(async (...args) => {
-      expect(await other.commit(0, { cards: cards(b) })).toMatchObject({ status: 'committed' });
-      return adapter.write(...args);
-    }) };
-    const raw = JSON.stringify({ version: 1, cards: [[localCardId(JSON.stringify(['node', a.key])), 5, 20, true]], camera });
-    expect(await new RememberedMapStore(scope, racing, () => raw).read()).toMatchObject({ revision: 2, warnings: [],
-      layout: { cards: new Map([[a.key, pin(5)]]), camera }, observations: { cards: [b], assignments: [] } });
+    const key = JSON.stringify([scope.pathname, scope.source]);
+    const meta = JSON.stringify({ version: 1, revision: 1, hasLayout: true });
+    await adapter.write(key, { meta, expectedMeta: undefined, rows: [] });
+    const store = new RememberedMapStore(scope, adapter);
+    expect(await store.read()).toEqual({ warnings: [{ section: 'storage', code: 'invalid' }] });
+    expect(await store.clear(1)).toEqual({ status: 'conflict' });
+    expect((await adapter.read(key)).meta).toBe(meta);
   });
 
   it('preserves prior records on byte/card bounds, invalid payloads and failed import; pending import is layout-only', async () => {
@@ -386,7 +532,7 @@ describe('remembered store', () => {
     evidence.update(noGraph(), complete, next());
     const permit = evidence.permit(b.key)!;
     expect(await store.forget(1, permit)).toEqual({ status: 'committed', revision: 2 });
-    expect(await stale.commit(1, { cards: cards(b) })).toEqual({ status: 'committed', revision: 1 }); // stale replay writes nothing
+    expect(await stale.commit(1, { cards: cards(b) })).toEqual({ status: 'conflict' }); // stale replay writes nothing
     expect(await stale.commit(1, { cards: cards({ ...b, lastSeenAt: 8 }) })).toEqual({ status: 'conflict' });
     expect(await store.read()).toMatchObject({ layout: { cards: new Map([[a.key, pin(2)]]) }, observations: { cards: [a, c], assignments: [unrelated] } });
     expect(await store.commit(2, { cards: cards({ ...b, lastSeenAt: 9 }) })).toMatchObject({ status: 'committed' });
@@ -674,7 +820,7 @@ describe('settled writes', () => {
     writer.dispose();
   });
 
-  it('preserves newer unrelated pins and camera staged while the import transaction is open', async () => {
+  it('preserves newer pins and camera staged while the import transaction is open', async () => {
     vi.useFakeTimers();
     const adapter = createMemoryRememberedAdapter();
     const store = new RememberedMapStore(scope, adapter);
@@ -695,7 +841,7 @@ describe('settled writes', () => {
     expect(await apply).toEqual({ status: 'committed', revision: 1 });
     expect((await store.read()).layout).toEqual({ cards: new Map([[a.key, pin(3)], [b.key, pin(2)]]), camera });
     await writer.flush();
-    expect((await store.read()).layout).toEqual({ cards: new Map([[a.key, pin(3)], [b.key, pin(5)]]), camera: { ...camera, cx: 42 } });
+    expect((await store.read()).layout).toEqual({ cards: new Map([[a.key, pin(4)], [b.key, pin(5)]]), camera: { ...camera, cx: 42 } });
     writer.dispose();
   });
 
@@ -723,18 +869,18 @@ describe('settled writes', () => {
     writer.dispose();
   });
 
-  it('does not create or advance metadata on background no-ops, but explicit operations still check CAS', async () => {
+  it('checks CAS even for a no-op without creating or advancing metadata', async () => {
     const adapter = createMemoryRememberedAdapter();
     const write = vi.spyOn(adapter, 'write');
     const store = new RememberedMapStore(scope, adapter);
     await store.read();
     expect(await store.commit(0, { positions: new Map([[a.key, null]]), camera: null })).toEqual({ status: 'committed', revision: 0 });
-    expect(write).not.toHaveBeenCalled();
+    expect(write.mock.lastCall?.[1]).toEqual({ expectedMeta: undefined, rows: [] });
     const stale = new RememberedMapStore(scope, adapter);
     await stale.read();
     expect(await store.clear(0)).toEqual({ status: 'committed', revision: 1 });
-    expect(await stale.commit(0, { cards: new Map() })).toEqual({ status: 'committed', revision: 0 });
-    expect(write).toHaveBeenCalledTimes(1);
+    expect(await stale.commit(0, { cards: new Map() })).toEqual({ status: 'conflict' });
+    expect(write).toHaveBeenCalledTimes(3);
     expect(await stale.mergeLayout(0, { cards: new Map() })).toEqual({ status: 'conflict' });
   });
 });

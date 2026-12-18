@@ -1,5 +1,4 @@
-import { createCardFootprint, footprintHeight, FOOTPRINT_GUTTER, MAX_PORT_ROWS } from './card-footprint';
-import { projectedFootprintPreference } from './footprint-preferences';
+import { createCardFootprint, footprintHeight, FOOTPRINT_GUTTER, MAX_PORT_ROWS, MAX_PHYSICAL_PORT_ROWS, type FootprintPreference } from './card-footprint';
 import { ownerFromName } from './enrichment-transport';
 import { cardHeight, NODE_WIDTH, type FixtureNode, type Point } from './fixture';
 import { applyRemoteDiscovery, buildLocalGraph, type LocalGraph, type LocalGraphNode } from './local-graph';
@@ -22,10 +21,17 @@ const pointForPort = (port: RememberedPort) => ({ nodeId: rememberedCardId(port.
 // rather than today's viewport budget: the viewport can grow before reveal.
 export const REMEMBERED_PIN_RESERVE_HEIGHT = footprintHeight({ left: MAX_PORT_ROWS, right: MAX_PORT_ROWS });
 
+export function rememberedPinHeight(preference?: FootprintPreference, knownRows?: number): number {
+  const rows = preference?.mode === 'custom' ? preference.rows
+    : preference?.mode === 'compact' && preference.compactRows ? Math.max(preference.compactRows.left, preference.compactRows.right)
+      : preference?.mode === 'expand' ? knownRows : undefined;
+  return rows === undefined ? REMEMBERED_PIN_RESERVE_HEIGHT : footprintHeight({ left: Math.min(MAX_PHYSICAL_PORT_ROWS, rows), right: 0 });
+}
+
 export function projectRememberedWire(wire: RememberedWire): ProjectedLocalEdge {
   const from = pointForPort(wire.from), to = pointForPort(wire.to);
-  return { id: rememberedEdgeId(wire.id), from, to,
-    selfLoop: wire.row.ownerKey === wire.row.targetKey, reciprocal: false, bindingKind: wire.row.kind,
+  return { id: rememberedEdgeId(wire.id), from, to, rememberedAssignment: wire.row,
+    selfLoop: wire.row.ownerKey === wire.row.targetKey, bindingKind: wire.row.kind,
     bindingAlias: wire.row.alias, ownerId: wire.row.kind === 'action' ? from.nodeId : to.nodeId, historical: wire.evidence === 'historical' };
 }
 
@@ -44,7 +50,8 @@ export class RememberedOccupancy {
     this.put(card.id, this.box(card, cardHeight(card)));
   }
 
-  syncPendingPins(pending: ReadonlyMap<string, SessionCardPosition>, reserveSavedNeighbors = false) {
+  syncPendingPins(pending: ReadonlyMap<string, SessionCardPosition>, reserveSavedNeighbors = false,
+    reservationHeight: (key: string) => number = () => REMEMBERED_PIN_RESERVE_HEIGHT) {
     const retained = new Set<string>();
     this.reservedBottom = 0;
     for (const [key, point] of pending) if (point.pinned || reserveSavedNeighbors) {
@@ -52,7 +59,7 @@ export class RememberedOccupancy {
       // Mounted positions have already won over any baseline still being reconciled.
       if (this.byId.has(id) && !this.reservations.has(id)) continue;
       retained.add(id);
-      this.reserve(id, point, REMEMBERED_PIN_RESERVE_HEIGHT, !point.pinned);
+      this.reserve(id, point, reservationHeight(key), !point.pinned);
     }
     for (const id of this.reservations) if (!retained.has(id)) this.remove(id);
   }
@@ -105,18 +112,21 @@ export class RememberedOccupancy {
   }
 
   /** One query of the new downward strip. The nearest obstacle determines every safe row. */
-  growthLimit(card: Point & { id: string; width: number }, oldHeight: number, desiredHeight: number) {
+  growthLimit(card: Point & { id: string; width: number }, oldHeight: number, desiredHeight: number,
+    replacing?: ReadonlyMap<string, Point & { width: number; height: number }>) {
     const gap = FOOTPRINT_GUTTER;
     const box = { ...this.box(card, desiredHeight, gap), y: card.y + oldHeight };
     let height = desiredHeight;
     const blockers = new Set<string>();
-    for (const key of this.keys(box)) for (const [id, other] of this.cells.get(key) ?? []) {
-      if (id === card.id || other.right <= box.x || other.x >= box.right || other.bottom + gap <= box.y || other.y >= box.bottom) continue;
+    const visit = (id: string, other: ReturnType<RememberedOccupancy['box']>) => {
+      if (id === card.id || other.right <= box.x || other.x >= box.right || other.bottom + gap <= box.y || other.y >= box.bottom) return;
       const room = Math.max(oldHeight, other.y - card.y - gap);
-      if (room > height) continue;
+      if (room > height) return;
       if (room < height) { height = room; blockers.clear(); }
       blockers.add(id);
-    }
+    };
+    for (const key of this.keys(box)) for (const [id, other] of this.cells.get(key) ?? []) if (!replacing?.has(id)) visit(id, other);
+    for (const [id, target] of replacing ?? []) visit(id, this.box(target, target.height));
     return { height, blockers };
   }
 
@@ -188,11 +198,24 @@ export class RememberedProjection {
   private graph?: LocalGraph;
   private historyTail: { rows: PreviewObservations; cardIndex: number; wireIndex: number } | undefined;
 
-  constructor(private readonly state: RememberedViewState, private readonly isNear: (point: Point) => boolean) {}
+  constructor(private readonly state: RememberedViewState, private readonly isNear: (point: Point) => boolean,
+    private readonly inspected?: (evidence: RememberedOwnerEvidence) => void) {}
 
   get pending() { return !!this.historyTail || this.changedCards.size + this.cards.size + this.wires.size > 0; }
   get deferredCount() { return this.deferred.size; }
   get hasLiveGraph() { return this.graph !== undefined; }
+
+  pendingPinHeight(key: string): number {
+    const preference = this.state.footprintPreference(key);
+    if (preference.mode !== 'expand') return rememberedPinHeight(preference);
+    if (!this.overlay.displayedCard(key)) return REMEMBERED_PIN_RESERVE_HEIGHT;
+    const counts = { left: 0, right: 0 };
+    for (const port of this.overlay.portsFor(key)) {
+      const side = projectLocalPort({ id: port.id, nodeId: graphIdForKey(key), kind: port.kind, name: port.name, evidence: 'referenced-endpoint' }).side;
+      counts[side]++;
+    }
+    return rememberedPinHeight(preference, Math.max(counts.left, counts.right));
+  }
 
   attach(graph: LocalGraph, evidence: Iterable<RememberedOwnerEvidence>, at: number, positions?: ReadonlyMap<string, Point>) {
     // Serialize a live handoff against the complete accepted baseline, even if
@@ -204,7 +227,7 @@ export class RememberedProjection {
     this.graph = graph;
     const membership = selectLocalGraphMembership(graph);
     this.observe(graph.nodes.values(), at);
-    for (const owner of owners) this.change(this.overlay.reconcileOwner(owner));
+    for (const owner of owners) { this.change(this.overlay.reconcileOwner(owner)); this.inspected?.(owner); }
     for (const id of membership.deferred) {
       const { key } = graph.nodes.get(id)!;
       if (!this.overlay.displayedCard(key)) this.deferred.add(key);
@@ -280,7 +303,7 @@ export class RememberedProjection {
       evidence.push(rememberedOwnerEvidence(result));
     }
     this.observe(fresh, at);
-    for (const owner of evidence) this.change(this.overlay.reconcileOwner(owner));
+    for (const owner of evidence) { this.change(this.overlay.reconcileOwner(owner)); this.inspected?.(owner); }
     for (const key of shown) this.show(key);
     for (const warning of rememberedScanWarnings(batch)) this.state.warn(warning);
   }
@@ -338,7 +361,7 @@ export class RememberedProjection {
       card.logicalKey = key;
       if (!live) {
         card.lastSeenAt = display.card.lastSeenAt;
-        card.footprint = createCardFootprint(ports, true, height, projectedFootprintPreference(key));
+        card.footprint = createCardFootprint(ports, true, height, this.state.footprintPreference(key));
         card.displayStatus = card.displayQualifier = 'Unconfirmed / last seen';
         card.hostDescription = 'Saved map; current host and bindings are unconfirmed.';
         card.tooltip = `Unconfirmed. Last seen ${new Date(Math.min(8.64e15, display.card.lastSeenAt)).toISOString()}.`;

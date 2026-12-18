@@ -58,7 +58,7 @@ describe('Konva camera and selection helpers', () => {
   it('deduplicates self-loops and keeps exact tuple identity even when IDs contain punctuation', () => {
     const a = socket('a:b', 'c'), b = socket('a', 'b:c');
     const { byPort, lookup } = indexed([
-      { id: 'loop', from: a, to: a, selfLoop: true }, { id: 'other', from: b, to: socket('peer', 'port') }
+      { id: 'loop', from: a, to: a }, { id: 'other', from: b, to: socket('peer', 'port') }
     ]);
     const trace = traceConnections({ port: a, label: 'c' }, lookup, byPort);
     expect(trace.edgeIds).toEqual(new Set(['loop']));

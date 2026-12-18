@@ -2,15 +2,22 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { localNodeKey } from '../src/experiments/konva-canvas/local-graph';
-import { rememberedRowBytes } from '../src/experiments/konva-canvas/remembered-map-adapter';
-import { decodePortableLayout, encodePortableLayout, PORTABLE_LAYOUT_MAX_BYTES } from '../src/experiments/konva-canvas/portable-layout-codec';
+import { createMemoryRememberedAdapter, rememberedRowBytes } from '../src/experiments/konva-canvas/remembered-map-adapter';
+import { decodePortableLayout, encodePortableLayout, encodePortableLayoutAsync, PORTABLE_LAYOUT_MAX_BYTES } from '../src/experiments/konva-canvas/portable-layout-codec';
+import { sha256Hex, portableRouteFingerprint } from '../src/experiments/konva-canvas/portable-route-fingerprint';
 import { createPortableLayoutControls, type PortableLayoutControlHost } from '../src/experiments/konva-canvas/portable-layout-controls';
-import { REMEMBERED_MAP_LIMITS, type RememberedLayout } from '../src/experiments/konva-canvas/remembered-map-model';
+import { assignmentKey, canonicalRouteIdentity, rememberedMapScope, rememberRepresentation, REMEMBERED_MAP_LIMITS, routeAssignmentKey, routeFingerprintInput, type RememberedLayout } from '../src/experiments/konva-canvas/remembered-map-model';
+import { RememberedMapStore } from '../src/experiments/konva-canvas/remembered-map-store';
+import { RememberedViewState } from '../src/experiments/konva-canvas/remembered-view-state';
+import { MAX_PHYSICAL_PORT_ROWS } from '../src/experiments/konva-canvas/card-footprint';
 
 const key = (name: string) => localNodeKey(name);
 const layout = () => ({ cards: new Map([[key('Alpha'), { x: 12.25, y: -8, pinned: true }], [key('beta'), { x: 4, y: 5, pinned: false }]]),
   camera: { cx: 100, cy: -50, scale: 0.8 } });
-const doc = (cards: unknown[] = []) => JSON.stringify({ format: 'nodel-topology-layout', version: 1, cards });
+const doc = (cards: unknown[] = []) => JSON.stringify({ format: 'nodel-topology-layout', version: 2, cards });
+const legacyGeometry = { version: 1, family: 'corridor', elbow: 'spline',
+  source: { side: 'right', point: { x: 0, y: 0 } }, target: { side: 'left', point: { x: 100, y: 0 } },
+  sourceLead: { x: 8, y: 0 }, targetLead: { x: 92, y: 0 }, bends: [] } as const;
 
 describe('portable layout codec', () => {
   it('round-trips retained and pending operator layout with canonical stable ordering', () => {
@@ -25,7 +32,7 @@ describe('portable layout codec', () => {
     expect(decodePortableLayout('{')).toMatchObject({ ok: false, error: 'malformed' });
     expect(decodePortableLayout(JSON.stringify({ format: 'nodel-topology-layout', version: 8, cards: [] })))
       .toMatchObject({ ok: false, error: 'unsupported-version' });
-    expect(decodePortableLayout(JSON.stringify({ format: 'nodel-topology-layout', version: 1, cards: [], data: 'https://example.test' })))
+    expect(decodePortableLayout(JSON.stringify({ format: 'nodel-topology-layout', version: 2, cards: [], data: 'https://example.test' })))
       .toMatchObject({ ok: false, error: 'malformed' });
     const card = { key: key('Alpha'), x: 0, y: 0, pinned: false };
     expect(decodePortableLayout(doc([card, card]))).toMatchObject({ ok: false, error: 'duplicate-identity' });
@@ -51,7 +58,7 @@ describe('portable layout codec', () => {
     }));
     const imported = doc(rows);
     expect(new TextEncoder().encode(imported).byteLength).toBeLessThanOrEqual(PORTABLE_LAYOUT_MAX_BYTES);
-    const prettyExport = `${JSON.stringify({ format: 'nodel-topology-layout', version: 1, cards: rows }, null, 2)}\n`;
+    const prettyExport = `${JSON.stringify({ format: 'nodel-topology-layout', version: 2, cards: rows }, null, 2)}\n`;
     expect(new TextEncoder().encode(prettyExport).byteLength).toBeGreaterThan(REMEMBERED_MAP_LIMITS.layoutBytes);
     const decoded = decodePortableLayout(imported);
     expect(decoded.ok).toBe(true);
@@ -72,7 +79,7 @@ describe('portable layout codec', () => {
       pinned: true
     }));
     const decodeImport = (rows: ReturnType<typeof importRows>) => decodePortableLayout(JSON.stringify({
-      format: 'nodel-topology-layout', version: 1, sourcePage, cards: rows
+      format: 'nodel-topology-layout', version: 2, sourcePage, cards: rows
     }));
     const first = decodeImport(importRows(0));
     const second = decodeImport(importRows(2048));
@@ -97,11 +104,11 @@ describe('portable layout codec', () => {
     const id = key('Alpha');
     expect(decodePortableLayout(doc([{ key: id, x: Number.NaN, y: 0, pinned: true }]))).toMatchObject({ ok: false, error: 'invalid-position' });
     expect(decodePortableLayout(doc([{ key: id, x: 1_000_001, y: 0, pinned: true }]))).toMatchObject({ ok: false, error: 'invalid-position' });
-    expect(decodePortableLayout(JSON.stringify({ format: 'nodel-topology-layout', version: 1, cards: [], camera: { cx: 0, cy: 0, scale: 0 } })))
+    expect(decodePortableLayout(JSON.stringify({ format: 'nodel-topology-layout', version: 2, cards: [], camera: { cx: 0, cy: 0, scale: 0 } })))
       .toMatchObject({ ok: false, error: 'invalid-camera' });
-    expect(decodePortableLayout(JSON.stringify({ format: 'nodel-topology-layout', version: 1, sourcePage: 'https://example.test', cards: [] })))
+    expect(decodePortableLayout(JSON.stringify({ format: 'nodel-topology-layout', version: 2, sourcePage: 'https://example.test', cards: [] })))
       .toMatchObject({ ok: false, error: 'invalid-source' });
-    expect(decodePortableLayout(JSON.stringify({ format: 'nodel-topology-layout', version: 1, sourcePage: '//example.test/path', cards: [] })))
+    expect(decodePortableLayout(JSON.stringify({ format: 'nodel-topology-layout', version: 2, sourcePage: '//example.test/path', cards: [] })))
       .toMatchObject({ ok: false, error: 'invalid-source' });
     expect(decodePortableLayout(' '.repeat(PORTABLE_LAYOUT_MAX_BYTES + 1))).toMatchObject({ ok: false, error: 'too-large' });
     expect(() => encodePortableLayout({ cards: new Map([[id, { x: Infinity, y: 0, pinned: false }]]) })).toThrow();
@@ -110,6 +117,211 @@ describe('portable layout codec', () => {
   it('rejects card-count limits before any merge can run', () => {
     const rows = Array.from({ length: 4097 }, (_, i) => ({ key: key(`Name${i}`), x: i, y: 0, pinned: false }));
     expect(decodePortableLayout(doc(rows))).toMatchObject({ ok: false, error: 'too-many-cards' });
+  });
+
+  it('round-trips more than 512 manual sizes and validates file-only legacy style metadata', async () => {
+    const sizes = new Map(Array.from({ length: 900 }, (_, i) => [key(`Size${i}`), { mode: i % 2 ? 'expand' as const : 'compact' as const, ...(i % 2 ? {} : { compactRows: { left: i % 16, right: i % 16 } }) }]));
+    const cards = new Map([...sizes.keys()].map(key => [key, { x: 0, y: 0, pinned: false }]));
+    const raw = await encodePortableLayoutAsync({ cards, sizes }, '/topology.html', 'curved');
+    const decoded = decodePortableLayout(raw);
+    expect(decoded.ok).toBe(true);
+    if (!decoded.ok) return;
+    expect(decoded.layout.sizes?.size).toBe(900);
+    expect(decoded.wireStyle).toBe('curved');
+    expect(encodePortableLayout(decoded.layout, decoded.sourcePage, decoded.wireStyle)).toBe(raw);
+    expect(decodePortableLayout(raw.replace('"curved"', '"direct"'))).toEqual({ ok: false, error: 'invalid-preference' });
+    expect(decodePortableLayout(JSON.stringify({ ...JSON.parse(raw) as object, styles: [] }))).toEqual({ ok: false, error: 'malformed' });
+  });
+
+  it('round-trips a large merged retained layout, route and size envelope without truncation', () => {
+    const cards = new Map(Array.from({ length: 4096 }, (_, i) => [`simple:${'x'.repeat(440)}${i}`, { x: i, y: -i, pinned: i % 2 === 0 }] as const));
+    const geometry = { version: 1 as const, family: 'corridor' as const,
+      source: { side: 'right' as const, point: { x: 0, y: 0 } }, target: { side: 'left' as const, point: { x: 100, y: 0 } },
+      sourceLead: { x: 8, y: 0 }, targetLead: { x: 92, y: 0 }, bends: [] };
+    const pendingRoutes = new Map(Array.from({ length: REMEMBERED_MAP_LIMITS.routes }, (_, i) => [`sha256:${i.toString(16).padStart(64, '0')}`, { ownerKey: key('Owner'), targetKey: key('Target'), geometry }] as const));
+    const position = cards.values().next().value!;
+    const placements = new Map([...Array.from(cards).slice(2), [key('Owner'), position], [key('Target'), position]]);
+    const sizes = new Map([...placements.keys()].map((id, i) => [id, { mode: i % 2 ? 'expand' as const : 'compact' as const, ...(i % 2 ? {} : { compactRows: { left: i % 16, right: i % 16 } }) }]));
+    const raw = encodePortableLayout({ cards: placements, sizes, pendingRoutes });
+    expect(new TextEncoder().encode(raw).byteLength).toBeGreaterThan(REMEMBERED_MAP_LIMITS.routeBytes);
+    expect(new TextEncoder().encode(raw).byteLength).toBeLessThanOrEqual(PORTABLE_LAYOUT_MAX_BYTES);
+    const decoded = decodePortableLayout(raw);
+    expect(decoded.ok).toBe(true);
+    if (!decoded.ok) return;
+    expect(decoded.layout.cards.size).toBe(4096);
+    expect(decoded.layout.sizes?.size).toBe(4096);
+    expect(decoded.layout.pendingRoutes?.size).toBe(REMEMBERED_MAP_LIMITS.routes);
+  });
+
+  it('rejects a size without a corresponding placement on import and export', () => {
+    const cards = new Map([[key('Present'), { x: 0, y: 0, pinned: true }]]);
+    const good = encodePortableLayout({ cards });
+    const sizes = [{ key: key('Absent'), mode: 'compact' as const, compactRows: { left: 0, right: 1 } }];
+    expect(decodePortableLayout(JSON.stringify({ ...JSON.parse(good) as object, sizes }))).toEqual({ ok: false, error: 'invalid-preference' });
+    expect(() => encodePortableLayout({ cards, sizes: new Map([[sizes[0]!.key, { mode: 'compact' }]]) })).toThrow('missing card placement');
+  });
+
+  it('strictly round-trips Custom row requests and rejects duplicate fields and unsafe bounds', () => {
+    const id = key('Custom');
+    const cards = new Map([[id, { x: 0, y: 0, pinned: false }]]);
+    const encoded = encodePortableLayout({ cards, sizes: new Map([[id, { mode: 'custom', rows: 24 }]]) });
+    expect(decodePortableLayout(encoded)).toMatchObject({ ok: true, layout: { sizes: new Map([[id, { mode: 'custom', rows: 24 }]]) } });
+    const root = JSON.parse(encoded) as { sizes: Array<Record<string, unknown>> };
+    root.sizes[0]!.rows = MAX_PHYSICAL_PORT_ROWS + 1;
+    expect(decodePortableLayout(JSON.stringify(root))).toMatchObject({ ok: false, error: 'invalid-preference' });
+    const duplicate = encoded.replace('"rows":24', '"rows":24,"rows":24');
+    expect(decodePortableLayout(duplicate)).toMatchObject({ ok: false, error: 'malformed' });
+    expect(() => encodePortableLayout({ cards, sizes: new Map([[id, { mode: 'custom', rows: 1.25 }]]) })).toThrow();
+  });
+
+  it('uses Web Crypto and the plain-HTTP fallback for identical SHA-256 fingerprints', async () => {
+    const bytes = new TextEncoder().encode('abc');
+    expect(await sha256Hex(bytes)).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+    const original = globalThis.crypto;
+    Object.defineProperty(globalThis, 'crypto', { configurable: true, value: undefined });
+    try { expect(await sha256Hex(bytes)).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'); }
+    finally { Object.defineProperty(globalThis, 'crypto', { configurable: true, value: original }); }
+    const identity = { ownerKey: key('Owner'), kind: 'action' as const, aliasKey: localNodeKey('Power'), targetKey: key('Target'), endpointKey: localNodeKey('Switch') };
+    expect(await portableRouteFingerprint(identity)).toMatch(/^sha256:[a-f0-9]{64}$/u);
+  });
+
+  it('exports accepted route geometry under a digest and retains no canonical alias or endpoint strings', async () => {
+    const identity = { ownerKey: key('Owner'), kind: 'action' as const, aliasKey: localNodeKey('Power'), targetKey: key('Target'), endpointKey: localNodeKey('Switch') };
+    const id = routeAssignmentKey(identity);
+    const geometry = { version: 1 as const, family: 'corridor' as const,
+      source: { side: 'right' as const, point: { x: 0, y: 0 } }, target: { side: 'left' as const, point: { x: 100, y: 0 } },
+      sourceLead: { x: 8, y: 0 }, targetLead: { x: 92, y: 0 }, bends: [] };
+    const route = { ...identity, geometry };
+    const position = { x: 0, y: 0, pinned: false };
+    await expect(encodePortableLayoutAsync({ cards: new Map(), routes: new Map([[id, route]]) })).rejects.toThrow('missing card placement');
+    const raw = await encodePortableLayoutAsync({ cards: new Map([[route.ownerKey, position], [route.targetKey, position]]), routes: new Map([[id, route]]) });
+    expect(raw).not.toContain(identity.aliasKey);
+    expect(raw).not.toContain(identity.endpointKey);
+    const decoded = decodePortableLayout(raw);
+    expect(decoded.ok).toBe(true);
+    if (!decoded.ok) return;
+    expect(decoded.layout.pendingRoutes?.size).toBe(1);
+    expect([...decoded.layout.pendingRoutes!.keys()][0]).toMatch(/^sha256:[a-f0-9]{64}$/u);
+    expect(decodePortableLayout(JSON.stringify({ ...JSON.parse(raw) as object, cards: [] }))).toEqual({ ok: false, error: 'invalid-preference' });
+  });
+
+  it('exports changed pending geometry exactly once for the same fingerprint and endpoint pair', async () => {
+    const identity = { ownerKey: key('Owner'), kind: 'action' as const, aliasKey: localNodeKey('Power'), targetKey: key('Target'), endpointKey: localNodeKey('Switch') };
+    const fingerprint = await portableRouteFingerprint(identity);
+    const geometry = { version: 1 as const, family: 'corridor' as const,
+      source: { side: 'right' as const, point: { x: 0, y: 0 } }, target: { side: 'left' as const, point: { x: 100, y: 0 } },
+      sourceLead: { x: 8, y: 0 }, targetLead: { x: 92, y: 0 }, bends: [] };
+    const position = { x: 0, y: 0, pinned: false };
+    const cards = new Map([[identity.ownerKey, position], [identity.targetKey, position], [key('Other'), position]]);
+    const routes = new Map([[routeAssignmentKey(identity), { ...identity, geometry }]]);
+    const updated = { ownerKey: identity.ownerKey, targetKey: identity.targetKey, geometry: { ...geometry, cornerRadius: 4 as const } };
+    const raw = await encodePortableLayoutAsync({ cards, routes, pendingRoutes: new Map([[fingerprint, updated]]) });
+    expect(decodePortableLayout(raw)).toMatchObject({ ok: true, layout: { pendingRoutes: new Map([[fingerprint, updated]]) } });
+    const contradicting = await encodePortableLayoutAsync({ cards, routes, pendingRoutes: new Map([[fingerprint, { ...updated, targetKey: key('Other') }]]) });
+    expect(decodePortableLayout(contradicting)).toMatchObject({ ok: true, layout: { pendingRoutes: new Map([[fingerprint, { ...updated, geometry }]]) } });
+  });
+
+  it('rejects malformed preference rows, duplicate fingerprints and oversized merged exports', () => {
+    const bad = JSON.stringify({ format: 'nodel-topology-layout', version: 2, cards: [], routes: [{ fingerprint: 'sha256:bad', ownerKey: key('A'), targetKey: key('B'), geometry: {} }] });
+    expect(decodePortableLayout(bad)).toMatchObject({ ok: false, error: 'invalid-preference' });
+    expect(() => encodePortableLayout({ cards: new Map(), sizes: new Map(Array.from({ length: 4097 }, (_, i) => [key(`Huge${i}`), { mode: 'expand' as const }])) })).toThrow();
+    const duplicate = JSON.stringify({ format: 'nodel-topology-layout', version: 2, cards: [], routes: [
+      { fingerprint: `sha256:${'b'.repeat(64)}`, ownerKey: key('A'), targetKey: key('B'), geometry: {} },
+      { fingerprint: `sha256:${'b'.repeat(64)}`, ownerKey: key('A'), targetKey: key('B'), geometry: {} }
+    ] });
+    expect(decodePortableLayout(duplicate)).toMatchObject({ ok: false, error: 'invalid-preference' });
+  });
+
+  it('keeps imported hints inert and re-exports them with card edits after reload, even with matching live assignments', async () => {
+    const adapter = createMemoryRememberedAdapter();
+    const store = new RememberedMapStore(rememberedMapScope(window.location.pathname), adapter);
+    const ownerKey = key('Alpha'), targetKey = key('Beta');
+    const event = { ownerKey, targetKey, kind: 'event' as const, alias: 'Remote alarm', endpoint: 'Raised' };
+    const identity = canonicalRouteIdentity(event)!;
+    const digest = await portableRouteFingerprint(identity);
+    const pendingRoutes = new Map([[digest, { ownerKey, targetKey, geometry: legacyGeometry }]]);
+    const pendingRepresentations = new Map([[digest, { ownerKey, targetKey, representation: 'branch' as const }]]);
+    const legacy = { ...layout(), pendingRoutes, pendingRepresentations };
+    const imported = decodePortableLayout(encodePortableLayout(legacy));
+    if (!imported.ok) throw new Error(imported.error);
+    const signal = new AbortController().signal;
+    const view = new RememberedViewState(), reloaded = new RememberedViewState();
+    try {
+      await store.read();
+      expect(await store.commit(0, { cards: new Map([[ownerKey, { key: ownerKey, name: 'Alpha', lastSeenAt: 1 }],
+        [targetKey, { key: targetKey, name: 'Beta', lastSeenAt: 1 }]]), assignments: new Map([[assignmentKey(event), event]]) }))
+        .toMatchObject({ status: 'committed' });
+      await view.read(signal, adapter);
+      expect(await view.apply(view.version, imported.layout)).toMatchObject({ status: 'committed' });
+      expect(view.snapshot()).toEqual(legacy);
+      const moved = { x: 77, y: 11, pinned: false };
+      expect(await view.commitLayout({ positions: new Map([[ownerKey, moved]]) }, () => true)).toMatchObject({ status: 'committed' });
+      view.publishPositions(new Map([[ownerKey, moved]]), false);
+      expect(view.snapshot()).toEqual({ ...legacy, cards: new Map(legacy.cards).set(ownerKey, moved) });
+      await reloaded.read(signal, adapter);
+      expect(decodePortableLayout(await encodePortableLayoutAsync(reloaded.snapshot()))).toEqual({ ok: true, layout: view.snapshot() });
+    } finally { view.dispose(); reloaded.dispose(); }
+  });
+
+  it('publishes the durable coalesced import without collapsing different payloads or trusting fabricated references', async () => {
+    const adapter = createMemoryRememberedAdapter();
+    const store = new RememberedMapStore(rememberedMapScope(window.location.pathname), adapter);
+    const ownerKey = key('Alpha'), targetKey = key('Beta'), other = key('Other');
+    const identity = canonicalRouteIdentity({ ownerKey, targetKey, kind: 'action', alias: 'Power', endpoint: 'On' })!;
+    const representation = rememberRepresentation(identity, 'flag');
+    const legacy = { ...layout(), cards: new Map(layout().cards).set(other, { x: 2, y: 3, pinned: false }),
+      routes: new Map([[routeAssignmentKey(identity), { ...identity, geometry: legacyGeometry }]]),
+      representations: new Map([[routeFingerprintInput(identity), representation]]) };
+    await store.read();
+    expect(await store.mergeLayout(0, legacy)).toEqual({ status: 'committed', revision: 1 });
+    const exported = await encodePortableLayoutAsync(legacy);
+    const backup = decodePortableLayout(exported);
+    if (!backup.ok) throw new Error(backup.error);
+    const fingerprint = representation.fingerprint;
+    const view = new RememberedViewState();
+    try {
+      await view.read(new AbortController().signal, adapter);
+      const pendingRoute = { ownerKey, targetKey, geometry: { ...legacyGeometry, cornerRadius: 4 as const } };
+      const pendingRepresentation = { ownerKey, targetKey, representation: 'trunk' as const };
+      const different = { ...backup.layout, pendingRoutes: new Map([[fingerprint, pendingRoute]]),
+        pendingRepresentations: new Map([[fingerprint, pendingRepresentation]]) };
+      expect(await view.apply(view.version, different)).toMatchObject({ status: 'committed' });
+      const withDifferent = { ...legacy, pendingRoutes: different.pendingRoutes, pendingRepresentations: different.pendingRepresentations };
+      expect(view.snapshot()).toEqual(withDifferent);
+
+      const forged = { ...backup.layout, pendingRepresentations: new Map([[fingerprint, { ...pendingRepresentation, targetKey: other, representation: 'flag' as const }]]) };
+      expect(await view.apply(view.version, forged)).toEqual({ status: 'failed', warning: { section: 'pendingRepresentations', code: 'invalid' } });
+      expect(view.snapshot()).toEqual(withDifferent);
+      expect((await store.read()).layout).toEqual(withDifferent);
+
+      expect(await view.apply(view.version, backup.layout)).toMatchObject({ status: 'committed' });
+      expect(view.snapshot()).toEqual(legacy);
+      expect((await store.read()).layout).toEqual(legacy);
+      expect(await encodePortableLayoutAsync(view.snapshot())).toBe(exported);
+
+      // Route imports already allow an opaque digest with mismatched references.
+      // It is not an exact duplicate and must not replace the accepted export.
+      const unrelatedRoute = { ownerKey, targetKey: other, geometry: legacyGeometry };
+      expect(await view.apply(view.version, { ...backup.layout, pendingRoutes: new Map([[fingerprint, unrelatedRoute]]) })).toMatchObject({ status: 'committed' });
+      expect(view.snapshot().pendingRoutes?.get(fingerprint)).toEqual(unrelatedRoute);
+      expect(await encodePortableLayoutAsync(view.snapshot())).toBe(exported);
+    } finally { view.dispose(); }
+  });
+
+  it('exports a geometry-free legacy choice by its existing fingerprint and preserves strict validation', async () => {
+    const ownerKey = key('Alpha'), targetKey = key('Beta'), event = { ownerKey, targetKey, kind: 'event' as const, alias: 'SecretAlias', endpoint: 'SecretEndpoint' };
+    const identity = canonicalRouteIdentity(event)!;
+    const row = rememberRepresentation(identity, 'flag'), id = routeFingerprintInput(identity);
+    expect(row.fingerprint).toBe(await portableRouteFingerprint(identity));
+    const raw = await encodePortableLayoutAsync({ ...layout(), representations: new Map([[id, row]]) });
+    expect(raw).not.toMatch(/SecretAlias|SecretEndpoint|secretalias|secretendpoint|geometry|pendingRepresentations/u);
+    const decoded = decodePortableLayout(raw);
+    if (!decoded.ok) throw new Error(decoded.error);
+    const pending = decoded.layout.pendingRepresentations;
+    expect(pending).toEqual(new Map([[row.fingerprint, { ownerKey, targetKey, representation: 'flag' }]]));
+    expect(encodePortableLayout(decoded.layout)).toBe(raw);
+    expect(decodePortableLayout(raw.replace('"flag"', '"inherit"'))).toMatchObject({ ok: false, error: 'invalid-preference' });
+    expect(decodePortableLayout(raw.replace(`"${row.fingerprint}":`, `"${row.fingerprint}":{},"${row.fingerprint}":`))).toMatchObject({ ok: false, error: 'malformed' });
   });
 });
 
@@ -187,6 +399,25 @@ describe('portable layout controls', () => {
     expect(document.querySelector<HTMLButtonElement>('button')?.textContent).toBe('Export layout');
   });
 
+  it('passes connection hints through apply without style controls or route matching', async () => {
+    document.body.innerHTML = '<div id="root"></div>';
+    const target = host();
+    createPortableLayoutControls(document.querySelector<HTMLElement>('#root')!, target);
+    const ownerKey = key('Alpha'), targetKey = key('Pending'), fingerprint = `sha256:${'b'.repeat(64)}`;
+    const backedUp = { ...imported(), pendingRoutes: new Map([[fingerprint, { ownerKey, targetKey, geometry: legacyGeometry }]]),
+      pendingRepresentations: new Map([[fingerprint, { ownerKey, targetKey, representation: 'flag' as const }]]) };
+    const raw = await encodePortableLayoutAsync(backedUp, '/another-page.html', 'routed');
+    const input = document.querySelector<HTMLInputElement>('input[type=file]')!;
+    Object.defineProperty(input, 'files', { configurable: true, value: [{ size: raw.length, text: async () => raw }] });
+    input.dispatchEvent(new Event('change'));
+    const preview = document.querySelector('[aria-label="Layout merge preview"]');
+    await vi.waitFor(() => expect(preview?.textContent).toContain('kept for backup only'));
+    expect(preview?.textContent).toContain('legacy wire style in this file is ignored');
+    expect(document.querySelector('input[type=checkbox]')).toBeNull();
+    [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'Apply merge')!.click();
+    await vi.waitFor(() => expect(target.apply).toHaveBeenCalledExactlyOnceWith(7, backedUp));
+  });
+
   it('ignores a late file read after a newer choice, explicit cancel, or disposal', async () => {
     document.body.innerHTML = '<div id="root"></div>';
     const controls = createPortableLayoutControls(document.querySelector<HTMLElement>('#root')!, host());
@@ -245,6 +476,7 @@ describe('portable layout controls', () => {
       expect(fallback.hidden).toBe(false);
       fallback.click();
       expect(fallbackSnapshot).toHaveBeenCalled();
+      await vi.waitFor(() => expect(document.querySelector('[role=status]')?.textContent).toContain('Current-view-only layout exported'));
       expect(document.querySelector('[role=status]')?.textContent).toContain('Current-view-only layout exported');
     } finally {
       click.mockRestore();

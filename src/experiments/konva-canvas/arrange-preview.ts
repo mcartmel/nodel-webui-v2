@@ -38,7 +38,11 @@ export function renderArrangePreview(review: HTMLElement, proposal: LayoutPropos
   const summary = review.querySelector('[data-arrange-summary]');
   const label = (policy: string) => policy[0]!.toUpperCase() + policy.slice(1);
   const effective = proposal.effectivePolicy === proposal.policy ? '' : ` (${label(proposal.effectivePolicy)} result)`;
-  if (summary) summary.textContent = `${label(proposal.policy)} layout${effective}: ${proposal.moved} moved, ${proposal.resized} resized, ${proposal.pinned} pinned. Outlined markers indicate pins.`;
+  const quality = (value: LayoutProposal['currentQuality']) => value && `crossings ${value.crossings}, span ${Math.round(value.span)}`;
+  const comparison = proposal.currentQuality && proposal.proposedQuality
+    ? ` Quality — Current: ${quality(proposal.currentQuality)}. Proposed: ${quality(proposal.proposedQuality)}.` : '';
+  if (summary) summary.textContent = `${label(proposal.policy)} layout${effective}: ${proposal.moved} moved, ${proposal.resized} resized, ${proposal.pinned} pinned.` +
+    `${comparison} Outlined markers indicate pins.`;
   const miniatures = review.querySelector<HTMLElement>('[data-arrange-miniatures]');
   if (miniatures) miniatures.hidden = false;
 }

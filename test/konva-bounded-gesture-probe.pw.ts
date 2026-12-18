@@ -13,6 +13,9 @@ import type * as Store from '../src/experiments/konva-canvas/remembered-map-stor
 // comparing against a preserved production bundle, e.g.
 // KONVA_PROBE_BASELINE_BUNDLE=/path/to/frozen/bundle npx playwright test --config test/playwright.konva-bounded-gesture.config.ts
 const BASELINE_ROOT = process.env.KONVA_PROBE_BASELINE_BUNDLE ? resolve(process.env.KONVA_PROBE_BASELINE_BUNDLE) : undefined;
+// Set to 1 for a frozen bundle from before the v2 IndexedDB namespace switch.
+const BASELINE_IDB_VERSION = process.env.KONVA_PROBE_BASELINE_IDB_VERSION ?? '2';
+if (!['1', '2'].includes(BASELINE_IDB_VERSION)) throw new Error('KONVA_PROBE_BASELINE_IDB_VERSION must be 1 or 2');
 const RUNS = 5;
 const WIDTH = 1366;
 const HEIGHT = 768;
@@ -24,16 +27,15 @@ const contentTypes: Record<string, string> = {
   '.json': 'application/json', '.svg': 'image/svg+xml', '.woff': 'font/woff', '.woff2': 'font/woff2'
 };
 
-type Root = { key: string; prefix: string };
+type Root = { key: string; prefix: string; idbVersion: 1 | 2 };
 type Camera = { x: number; y: number; scaleX: number; scaleY: number };
 type ProbeState = {
   active: string;
   capture: string;
   frames: Record<string, number[]>;
-  marks: Array<{ phase: string; wireIds: string[]; settlements: number; at: number }>;
   draws: { scene: number; hit: number; idleScene: number; idleHit: number };
   dropAt: number | null;
-  dropToFinalRouteMs: number | null;
+  dropToFinalWireDrawMs: number | null;
   transactions: Array<{ mode: string; started: number; status: string; completedAt?: number }>;
   journalWrites: number;
   networkStarts: Array<{ url: string; at: number }>;
@@ -74,11 +76,10 @@ async function startServer() {
 test.beforeAll(async () => {
   tempRoot = await mkdtemp(join(tmpdir(), 'konva-bounded-probe-'));
   candidateRoot = join(tempRoot, 'candidate-dist');
-  const routingFlag = JSON.stringify(process.env.VITE_KONVA_ROUTING ?? '1');
-  await build({ configFile: 'vite.konva.config.ts', mode: 'konva-preview-test', define: { 'import.meta.env.VITE_KONVA_ROUTING': routingFlag }, build: { outDir: candidateRoot, emptyOutDir: true } });
+  await build({ configFile: 'vite.konva.config.ts', mode: 'konva-preview-test', build: { outDir: candidateRoot, emptyOutDir: true } });
   roots.set('candidate', candidateRoot);
   if (BASELINE_ROOT) roots.set('baseline', BASELINE_ROOT);
-  vite = await createViteServer({ configFile: 'vite.konva.config.ts', mode: 'konva-preview-test', cacheDir: join(tempRoot, 'vite-cache'), define: { 'import.meta.env.VITE_KONVA_ROUTING': routingFlag },
+  vite = await createViteServer({ configFile: 'vite.konva.config.ts', mode: 'konva-preview-test', cacheDir: join(tempRoot, 'vite-cache'),
     server: { middlewareMode: true, ws: false }, optimizeDeps: { noDiscovery: true, include: ['konva'] } });
   await startServer();
 });
@@ -100,21 +101,13 @@ async function installStore(page: Page) {
     const windowWithStore = window as unknown as Window & { boundedProbeStore?: (path: string) => Store.RememberedMapStore };
     windowWithStore.boundedProbeStore = path => {
       const scope = model.rememberedMapScope(path);
-      return new RememberedMapStore(scope, adapter.createIndexedDbRememberedAdapter(), model.legacyRememberedReader(scope, () => sessionStorage));
+      return new RememberedMapStore(scope, adapter.createIndexedDbRememberedAdapter());
     };
   }, `${origin}/src/experiments/konva-canvas/`);
 }
 
-async function seedRemembered(page: Page, path: string) {
-  return page.evaluate(async ({ path, cardCount, wireCount }) => {
-    const windowWithStore = window as unknown as Window & { boundedProbeStore(path: string): Store.RememberedMapStore };
-    const store = windowWithStore.boundedProbeStore(path);
-    const previous = await store.read();
-    if (previous.observations || previous.layout) {
-      const cleared = await store.clear(previous.revision!);
-      if (cleared.status !== 'committed') throw new Error(`Existing IndexedDB data could not be isolated: ${cleared.status}`);
-    }
-    const clean = await store.read();
+async function seedRemembered(page: Page, path: string, idbVersion: Root['idbVersion']) {
+  return page.evaluate(async ({ path, cardCount, wireCount, idbVersion }) => {
     const cards: Model.RememberedCard[] = Array.from({ length: cardCount }, (_, index) => ({
       key: `simple:node${index}`, name: `Node${index}`, lastSeenAt: 1_700_000_000_000
     }));
@@ -137,29 +130,53 @@ async function seedRemembered(page: Page, path: string) {
       : index < 8 ? { x: 100 + (index - 5) * 250, y: 1400, pinned: false }
         : { x: 5000 + (index - 8) * 365, y: 5000 + index * 230, pinned: false }]));
     const assignmentRows = new Map(assignments.map(row => [JSON.stringify(['binding', row.ownerKey, row.kind, `simple:${row.alias.toLowerCase()}`]), row]));
+    const camera = { cx: 700, cy: 430, scale: 0.8 };
+    if (idbVersion === 1) {
+      // The frozen reader requires the original name, DB version and metadata
+      // version. Write the identical fixture using its canonical row envelope.
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open('nodel.topology-canvas.remembered', 1);
+        request.onupgradeneeded = () => { request.result.createObjectStore('rows'); };
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+        request.onblocked = () => reject(new Error('Frozen fixture database blocked'));
+      });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction('rows', 'readwrite');
+          tx.oncomplete = () => resolve();
+          tx.onabort = () => reject(tx.error);
+          const rows = tx.objectStore('rows'), scope = JSON.stringify([path, 'real']);
+          if (db.version !== 1) { tx.abort(); return; }
+          for (const card of cards) rows.put(JSON.stringify(card), [scope, 'cards', card.key]);
+          for (const [key, assignment] of assignmentRows) rows.put(JSON.stringify(assignment), [scope, 'assignments', key]);
+          for (const [key, position] of positions) rows.put(JSON.stringify(position), [scope, 'layout', key]);
+          rows.put(JSON.stringify(camera), [scope, 'layout', '']);
+          rows.put(JSON.stringify({ version: 1, revision: 1, hasLayout: true }), [scope, 'meta', '']);
+        });
+      } finally { db.close(); }
+      return { cards: cards.length, wires: assignments.length, status: 'committed' };
+    }
+    const windowWithStore = window as unknown as Window & { boundedProbeStore(path: string): Store.RememberedMapStore };
+    const store = windowWithStore.boundedProbeStore(path);
+    const previous = await store.read();
+    if (previous.observations || previous.layout) {
+      const cleared = await store.clear(previous.revision!);
+      if (cleared.status !== 'committed') throw new Error(`Existing IndexedDB data could not be isolated: ${cleared.status}`);
+    }
+    const clean = await store.read();
     const committed = await store.commit(clean.revision!, { cards: new Map(cards.map(card => [card.key, card])), assignments: assignmentRows,
-      positions, camera: { cx: 700, cy: 430, scale: 0.8 } });
+      positions, camera });
     if (committed.status !== 'committed') throw new Error(`Remembered fixture seed failed: ${committed.status}`);
     return { cards: cards.length, wires: assignments.length, status: committed.status };
-  }, { path, cardCount: CARD_COUNT, wireCount: WIRE_COUNT });
+  }, { path, cardCount: CARD_COUNT, wireCount: WIRE_COUNT, idbVersion });
 }
 
 async function installInstrumentation(page: Page) {
   await page.addInitScript(() => {
     const probe: ProbeState = (window as unknown as Window & { __boundedPerf: ProbeState }).__boundedPerf = {
-      active: '', capture: '', frames: {}, marks: [], draws: { scene: 0, hit: 0, idleScene: 0, idleHit: 0 },
-      dropAt: null, dropToFinalRouteMs: null, transactions: [], journalWrites: 0, networkStarts: []
-    };
-    const nativeMark = performance.mark.bind(performance);
-    performance.mark = function(name: string, options?: PerformanceMarkOptions) {
-      if (probe.capture && name === 'topology:card-movement') {
-        const detail = options?.detail as { phase?: string; wireIds?: string[]; settlements?: number } | undefined;
-        if (detail) {
-          const at = performance.now();
-          probe.marks.push({ phase: detail.phase ?? 'unknown', wireIds: detail.wireIds ?? [], settlements: detail.settlements ?? 0, at });
-        }
-      }
-      return nativeMark(name, options);
+      active: '', capture: '', frames: {}, draws: { scene: 0, hit: 0, idleScene: 0, idleHit: 0 },
+      dropAt: null, dropToFinalWireDrawMs: null, transactions: [], journalWrites: 0, networkStarts: []
     };
     const resourceObserver = new PerformanceObserver(list => {
       for (const entry of list.getEntries()) {
@@ -187,7 +204,7 @@ async function installInstrumentation(page: Page) {
     };
     const nativeSetItem = Storage.prototype.setItem;
     Storage.prototype.setItem = function(key: string, value: string) {
-      if (probe.capture && key.startsWith('nodel.topology-canvas.pending-edits.v1:')) probe.journalWrites++;
+      if (probe.capture && /^nodel\.topology-canvas\.pending-edits\.v[12]:/u.test(key)) probe.journalWrites++;
       return Reflect.apply(nativeSetItem, this, [key, value]);
     };
     window.addEventListener('pointerup', () => { if (probe.capture) probe.dropAt = performance.now(); }, true);
@@ -205,9 +222,8 @@ async function resetMeasurement(page: Page, action: string) {
     probe.active = '';
     probe.capture = action;
     probe.frames[action] = [];
-    probe.marks = [];
     probe.dropAt = null;
-    probe.dropToFinalRouteMs = null;
+    probe.dropToFinalWireDrawMs = null;
     probe.transactions = [];
     probe.journalWrites = 0;
     probe.networkStarts = [];
@@ -221,7 +237,7 @@ async function resetMeasurement(page: Page, action: string) {
       layer.drawScene = (...args: unknown[]) => {
         if (probe.active) probe.draws.scene++; else probe.draws.idleScene++;
         const result = drawScene(...args);
-        if (probe.capture && layer.name() === 'wires' && probe.dropAt !== null) probe.dropToFinalRouteMs = performance.now() - probe.dropAt;
+        if (probe.capture && layer.name() === 'wires' && probe.dropAt !== null) probe.dropToFinalWireDrawMs = performance.now() - probe.dropAt;
         return result;
       };
       layer.drawHit = (...args: unknown[]) => { if (probe.active) probe.draws.hit++; else probe.draws.idleHit++; return drawHit(...args); };
@@ -254,16 +270,10 @@ async function finishMeasurement(page: Page, action: string) {
     const times = probe.frames[action] ?? [];
     const gaps = times.slice(1).map((value, index) => value - times[index]!).sort((a, b) => a - b);
     const p95 = gaps.length ? gaps[Math.ceil(gaps.length * .95) - 1]! : null;
-    const movementFrames = probe.marks.filter(mark => mark.phase === 'frame');
-    const drop = probe.marks.filter(mark => mark.phase === 'drop');
-    const incidentUpdates = movementFrames.flatMap(mark => mark.wireIds);
     return {
-      action, frameSamples: times.length, frameGapP95Ms: p95, movementFrameCalls: movementFrames.length,
-      incidentWireUpdateCalls: incidentUpdates.length, uniqueIncidentWires: [...new Set(incidentUpdates)].length,
-      dropIncidentWires: drop.reduce((total, mark) => total + mark.wireIds.length, 0),
-      laneSettlementCalls: probe.marks.reduce((total, mark) => total + mark.settlements, 0),
-      dropToFinalRouteMs: probe.dropToFinalRouteMs,
-      movementMarks: probe.marks, journalWrites: probe.journalWrites,
+      action, frameSamples: times.length, frameGapP95Ms: p95,
+      dropToFinalWireDrawMs: probe.dropToFinalWireDrawMs,
+      journalWrites: probe.journalWrites,
       indexedDbTransactions: probe.transactions, idleDrawsDuring700ms: { scene: probe.draws.idleScene, hit: probe.draws.idleHit },
       gestureDraws: { scene: probe.draws.scene, hit: probe.draws.hit }, networkStartsDuringAction: probe.networkStarts
     };
@@ -282,9 +292,9 @@ async function waitForScene(page: Page, root: Root, query: string, local = false
 
 async function installLocal(page: Page, root: Root) {
   await page.goto(pageUrl(root, 'nodes=9'));
-  await installStore(page);
+  if (root.idbVersion === 2) await installStore(page);
   const path = `/${root.prefix}/topology-canvas.html`;
-  const seeded = await seedRemembered(page, path);
+  const seeded = await seedRemembered(page, path, root.idbVersion);
   if (seeded.cards !== CARD_COUNT || seeded.wires !== WIRE_COUNT) throw new Error(`Invalid local seed: ${JSON.stringify(seeded)}`);
   await page.route(/(?:\/REST(?:\/|$)|\/nodes\/)/u, route => route.fulfill({ status: 503, contentType: 'application/json', body: '{}' }));
   await waitForScene(page, root, 'source=local&rememberedMap=on', true);
@@ -451,7 +461,11 @@ function checkGesture(root: string, scenario: string, repeat: number, result: Re
   const sample = `${root} ${scenario} repeat ${repeat}`;
   if (scenario === 'local-small-group' || scenario === 'local-dense-group') {
     expect(result.rigid, sample).toBe(true);
-    expect(result.laneSettlementCalls, 'movement should settle incident lanes at most once').toBeLessThanOrEqual(1);
+    expect(result.frameGapP95Ms, `${sample}: measured frames during the group move`).not.toBeNull();
+    if (root === 'candidate') {
+      expect(result.journalWrites, `${sample}: group move publishes one journal checkpoint`).toBe(1);
+      expect(result.networkStartsDuringAction, `${sample}: cached group move stays local`).toEqual([]);
+    }
   }
   if (scenario === 'synthetic-compat' || scenario === 'local-compat') {
     const compatibility = result as { drag: { frameGapP95Ms: number | null; moved: boolean; cameraUnchanged: boolean }; pan: { moved: boolean }; zoom: { changed: boolean } };
@@ -474,8 +488,8 @@ test('bounded fresh candidate vs frozen baseline: gestures, group moves, marquee
   const reportPath = await uniqueReportFile();
   const errors: Array<{ scenario: string; repeat: number; message: string }> = [];
   const samples: Array<Record<string, unknown>> = [];
-  const candidate: Root = { key: 'candidate', prefix: 'candidate' };
-  const baseline: Root | undefined = BASELINE_ROOT ? { key: 'baseline', prefix: 'baseline' } : undefined;
+  const candidate: Root = { key: 'candidate', prefix: 'candidate', idbVersion: 2 };
+  const baseline: Root | undefined = BASELINE_ROOT ? { key: 'baseline', prefix: 'baseline', idbVersion: BASELINE_IDB_VERSION === '1' ? 1 : 2 } : undefined;
   const rootsToCompare = baseline ? [baseline, candidate] : [candidate];
 
   const runOne = async (root: Root, scenario: string, repeat: number) => {
@@ -584,8 +598,8 @@ test('bounded fresh candidate vs frozen baseline: gestures, group moves, marquee
   }
   const report = {
     status: errors.length ? 'completed-with-errors' : 'complete',
-    candidate: { root: candidateRoot, buildMode: 'konva-preview-test (optimized Vite production bundle with movement diagnostic marks)', artificialStartupDelayMs: 0 },
-    baseline: BASELINE_ROOT ? { root: BASELINE_ROOT, artifact: 'frozen bundle served without rebuild', artificialStartupDelayMs: 0 } : null,
+    candidate: { root: candidateRoot, idbVersion: candidate.idbVersion, buildMode: 'konva-preview-test (optimized Vite production bundle)', artificialStartupDelayMs: 0 },
+    baseline: BASELINE_ROOT ? { root: BASELINE_ROOT, idbVersion: baseline?.idbVersion, artifact: 'frozen bundle served without rebuild', artificialStartupDelayMs: 0 } : null,
     baselineSetup: 'Set KONVA_PROBE_BASELINE_BUNDLE to a frozen production bundle directory; without it, candidate-only measurements run for portable CI. Remembered group-move scenarios run five matched baseline/candidate pairs when configured.',
     fixture: { synthetic: '450 cards / 700 wires', local: '450 remembered cards / 700 remembered assignments, warm IndexedDB fixture; REST intercepted to avoid external dependencies' },
     viewport: { width: WIDTH, height: HEIGHT }, repeats: RUNS, idleWindowMs: IDLE_WINDOW_MS,

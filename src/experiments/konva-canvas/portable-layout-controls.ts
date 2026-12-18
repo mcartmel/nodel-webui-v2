@@ -1,4 +1,4 @@
-import { decodePortableLayout, encodePortableLayout, PORTABLE_LAYOUT_MAX_BYTES } from './portable-layout-codec';
+import { decodePortableLayout, encodePortableLayoutAsync, PORTABLE_LAYOUT_MAX_BYTES } from './portable-layout-codec';
 import type { RememberedLayout } from './remembered-map-model';
 import type { RememberedCommit } from './remembered-map-store';
 
@@ -7,14 +7,17 @@ export interface PortableLayoutSnapshot {
   readonly layout: RememberedLayout;
   readonly revision: number;
   readonly durable: boolean;
+  readonly graphRevision?: number;
 }
 
 export interface PortableLayoutControlHost {
   snapshot(): PortableLayoutSnapshot;
   /** Must atomically commit at expectedRevision and apply positions/pins/camera only after success. */
-  apply(expectedRevision: number, imported: RememberedLayout): Promise<RememberedCommit>;
+  apply(expectedRevision: number, imported: RememberedLayout, graphRevision?: number): Promise<RememberedCommit>;
   /** Optional export-only durable reread for recovery after storage rollback; must not write or discover. */
   exportLayout?(): Promise<RememberedLayout | undefined>;
+  readonly currentViewPrimary?: boolean;
+  currentViewAvailable?(): boolean;
   readonly sourcePage: string;
 }
 
@@ -47,11 +50,12 @@ export function createPortableLayoutControls(root: HTMLElement, host: PortableLa
   const section = element(doc, 'section', 'Layout backup');
   section.className = 'portable-layout-controls';
   section.setAttribute('aria-label', 'Portable layout backup');
-  const help = element(doc, 'p', 'Export positions and camera only. Files can contain sensitive node names; they contain no wiring or connection data.');
-  if (host.exportLayout) help.append(' The saved device layout and this tab’s current view are separate backups. The current view includes pending tab placements, not saved-only placements.');
-  const exportButton = element(doc, 'button', host.exportLayout ? 'Export saved device layout' : 'Export layout');
+  const help = element(doc, 'p', 'Backups may be sensitive. They include positions, sizes and any retained legacy connection hints with SHA-256 identity fingerprints, but no raw binding names, addresses, credentials, activity or history. Legacy hints do not affect wires. Fingerprints are not anonymisation or authentication.');
+  if (host.exportLayout) help.append(' The saved device layout and this tab’s current view are separate backups. The current view includes settled tab edits that may not be on disk yet.');
+  const savedPrimary = !!host.exportLayout && !host.currentViewPrimary;
+  const exportButton = element(doc, 'button', savedPrimary ? 'Export saved device layout' : 'Export layout');
   exportButton.type = 'button';
-  const viewExport = element(doc, 'button', 'Export current view only');
+  const viewExport = element(doc, 'button', savedPrimary ? 'Export current view only' : 'Export saved device layout');
   viewExport.type = 'button';
   viewExport.hidden = !host.exportLayout;
   const fileLabel = element(doc, 'label', 'Import layout file');
@@ -70,7 +74,7 @@ export function createPortableLayoutControls(root: HTMLElement, host: PortableLa
   summary.tabIndex = -1;
   const sourceWarning = element(doc, 'p', '');
   const storageWarning = element(doc, 'p', '');
-  const beforeApply = element(doc, 'button', host.exportLayout ? 'Export saved device layout before applying' : 'Export current layout before applying');
+  const beforeApply = element(doc, 'button', savedPrimary ? 'Export saved device layout before applying' : 'Export current layout before applying');
   beforeApply.type = 'button';
   const apply = element(doc, 'button', 'Apply merge');
   apply.type = 'button';
@@ -82,7 +86,7 @@ export function createPortableLayoutControls(root: HTMLElement, host: PortableLa
   section.append(help, exportButton, viewExport, fileLabel, status, preview);
   root.append(section);
 
-  let staged: { layout: RememberedLayout; revision: number; importedSource?: string; focus: HTMLElement } | undefined;
+  let staged: { layout: RememberedLayout; revision: number; graphRevision?: number } | undefined;
   let disposed = false;
   let applying = false;
   let fileGeneration = 0;
@@ -93,6 +97,7 @@ export function createPortableLayoutControls(root: HTMLElement, host: PortableLa
   const isExportCurrent = (generation: number) => !disposed && !applying && generation === exportGeneration;
   const exportCurrent = async (saved: boolean) => {
     if (applying) return;
+    if (!saved && host.currentViewAvailable?.() === false) { showError('Finish the current gesture or save before exporting the current view.'); return; }
     const generation = ++exportGeneration;
     exportButton.disabled = true;
     beforeApply.disabled = true;
@@ -105,7 +110,8 @@ export function createPortableLayoutControls(root: HTMLElement, host: PortableLa
         showError('No saved device layout for this page. Use Export current view only for this tab’s layout.');
         return;
       }
-      const raw = encodePortableLayout(current, host.sourcePage);
+      const raw = await encodePortableLayoutAsync(current, host.sourcePage);
+      if (!isExportCurrent(generation)) return;
       download(raw, doc, win);
       showError(!saved && host.exportLayout ? 'Current-view-only layout exported.' : 'Layout export downloaded.');
     } catch (error) {
@@ -139,9 +145,9 @@ export function createPortableLayoutControls(root: HTMLElement, host: PortableLa
     showError(message);
     file.focus();
   };
-  exportButton.addEventListener('click', () => { void exportCurrent(!!host.exportLayout); });
-  beforeApply.addEventListener('click', () => { void exportCurrent(!!host.exportLayout); });
-  viewExport.addEventListener('click', () => { void exportCurrent(false); });
+  exportButton.addEventListener('click', () => { void exportCurrent(savedPrimary); });
+  beforeApply.addEventListener('click', () => { void exportCurrent(savedPrimary); });
+  viewExport.addEventListener('click', () => { void exportCurrent(!savedPrimary); });
   cancel.addEventListener('click', () => dismiss());
   file.addEventListener('change', () => {
     if (applying || disposed) return;
@@ -166,8 +172,7 @@ export function createPortableLayoutControls(root: HTMLElement, host: PortableLa
       dismiss('Import rejected: file exceeds the size limit.');
       return;
     }
-    const focus = file;
-    void selected.text().then((raw) => {
+    void selected.text().then(raw => {
       if (!isFileReadCurrent(generation)) return;
       const result = decodePortableLayout(raw);
       if (!result.ok) {
@@ -192,8 +197,13 @@ export function createPortableLayoutControls(root: HTMLElement, host: PortableLa
           if (current.pinned !== incoming.pinned) ++pinsChanged;
         }
       }
-      staged = { layout: result.layout, revision: baseline.revision, ...(result.sourcePage ? { importedSource: result.sourcePage } : {}), focus };
-      summary.textContent = `${matching} matching placement${matching === 1 ? '' : 's'}; ${conflicts} changed placement${conflicts === 1 ? '' : 's'}; ${pinsChanged} pin change${pinsChanged === 1 ? '' : 's'}; ${unmatched} unmatched placement${unmatched === 1 ? '' : 's'} will wait for discovery. Unrelated current layout is retained.`;
+      const routeCount = result.layout.pendingRoutes?.size ?? 0;
+      const representationCount = result.layout.pendingRepresentations?.size ?? 0;
+      staged = { layout: result.layout, revision: baseline.revision, ...(baseline.graphRevision === undefined ? {} : { graphRevision: baseline.graphRevision }) };
+      const sizes = result.layout.sizes?.size ?? 0;
+      summary.textContent = `Version 2 backup: ${matching} matching placement${matching === 1 ? '' : 's'}; ${conflicts} changed placement${conflicts === 1 ? '' : 's'}; ${pinsChanged} pin change${pinsChanged === 1 ? '' : 's'}; ${unmatched} unmatched placement${unmatched === 1 ? '' : 's'} will wait for discovery; ${sizes} manual size overrides. Unrelated current layout is retained.`;
+      if (routeCount || representationCount) summary.textContent += ` Legacy connection hints are kept for backup only (${routeCount} route hints, ${representationCount} representation hints).`;
+      if (result.wireStyle) summary.textContent += ' The legacy wire style in this file is ignored.';
       sourceWarning.textContent = result.sourcePage && result.sourcePage !== host.sourcePage
         ? `This file names a different source page (${result.sourcePage}). Positions match only by canonical logical identity; no network address or page from the file will be opened.`
         : '';
@@ -220,11 +230,11 @@ export function createPortableLayoutControls(root: HTMLElement, host: PortableLa
     apply.disabled = true;
     cancel.disabled = true;
     showError('Applying layout merge…');
-    void host.apply(current.revision, current.layout).then((result) => {
+    const saving = current.graphRevision === undefined ? host.apply(current.revision, current.layout) : host.apply(current.revision, current.layout, current.graphRevision);
+    void saving.then(result => {
       if (disposed || generation !== applyGeneration) return;
-      if (result.status === 'committed') {
-        dismiss('Layout merge applied.');
-      } else if (result.status === 'conflict') dismiss('Layout changed in another tab. Reload the map and preview this file again; no import was applied.');
+      if (result.status === 'committed') dismiss('Layout merge applied.');
+      else if (result.status === 'conflict') dismiss('Layout changed in another tab. Reload the map and preview this file again; no import was applied.');
       else if (result.status === 'obsolete') dismiss('Layout changed while the preview was open. Nothing was applied; preview the file again.');
       else dismiss('Layout merge failed. The previous layout remains intact.');
     }).catch(() => { if (!disposed && generation === applyGeneration) dismiss('Layout merge failed. The previous layout remains intact.'); })

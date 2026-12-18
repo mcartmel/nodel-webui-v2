@@ -5,8 +5,8 @@ import type { LocalSnapshot } from './local-snapshot';
 import { mergePreviewLocalInventory } from './preview-coordinator';
 import { compareLocalPorts, disconnectedInventoryAnchor, placeDisconnectedInventoryCard, placeLocalGraph } from './local-placement';
 import {
-  localCardId, localTopologyProgressSummary, projectLocalCard, projectLocalCardStatus, projectLocalPort, projectLocalWire,
-  LocalWirePairs, type LocalGraphProjection, type ProjectedLocalEdge, type ProjectedLocalNode, type TopologySchedulerLifecycle
+  localCardId, localWireId, localTopologyProgressSummary, projectLocalCard, projectLocalCardStatus, projectLocalPort, projectLocalWire,
+  type LocalGraphProjection, type ProjectedLocalEdge, type ProjectedLocalNode, type TopologySchedulerLifecycle
 } from './local-projection';
 import type { RemoteEnrichmentBatch, RemoteEnrichmentFailure, RemoteEnrichmentResult, RemoteDiscovery } from './remote-enrichment';
 
@@ -39,10 +39,7 @@ export function restrictLocalGraphProjection(
   const nodes = projection.nodes.filter(({ id }) => shownCardIds.has(id));
   const edges = projection.edges.filter(({ from, to }) => shownCardIds.has(from.nodeId) && shownCardIds.has(to.nodeId));
   const socketIds = new Map([...projection.socketIds].filter(([portId]) => shownNodeIds.has(graph.ports.get(portId)?.nodeId ?? '')));
-  const wirePairs = new LocalWirePairs();
-  for (const edge of edges) wirePairs.add(edge);
-  wirePairs.update(edges.map(({ id }) => id), new Map(nodes.map((node) => [node.id, node])));
-  return { ...projection, nodes, edges, socketIds, wirePairs };
+  return { ...projection, nodes, edges, socketIds };
 }
 
 interface LiveLocalScene {
@@ -73,8 +70,8 @@ export class LocalEnrichmentProjection {
   private readonly portIds: Map<string, string>;
   private readonly portsByNode = new Map<string, Set<string>>();
   private readonly knownConnections: Set<string>;
+  private readonly waitingConnections = new Map<string, Set<string>>();
   private readonly displayOverrides = new Map<string, string>();
-  private readonly wirePairs: LocalWirePairs;
   private readonly displayedNodeIds = new Set<string>();
   private readonly deferredNodeIds = new Set<string>();
   private readonly revealQueue = new Set<string>();
@@ -87,8 +84,9 @@ export class LocalEnrichmentProjection {
 
   constructor(private readonly graph: LocalGraph, initial: LocalGraphProjection, options: LocalEnrichmentProjectionOptions = {}) {
     this.portIds = new Map(initial.socketIds);
-    this.wirePairs = initial.wirePairs;
-    this.knownConnections = new Set(graph.connections.keys());
+    const mountedWires = new Set(initial.edges.map(edge => edge.id));
+    this.knownConnections = new Set([...graph.connections.keys()].filter(id => mountedWires.has(localWireId(id))));
+    for (const id of graph.connections.keys()) if (!this.knownConnections.has(id)) this.deferConnection(id);
     this.frameBatchSize = Math.max(1, Math.floor(options.frameBatchSize ?? 8));
     this.viewportHeight = options.viewportHeight;
     this.viewportWidth = options.viewportWidth;
@@ -120,6 +118,7 @@ export class LocalEnrichmentProjection {
       const node = this.graph.nodes.get(id);
       if (!node || this.displayedNodeIds.has(id)) continue;
       this.mountCard(projectLocalCard(node, this.projectPorts(id), { x: 0, y: 0 }, this.currentViewportHeight()), scene);
+      this.mountWaitingConnections(id, scene);
     }
     return this.revealQueue.size > 0;
   }
@@ -259,6 +258,34 @@ export class LocalEnrichmentProjection {
     scene.addCard(card);
   }
 
+  private deferConnection(id: string): void {
+    const connection = this.graph.connections.get(id);
+    if (!connection) return;
+    for (const port of [connection.fromPortId, connection.toPortId]) {
+      const node = this.graph.ports.get(port)?.nodeId;
+      if (!node) continue;
+      let waiting = this.waitingConnections.get(node);
+      if (!waiting) this.waitingConnections.set(node, waiting = new Set());
+      waiting.add(id);
+    }
+  }
+
+  private mountWaitingConnections(id: string, scene: LiveLocalScene, dirty?: Set<string>): void {
+    const waiting = this.waitingConnections.get(id);
+    if (!waiting) return;
+    for (const key of waiting) {
+      if (this.knownConnections.has(key)) { waiting.delete(key); continue; }
+      const connection = this.graph.connections.get(key);
+      if (!connection || !this.portIds.has(connection.fromPortId) || !this.portIds.has(connection.toPortId)) continue;
+      const wire = projectLocalWire(this.graph, connection, this.portIds);
+      if (!scene.nodes.has(wire.from.nodeId) || !scene.nodes.has(wire.to.nodeId)) continue;
+      waiting.delete(key);
+      this.knownConnections.add(key); scene.addWire(wire);
+      if (dirty) dirty.add(wire.id);
+    }
+    if (!waiting.size) this.waitingConnections.delete(id);
+  }
+
   private positionDisconnectedCard(card: ProjectedLocalNode, scene: LiveLocalScene, staged: readonly FixtureNode[] = []): void {
     this.disconnectedAnchor ??= disconnectedInventoryAnchor(scene.nodes.values());
     const { position, nextSlot } = placeDisconnectedInventoryCard(card, this.disconnectedOrdinal, this.disconnectedAnchor,
@@ -298,7 +325,7 @@ export class LocalEnrichmentProjection {
           [...this.graph.connections.values()].some((wire) => this.graph.ports.get(wire.fromPortId)?.nodeId === node.id || this.graph.ports.get(wire.toPortId)?.nodeId === node.id);
         if (this.showAll) this.revealQueue.add(node.id);
         else if (this.deferredNodeIds.has(node.id) || (this.graph.nodes.size > 40 && !terminal)) this.deferredNodeIds.add(node.id);
-        else inserted.push(projectLocalCard(node, [], { x: 0, y: 0 }, this.currentViewportHeight()));
+          else inserted.push(projectLocalCard(node, this.projectPorts(node.id), { x: 0, y: 0 }, this.currentViewportHeight()));
       }
     }
     if (!inserted.length) return;
@@ -309,6 +336,7 @@ export class LocalEnrichmentProjection {
     inserted.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     for (const card of inserted) {
       this.mountCard(card, scene);
+      this.mountWaitingConnections(this.nodeIdFromCard(card.id), scene);
     }
   }
 
@@ -347,7 +375,8 @@ export class LocalEnrichmentProjection {
         for (const wireId of scene.patchCard(patch)) dirtyWires.add(wireId);
       } else inserted.push(projectLocalCard(node, portList(id), { x: 0, y: 0 }, this.currentViewportHeight()));
     }
-    const newWires = newConnections.map((connection) => projectLocalWire(this.graph, connection, this.portIds));
+    const unmountedConnections = newConnections.filter(connection => !this.knownConnections.has(connection.id));
+    const newWires = unmountedConnections.map(connection => projectLocalWire(this.graph, connection, this.portIds));
     this.placeConnectedBatch(inserted, newWires, scene);
     for (const card of inserted) {
       const nodeId = this.nodeIdFromCard(card.id);
@@ -355,14 +384,12 @@ export class LocalEnrichmentProjection {
       this.deferredNodeIds.delete(nodeId);
       scene.addCard(card);
     }
+    for (const connection of unmountedConnections) this.knownConnections.add(connection.id);
     for (const wire of newWires) {
-      const connection = newConnections.find(({ id }) => id === wire.id)!;
-      this.knownConnections.add(connection.id);
-      this.wirePairs.add(wire);
       scene.addWire(wire);
       dirtyWires.add(wire.id);
     }
-    if (dirtyWires.size) for (const wireId of this.wirePairs.update(dirtyWires, scene.nodes)) dirtyWires.add(wireId);
+    for (const id of toMount) this.mountWaitingConnections(id, scene, dirtyWires);
     return dirtyWires;
   }
 
@@ -447,14 +474,10 @@ export class LocalEnrichmentProjection {
       scene.addCard(card);
     }
     for (const wire of newWires) {
-      this.wirePairs.add(wire);
       scene.addWire(wire);
       dirtyWires.add(wire.id);
     }
-    if (dirtyWires.size) {
-      const laneChanges = this.wirePairs.update(dirtyWires, scene.nodes);
-      for (const id of laneChanges) dirtyWires.add(id);
-    }
+    for (const id of nodesToProject) this.mountWaitingConnections(id, scene, dirtyWires);
     return dirtyWires;
   }
 

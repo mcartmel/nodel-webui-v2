@@ -1,10 +1,9 @@
-import { NODE_WIDTH, portPoint, type FixtureEdge, type FixtureNode, type FixturePort, type Point } from './fixture';
+import { NODE_WIDTH, type FixtureEdge, type FixtureNode, type FixturePort, type Point } from './fixture';
 import type { LocalGraph, LocalGraphConnection, LocalGraphNode, LocalGraphPort, LocalPortKind } from './local-graph';
 import { indexLocalGraphGeometry, localGraphGeometryForPositions, localPortsForNode, placeLocalGraph, type LocalGraphGeometry } from './local-placement';
 import type { RemoteEnrichmentBatch } from './remote-enrichment';
 import { createCardFootprint, isFullyInspected } from './card-footprint';
 import { projectedFootprintPreference } from './footprint-preferences';
-import { OrderedFans } from './ordered-fans';
 
 export type LocalStatusKind = NonNullable<FixtureNode['statusKind']>;
 
@@ -22,7 +21,6 @@ export interface ProjectedLocalNode extends Omit<FixtureNode, 'status' | 'displa
 
 export interface ProjectedLocalEdge extends FixtureEdge {
   selfLoop: boolean;
-  reciprocal: boolean;
 }
 
 export interface LocalGraphProjection {
@@ -30,7 +28,6 @@ export interface LocalGraphProjection {
   edges: ProjectedLocalEdge[];
   /** Renderer socket index; opaque safe IDs, never label-derived. */
   socketIds: ReadonlyMap<string, string>;
-  wirePairs: LocalWirePairs;
   summary: string;
   conflicts: LocalGraph['conflicts'];
   incompleteAssignments: number;
@@ -53,6 +50,7 @@ export function safeRendererId(prefix: string, value: string): string {
 }
 
 export const localCardId = (id: string): string => safeRendererId('n', id);
+export const localWireId = (id: string): string => safeRendererId('e', id);
 
 const portDirection = (kind: LocalPortKind): FixturePort['direction'] =>
   kind === 'remote-action' || kind === 'local-event' ? 'out' : 'in';
@@ -155,95 +153,19 @@ export function projectLocalCard(node: LocalGraphNode, ports: readonly FixturePo
 export function projectLocalWire(graph: LocalGraph, connection: LocalGraphConnection, portIds: ReadonlyMap<string, string>): ProjectedLocalEdge {
   const from = graph.ports.get(connection.fromPortId)!;
   const to = graph.ports.get(connection.toPortId)!;
+  const endpoint = connection.kind === 'event' ? from : to;
+  const ownerKey = graph.nodes.get(connection.ownerId)?.key;
+  const targetKey = graph.nodes.get(endpoint.nodeId)?.key;
   return {
-    id: safeRendererId('e', connection.id),
+    id: localWireId(connection.id),
     from: { nodeId: localCardId(from.nodeId), portId: portIds.get(from.id)! },
     to: { nodeId: localCardId(to.nodeId), portId: portIds.get(to.id)! },
     selfLoop: from.nodeId === to.nodeId,
-    reciprocal: false,
     bindingKind: connection.kind,
     bindingAlias: connection.alias,
-    ownerId: localCardId(connection.ownerId)
+    ownerId: localCardId(connection.ownerId),
+    ...(ownerKey && targetKey ? { rememberedAssignment: { ownerKey, targetKey, kind: connection.kind, alias: connection.alias, endpoint: endpoint.name } } : {})
   };
-}
-
-// Retained routing and its placement refinements are the standalone default;
-// setting the explicit zero flag restores the legacy renderer/layout.
-export const retainedRoutingEnabled = (import.meta as ImportMeta & { env: { VITE_KONVA_ROUTING?: string } }).env.VITE_KONVA_ROUTING !== '0';
-
-interface DirectedPair { wires: FixtureEdge[] }
-type NodePair = readonly [DirectedPair, DirectedPair];
-
-/** Key by unordered pair; each slot retains the wires in one direction. */
-export class LocalWirePairs {
-  readonly fans = new OrderedFans();
-  private readonly pairs = new Map<string, NodePair>();
-  private readonly pairByWire = new Map<string, NodePair>();
-
-  add(edge: FixtureEdge): void {
-    const { from: { nodeId: from }, to: { nodeId: to } } = edge;
-    if (from === to && !retainedRoutingEnabled) return;
-    const forward = from < to;
-    const key = forward ? `${from}:${to}` : `${to}:${from}`;
-    const pair = this.pairs.get(key) ?? [{ wires: [] }, { wires: [] }];
-    this.pairs.set(key, pair);
-    this.pairByWire.set(edge.id, pair);
-    pair[forward ? 0 : 1].wires.push(edge);
-  }
-
-  remove(edge: FixtureEdge): string[] {
-    this.fans.remove(edge.id);
-    const pair = this.pairByWire.get(edge.id);
-    if (!pair) return [];
-    this.pairByWire.delete(edge.id);
-    const from = edge.from.nodeId, to = edge.to.nodeId;
-    const forward = from < to;
-    const direction = pair[forward ? 0 : 1];
-    const index = direction.wires.findIndex(({ id }) => id === edge.id);
-    if (index >= 0) direction.wires.splice(index, 1);
-    if (!pair[0].wires.length && !pair[1].wires.length) this.pairs.delete(forward ? `${from}:${to}` : `${to}:${from}`);
-    return pair.flatMap(({ wires }) => wires.map(({ id }) => id));
-  }
-
-  /** Update both directions of affected pairs; report only wires with changed lane geometry. */
-  update(wireIds: Iterable<string>, nodes: ReadonlyMap<string, FixtureNode>): Set<string> {
-    const pairs = new Set<NodePair>();
-    const changed = new Set<string>();
-    for (const id of wireIds) {
-      const pair = this.pairByWire.get(id);
-      if (pair) pairs.add(pair);
-    }
-    const origin = { x: 0, y: 0 };
-    const rowY = ({ nodeId, portId }: FixtureEdge['from']) => portPoint(nodes.get(nodeId)!, portId, origin).y;
-    for (const [forward, reverse] of pairs) {
-      const reciprocal = forward.wires.length > 0 && reverse.wires.length > 0;
-      const sharedCorridor = reciprocal && forward.wires.length + reverse.wires.length > 2;
-      for (const [direction, opposite] of [[forward, reverse], [reverse, forward]] as const) {
-        const laneCount = direction.wires.length;
-        const hasLanes = sharedCorridor || laneCount > 1;
-        // Prefer rendered destination rows so an inverted fan crosses at only the source.
-        if (hasLanes) direction.wires.sort((a, b) => rowY(a.to) - rowY(b.to) || rowY(a.from) - rowY(b.from) || compareText(a.id, b.id));
-        direction.wires.forEach((wire, index) => {
-          const laneIndex = hasLanes ? index : undefined;
-          const count = hasLanes ? laneCount : undefined;
-          const oppositeCount = sharedCorridor ? opposite.wires.length : undefined;
-          if (wire.reciprocal === reciprocal && wire.laneIndex === laneIndex && wire.laneCount === count && wire.oppositeLaneCount === oppositeCount) return;
-          wire.reciprocal = reciprocal;
-          if (laneIndex === undefined || count === undefined) {
-            delete wire.laneIndex;
-            delete wire.laneCount;
-          } else {
-            wire.laneIndex = laneIndex;
-            wire.laneCount = count;
-          }
-          if (oppositeCount === undefined) delete wire.oppositeLaneCount;
-          else wire.oppositeLaneCount = oppositeCount;
-          changed.add(wire.id);
-        });
-      }
-    }
-    return changed;
-  }
 }
 
 export function createLocalSummary(graph: LocalGraph): () => string {
@@ -342,12 +264,8 @@ export function projectLocalGraph(
     });
     return projectLocalCard(node, ports, placed.get(node.id) ?? { x: 0, y: 0 }, viewportHeight ?? indexed.viewportHeight);
   });
-  const pairs = new LocalWirePairs();
   const edges = [...graph.connections.values()].sort((a, b) => compareText(a.id, b.id)).map((connection) => {
-    const wire = projectLocalWire(graph, connection, portIds);
-    pairs.add(wire);
-    return wire;
+    return projectLocalWire(graph, connection, portIds);
   });
-  pairs.update(edges.map(({ id }) => id), new Map(nodes.map((node) => [node.id, node])));
-  return { nodes, edges, socketIds: portIds, wirePairs: pairs, summary: createLocalSummary(graph)(), conflicts: graph.conflicts, incompleteAssignments: graph.incompleteAssignments };
+  return { nodes, edges, socketIds: portIds, summary: createLocalSummary(graph)(), conflicts: graph.conflicts, incompleteAssignments: graph.incompleteAssignments };
 }

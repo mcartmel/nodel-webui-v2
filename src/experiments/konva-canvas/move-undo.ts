@@ -3,6 +3,8 @@ export function isMoveUndoShortcut(event: KeyboardEvent): boolean {
     event.key.toLowerCase() === 'z' && event.ctrlKey !== event.metaKey && !event.shiftKey && !event.altKey;
 }
 
+type UndoKind = 'move' | 'arrange' | 'resize';
+
 /** Only presentation lives here. The renderer owns the one replayable scene edit. */
 export function bindMoveUndo(button: HTMLButtonElement, status: HTMLElement, undo: () => boolean) {
   let timer: number | undefined;
@@ -19,21 +21,23 @@ export function bindMoveUndo(button: HTMLButtonElement, status: HTMLElement, und
   button.addEventListener('blur', blur);
   return {
     announce,
-    render(count: number, frozen: boolean, kind?: 'move' | 'arrange') {
+    render(count: number, frozen: boolean, kind?: UndoKind) {
       unavailable = !count || frozen;
       // Native disabled blurs a focused button. Guard activation with ARIA
       // until focus leaves, then remove the unavailable control from tab order.
       button.disabled = unavailable && button.ownerDocument.activeElement !== button;
       if (unavailable) button.setAttribute('aria-disabled', 'true');
       else button.removeAttribute('aria-disabled');
-      const label = kind === 'arrange' ? 'Undo last arrangement' : 'Undo last move';
+      const label = kind === 'arrange' ? 'Undo last arrangement' : kind === 'resize' ? 'Undo last resize' :
+        'Undo last move';
       button.setAttribute('aria-label', label);
       button.title = label;
       if (!count && previousCount) status.textContent = '';
       previousCount = count;
     },
     moved(count: number) { announce(`Moved ${count} ${count === 1 ? 'node' : 'nodes'} · Undo`); },
-    undone(kind: 'move' | 'arrange' = 'move') { announce(kind === 'arrange' ? 'Arrangement undone' : 'Move undone'); },
+    undone(kind: UndoKind = 'move') { announce(kind === 'arrange' ? 'Arrangement undone' : kind === 'resize' ? 'Resize undone' :
+      'Move undone'); },
     dispose() {
       button.removeEventListener('click', click);
       button.removeEventListener('blur', blur);

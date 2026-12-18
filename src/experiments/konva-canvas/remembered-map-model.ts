@@ -1,16 +1,71 @@
-import { isWellFormedUtf16 } from '../../utils/node-name';
+import { isRememberedText, REMEMBERED_MAP_LIMITS } from './remembered-storage-schema';
+export { isRememberedText, REMEMBERED_MAP_LIMITS, rememberedExtraTables, rememberedBytes, rememberedMapScope,
+  type RememberedMapScope } from './remembered-storage-schema';
 import { localNodeKey, type LocalBindingKind } from './local-graph';
 import { javaSimpleNameKey } from './local-simple-name';
-import type { PreviewCache, PreviewObservations } from './preview-coordinator';
+import { MAX_PHYSICAL_PORT_ROWS, MAX_PORT_ROWS, type FootprintPreference } from './card-footprint';
+import type { PreviewObservations } from './preview-coordinator';
+import { decodeRememberedRouteGeometry, type RememberedRouteGeometry } from './remembered-route-geometry';
+import { sha256HexSync } from './sha256';
 import {
-  isSafeLayoutPoint, SESSION_LAYOUT_MAX_BYTES, SESSION_LAYOUT_MAX_CARDS, SESSION_LAYOUT_MIN_SCALE, sessionLayoutStorageKey,
+  isSafeLayoutPoint, SESSION_LAYOUT_MIN_SCALE,
   type SessionCamera, type SessionCardPosition
 } from './session-layout';
 
 export type RememberedCard = PreviewObservations['cards'][number];
 export type RememberedAssignment = PreviewObservations['assignments'][number];
-export type RememberedLayout = NonNullable<PreviewCache['layout']>;
 export type RememberedAssignments = ReadonlyMap<string, RememberedAssignment>;
+
+export interface RememberedRouteIdentity {
+  readonly ownerKey: string;
+  readonly kind: LocalBindingKind;
+  readonly aliasKey: string;
+  readonly targetKey: string;
+  readonly endpointKey: string;
+}
+export interface RememberedRoutePreference extends RememberedRouteIdentity {
+  readonly geometry: RememberedRouteGeometry;
+}
+/** No raw binding or endpoint name on disk until live discovery identifies it. */
+export interface PendingRoutePreference {
+  readonly ownerKey: string;
+  readonly targetKey: string;
+  readonly geometry: RememberedRouteGeometry;
+}
+export const bindingRepresentations = ['individual', 'branch', 'trunk', 'flag'] as const;
+export type BindingRepresentation = typeof bindingRepresentations[number];
+export const isBindingRepresentation = (value: unknown): value is BindingRepresentation =>
+  bindingRepresentations.some(choice => choice === value);
+export interface PendingRepresentation {
+  readonly ownerKey: string;
+  readonly targetKey: string;
+  readonly representation: BindingRepresentation;
+}
+export interface RememberedRepresentation extends RememberedRouteIdentity, PendingRepresentation {
+  readonly fingerprint: string;
+}
+export type RememberedSize = Readonly<Omit<FootprintPreference, 'compactRows'>> & {
+  readonly compactRows?: Readonly<NonNullable<FootprintPreference['compactRows']>>;
+};
+export interface RememberedLayout {
+  readonly cards: ReadonlyMap<string, SessionCardPosition>;
+  readonly camera?: SessionCamera;
+  /** Legacy hints are stored and exported, not activated by discovery or rendering. */
+  readonly routes?: ReadonlyMap<string, RememberedRoutePreference>;
+  readonly pendingRoutes?: ReadonlyMap<string, PendingRoutePreference>;
+  readonly sizes?: ReadonlyMap<string, RememberedSize>;
+  readonly representations?: ReadonlyMap<string, RememberedRepresentation>;
+  readonly pendingRepresentations?: ReadonlyMap<string, PendingRepresentation>;
+}
+export interface RememberedLayoutDelta {
+  readonly positions?: ReadonlyMap<string, SessionCardPosition | null>;
+  readonly camera?: SessionCamera | null;
+  readonly routes?: ReadonlyMap<string, RememberedRoutePreference | null>;
+  readonly pendingRoutes?: ReadonlyMap<string, PendingRoutePreference | null>;
+  readonly sizes?: ReadonlyMap<string, RememberedSize | null>;
+  readonly representations?: ReadonlyMap<string, RememberedRepresentation | null>;
+  readonly pendingRepresentations?: ReadonlyMap<string, PendingRepresentation | null>;
+}
 
 /** A lossy live-to-history projection, not a live graph/read failure. No names or routes in diagnostics. */
 export interface RememberedHistoryWarning {
@@ -25,35 +80,6 @@ export function incompleteHistory(reason: RememberedHistoryWarning['reason'], co
   return { section: 'observations', code: 'incomplete-history', reason, ...(count === undefined ? {} : { count }) };
 }
 
-// Initial experiment limits, not a retention/eviction policy. Reject oversized changes atomically.
-export const REMEMBERED_MAP_LIMITS = {
-  nameUnits: 256, keyUnits: 1024, pathnameUnits: 2048,
-  layoutCards: 4096, layoutBytes: 2 * 1024 * 1024,
-  observationCards: 4096, assignments: 24_000, observationBytes: 8 * 1024 * 1024,
-  rowBytes: 16 * 1024
-} as const;
-
-/** The IDB origin is implicit. There is no synthetic or remote-URL source. */
-export interface RememberedMapScope {
-  readonly pathname: string;
-  readonly source: 'real';
-}
-
-export function rememberedMapScope(pathname: string): RememberedMapScope {
-  if (typeof pathname !== 'string' || !pathname.startsWith('/') || pathname.length > REMEMBERED_MAP_LIMITS.pathnameUnits ||
-    /[?#\\]/u.test(pathname) || !isRememberedText(pathname, REMEMBERED_MAP_LIMITS.pathnameUnits)) throw new Error('Invalid remembered map pathname');
-  return { pathname, source: 'real' };
-}
-
-export function isRememberedText(value: unknown, max: number = REMEMBERED_MAP_LIMITS.nameUnits): value is string {
-  if (typeof value !== 'string' || !value.length || value.length > max || !isWellFormedUtf16(value)) return false;
-  for (let i = 0; i < value.length; ++i) {
-    const c = value.charCodeAt(i);
-    if (c < 32 || (c >= 127 && c <= 159)) return false;
-  }
-  return true;
-}
-
 export function isRememberedKey(value: unknown): value is string {
   if (!isRememberedText(value, REMEMBERED_MAP_LIMITS.keyUnits)) return false;
   const colon = value.indexOf(':');
@@ -61,7 +87,24 @@ export function isRememberedKey(value: unknown): value is string {
 }
 
 export function rememberedAssignmentKey(ownerKey: string, kind: LocalBindingKind, alias: string): string {
-  return JSON.stringify(['binding', ownerKey, kind, localNodeKey(alias)]);
+  return routeAssignmentKey({ ownerKey, kind, aliasKey: localNodeKey(alias) });
+}
+
+export function routeAssignmentKey({ ownerKey, kind, aliasKey }: Pick<RememberedRouteIdentity, 'ownerKey' | 'kind' | 'aliasKey'>): string {
+  return JSON.stringify(['binding', ownerKey, kind, aliasKey]);
+}
+
+export function decodeRouteAssignmentKey(value: string) {
+  if (typeof value !== 'string' || value.length > REMEMBERED_MAP_LIMITS.rowBytes) return;
+  try {
+    const row: unknown = JSON.parse(value);
+    if (!Array.isArray(row) || row.length !== 4) return;
+    const [tag, ownerKey, kind, aliasKey] = row as unknown[];
+    if (tag !== 'binding' || !isRememberedKey(ownerKey) || (kind !== 'action' && kind !== 'event') || !isCanonicalBindingName(aliasKey)) return;
+    const identity = { ownerKey, kind, aliasKey } as const;
+    if (routeAssignmentKey(identity) === value) return identity;
+  } catch { /* Invalid tuple. */ }
+  return undefined;
 }
 
 export function assignmentKey(assignment: RememberedAssignment): string {
@@ -109,11 +152,114 @@ export function decodeRememberedAssignment(value: unknown): RememberedAssignment
   return undefined;
 }
 
-const encoder = new TextEncoder();
-// Keys and canonical JSON are commonly ASCII. Avoid allocating two UTF-8
-// buffers per row for each of the independent disk and decoder budget checks.
-export const rememberedBytes = (raw: string) => /[\u0080-\u{10ffff}]/u.test(raw) ? encoder.encode(raw).length : raw.length;
+const isCanonicalBindingName = (value: unknown): value is string => isRememberedKey(value) && value.startsWith('simple:') &&
+  value.length <= REMEMBERED_MAP_LIMITS.nameUnits + 'simple:'.length;
 
+export function canonicalRouteIdentity(value: RememberedAssignment): RememberedRouteIdentity | undefined {
+  const assignment = decodeRememberedAssignment(value);
+  if (!assignment) return;
+  const { ownerKey, kind, alias, targetKey, endpoint } = assignment;
+  const aliasKey = localNodeKey(alias), endpointKey = localNodeKey(endpoint);
+  if (isCanonicalBindingName(aliasKey) && isCanonicalBindingName(endpointKey)) return { ownerKey, kind, aliasKey, targetKey, endpointKey };
+  return undefined;
+}
+
+export function decodeRememberedRoute(id: string, value: unknown): RememberedRoutePreference | undefined {
+  if (!isRecord(value) || !fields(value, 'ownerKey', 'kind', 'aliasKey', 'targetKey', 'endpointKey', 'geometry')) return;
+  const { ownerKey, kind, aliasKey, targetKey, endpointKey } = value;
+  if (!isRememberedKey(ownerKey) || !isRememberedKey(targetKey) || (kind !== 'action' && kind !== 'event') ||
+    !isCanonicalBindingName(aliasKey) || !isCanonicalBindingName(endpointKey)) return;
+  const identity = { ownerKey, kind, aliasKey, targetKey, endpointKey } as const;
+  const geometry = decodeRememberedRouteGeometry(value.geometry);
+  if (geometry && routeAssignmentKey(identity) === id) return { ...identity, geometry };
+  return undefined;
+}
+
+export const isRouteFingerprint = (value: unknown): value is string => typeof value === 'string' && /^sha256:[a-f0-9]{64}$/u.test(value);
+export const isRememberedReceipt = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{32}$/u.test(value);
+/** §5 hashes these exact UTF-8 JSON bytes; only the digest goes in a backup. */
+export function routeFingerprintInput(identity: RememberedRouteIdentity): string {
+  const { ownerKey, kind, aliasKey, targetKey, endpointKey } = identity;
+  if (!decodeRouteAssignmentKey(routeAssignmentKey(identity)) || !isRememberedKey(targetKey) || !isCanonicalBindingName(endpointKey)) {
+    throw new TypeError('Invalid route fingerprint identity');
+  }
+  return JSON.stringify([2, ownerKey, kind, aliasKey, targetKey, endpointKey]);
+}
+
+const fingerprintBytes = new TextEncoder();
+export const representationFingerprint = (key: string) => `sha256:${sha256HexSync(fingerprintBytes.encode(key))}`;
+
+export function decodeRepresentationKey(key: string): RememberedRouteIdentity | undefined {
+  if (typeof key !== 'string' || key.length > REMEMBERED_MAP_LIMITS.rowBytes) return;
+  try {
+    const raw: unknown = JSON.parse(key);
+    if (!Array.isArray(raw) || raw.length !== 6) return;
+    const [, ownerKey, kind, aliasKey, targetKey, endpointKey] = raw as unknown[];
+    if (!isRememberedKey(ownerKey) || !isRememberedKey(targetKey) || !isCanonicalBindingName(aliasKey) ||
+      !isCanonicalBindingName(endpointKey) || (kind !== 'action' && kind !== 'event')) return;
+    const identity: RememberedRouteIdentity = { ownerKey, kind, aliasKey, targetKey, endpointKey };
+    if (routeFingerprintInput(identity) === key) return identity;
+  } catch { /* Invalid canonical identity. */ }
+  return;
+}
+
+export function rememberRepresentation(identity: RememberedRouteIdentity, representation: BindingRepresentation): RememberedRepresentation {
+  return { ...identity, representation, fingerprint: representationFingerprint(routeFingerprintInput(identity)) };
+}
+
+export function decodeRememberedRepresentation(key: string, value: unknown): RememberedRepresentation | undefined {
+  const identity = decodeRepresentationKey(key);
+  if (!identity || !isRecord(value) || !fields(value, 'ownerKey', 'kind', 'aliasKey', 'targetKey', 'endpointKey', 'representation', 'fingerprint')) return;
+  if (value.ownerKey !== identity.ownerKey || value.kind !== identity.kind || value.aliasKey !== identity.aliasKey ||
+    value.targetKey !== identity.targetKey || value.endpointKey !== identity.endpointKey || !isBindingRepresentation(value.representation) ||
+    !isRouteFingerprint(value.fingerprint) || representationFingerprint(key) !== value.fingerprint) return;
+  return { ...identity, representation: value.representation, fingerprint: value.fingerprint };
+}
+
+export function decodePendingRepresentation(key: string, value: unknown): PendingRepresentation | undefined {
+  if (!isRouteFingerprint(key) || !isRecord(value) || !fields(value, 'ownerKey', 'targetKey', 'representation')) return;
+  const { ownerKey, targetKey, representation } = value;
+  if (isRememberedKey(ownerKey) && isRememberedKey(targetKey) && isBindingRepresentation(representation)) return { ownerKey, targetKey, representation };
+  return;
+}
+
+export function decodePendingRoute(id: string, value: unknown): PendingRoutePreference | undefined {
+  if (!isRouteFingerprint(id) || !isRecord(value) || !fields(value, 'ownerKey', 'targetKey', 'geometry')) return;
+  const { ownerKey, targetKey } = value;
+  const geometry = decodeRememberedRouteGeometry(value.geometry);
+  if (isRememberedKey(ownerKey) && isRememberedKey(targetKey) && geometry) return { ownerKey, targetKey, geometry };
+  return undefined;
+}
+
+export function decodeRememberedSize(id: string, value: unknown): RememberedSize | undefined {
+  if (!isRememberedKey(id) || !isRecord(value)) return;
+  const { mode, compactRows } = value;
+  if ((mode === 'auto' || mode === 'expand' || mode === 'compact') && fields(value, 'mode')) return { mode };
+  if (mode === 'custom' && fields(value, 'mode', 'rows') && typeof value.rows === 'number' &&
+    Number.isSafeInteger(value.rows) && value.rows >= 0 && value.rows <= MAX_PHYSICAL_PORT_ROWS) return { mode, rows: value.rows };
+  if (mode !== 'compact' || !fields(value, 'mode', 'compactRows') || !isRecord(compactRows) || !fields(compactRows, 'left', 'right')) return;
+  const { left, right } = compactRows;
+  const valid = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= MAX_PORT_ROWS;
+  if (valid(left) && valid(right)) return { mode, compactRows: { left, right } };
+  return undefined;
+}
+
+export const rememberedExtraDecoders = { routes: decodeRememberedRoute, pendingRoutes: decodePendingRoute, sizes: decodeRememberedSize,
+  representations: decodeRememberedRepresentation, pendingRepresentations: decodePendingRepresentation };
+export const rememberedExtraKeys = { routes: decodeRouteAssignmentKey, pendingRoutes: isRouteFingerprint, sizes: isRememberedKey,
+  representations: decodeRepresentationKey, pendingRepresentations: isRouteFingerprint };
+
+export function rememberedLayoutDelta({ cards, camera, routes, pendingRoutes, sizes, representations, pendingRepresentations }: RememberedLayout): RememberedLayoutDelta {
+  return { positions: cards, ...(camera === undefined ? {} : { camera }), ...(routes ? { routes } : {}),
+    ...(pendingRoutes ? { pendingRoutes } : {}), ...(sizes ? { sizes } : {}),
+    ...(representations ? { representations } : {}), ...(pendingRepresentations ? { pendingRepresentations } : {}) };
+}
+
+export function sameRememberedRow(a: unknown, b: unknown): boolean {
+  return a === b || (a != null && b != null && JSON.stringify(a) === JSON.stringify(b));
+}
+
+/** Decode an existing live-only renderer ID for that mode's layout export. Not a migration. */
 export function legacyLogicalKey(id: unknown): string | undefined {
   if (typeof id !== 'string' || id.length > (REMEMBERED_MAP_LIMITS.keyUnits * 6 + 16) * 4 || !/^n-(?:[\da-f]{4})+$/u.test(id)) return;
   let tuple = '';
@@ -123,31 +269,4 @@ export function legacyLogicalKey(id: unknown): string | undefined {
     if (Array.isArray(parts) && parts.length === 2 && parts[0] === 'node' && isRememberedKey(parts[1]) && JSON.stringify(parts) === tuple) return parts[1];
   } catch { /* Not an ID produced by localCardId. */ }
   return undefined;
-}
-
-/** Strict migration: don't use the v1 decoder/encoder's best-effort row truncation. */
-export function decodeLegacyRememberedLayout(raw: string): RememberedLayout | undefined {
-  if (raw.length > SESSION_LAYOUT_MAX_BYTES || rememberedBytes(raw) > SESSION_LAYOUT_MAX_BYTES) return;
-  try {
-    const value: unknown = JSON.parse(raw);
-    if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.cards) || value.cards.length > SESSION_LAYOUT_MAX_CARDS) return;
-    const cards = new Map<string, SessionCardPosition>();
-    for (const row of value.cards as unknown[]) {
-      if (!Array.isArray(row) || row.length !== 4) return;
-      const [id, x, y, pinned] = row as unknown[];
-      const key = legacyLogicalKey(id);
-      const position = decodeRememberedPosition({ x, y, pinned });
-      if (key === undefined || position === undefined || cards.has(key)) return;
-      cards.set(key, position);
-    }
-    if (!Object.hasOwn(value, 'camera')) return { cards };
-    const camera = decodeRememberedCamera(value.camera);
-    if (camera) return { cards, camera };
-  } catch { /* Invalid legacy snapshot remains untouched. */ }
-  return undefined;
-}
-
-/** Access is lazy, optional and read-only, including on successful migration. */
-export function legacyRememberedReader(scope: RememberedMapScope, getStorage: () => Pick<Storage, 'getItem'>): () => string | null {
-  return () => getStorage().getItem(sessionLayoutStorageKey(scope.pathname)!);
 }

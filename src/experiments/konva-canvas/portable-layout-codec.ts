@@ -1,147 +1,166 @@
-import { decodeRememberedCamera, decodeRememberedPosition, isRememberedKey, REMEMBERED_MAP_LIMITS, type RememberedLayout } from './remembered-map-model';
+import { decodeRememberedCamera, decodeRememberedPosition, decodeRememberedRoute, decodeRememberedSize, decodePendingRepresentation, decodeRememberedRepresentation,
+  isRememberedKey, isRouteFingerprint, rememberedBytes, REMEMBERED_MAP_LIMITS, type PendingRoutePreference, type PendingRepresentation, type RememberedLayout, type RememberedSize } from './remembered-map-model';
+import { decodeRememberedRouteGeometry, type RememberedRouteGeometry } from './remembered-route-geometry';
+import { portableRouteFingerprint } from './portable-route-fingerprint';
 import type { SessionCamera, SessionCardPosition } from './session-layout';
 
-export const PORTABLE_LAYOUT_VERSION = 1;
+export const PORTABLE_LAYOUT_VERSION = 2;
 export const PORTABLE_LAYOUT_MAX_CARDS = REMEMBERED_MAP_LIMITS.layoutCards;
-// Durable rows count UTF-8 key bytes + canonical position JSON. Portable rows add
-// at most keyUnits bytes of JSON escaping, 10 bytes of `{"key":"",` framing and
-// one array comma each. The envelope also reserves six bytes per pathname UTF-16
-// unit (including escaped lone surrogates), plus fixed camera/root/newline framing.
-export const PORTABLE_LAYOUT_MAX_BYTES = REMEMBERED_MAP_LIMITS.layoutBytes +
-  PORTABLE_LAYOUT_MAX_CARDS * (REMEMBERED_MAP_LIMITS.keyUnits + 11) +
-  REMEMBERED_MAP_LIMITS.pathnameUnits * 6 + 128;
+// Covers the maximum retained layout, route and size tables plus JSON framing.
+export const PORTABLE_LAYOUT_MAX_BYTES = 24 * 1024 * 1024;
 const FORMAT = 'nodel-topology-layout';
 const encoder = new TextEncoder();
-
 export type PortableLayoutError = 'too-large' | 'malformed' | 'unsupported-version' | 'invalid-identity' |
-  'duplicate-identity' | 'invalid-position' | 'invalid-camera' | 'invalid-source' | 'too-many-cards';
-
-export type PortableLayoutDecode = { readonly ok: true; readonly layout: RememberedLayout; readonly sourcePage?: string } |
+  'duplicate-identity' | 'invalid-position' | 'invalid-camera' | 'invalid-source' | 'too-many-cards' | 'invalid-preference';
+export type PortableLayoutDecode = { readonly ok: true; readonly layout: RememberedLayout; readonly sourcePage?: string; readonly wireStyle?: PortableWireStyle } |
   { readonly ok: false; readonly error: PortableLayoutError };
-
-function isPathname(value: unknown): value is string {
+type PortableRoute = { readonly fingerprint: string; readonly ownerKey: string; readonly targetKey: string; readonly geometry: RememberedRouteGeometry };
+type PortableSize = { readonly key: string } & (
+  { readonly mode: 'auto' | 'expand' } |
+  { readonly mode: 'compact'; readonly compactRows?: { readonly left: number; readonly right: number } } |
+  { readonly mode: 'custom'; readonly rows: number }
+);
+/** File-only v2 metadata. The canvas never applies it or stores it in IndexedDB. */
+export type PortableWireStyle = 'automatic' | 'routed' | 'curved';
+const validStyle = (value: unknown): value is PortableWireStyle => value === 'automatic' || value === 'routed' || value === 'curved';
+function pathname(value: unknown): value is string {
   if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//') || value.length > REMEMBERED_MAP_LIMITS.pathnameUnits || /[?#\\]/u.test(value)) return false;
-  for (let index = 0; index < value.length; index += 1) {
-    const unit = value.charCodeAt(index);
-    if (unit < 32 || (unit >= 127 && unit <= 159)) return false;
-  }
+  for (let i = 0; i < value.length; i++) { const c = value.charCodeAt(i); if (c < 32 || (c >= 127 && c <= 159)) return false; }
   return true;
 }
-
-function exactFields(value: Record<string, unknown>, expected: readonly string[]): boolean {
-  const keys = Object.keys(value);
-  return keys.length === expected.length && expected.every((key) => Object.hasOwn(value, key));
+function record(value: unknown): value is Record<string, unknown> { return typeof value === 'object' && value !== null && !Array.isArray(value); }
+function exact(value: Record<string, unknown>, keys: readonly string[]) { return Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key)); }
+function dup(raw: string): boolean {
+  let i = 0;
+  const ws = () => { while (/\s/u.test(raw[i] ?? '') && raw[i] !== '') i++; };
+  const str = () => { const start = i++; while (i < raw.length) { if (raw[i] === '\\') i += 2; else if (raw[i++] === '"') return JSON.parse(raw.slice(start, i)) as string; } return ''; };
+  const val = (depth = 0): boolean => { if (depth > 16) return true; ws(); if (raw[i] === '"') { str(); return false; }
+    if (raw[i] === '{') { i++; ws(); const keys = new Set<string>(); if (raw[i] === '}') { i++; return false; }
+      while (i < raw.length) { ws(); const k = str(); if (keys.has(k)) return true; keys.add(k); ws(); i++; if (val(depth + 1)) return true; ws(); if (raw[i++] === '}') return false; } }
+    if (raw[i] === '[') { i++; ws(); if (raw[i] === ']') { i++; return false; } while (i < raw.length) { if (val(depth + 1)) return true; ws(); if (raw[i++] === ']') return false; } }
+    while (i < raw.length && !/[\s,\]}]/u.test(raw[i] ?? '')) i++; return false; };
+  return val();
 }
+const sorted = <T>(rows: ReadonlyMap<string, T>) => [...rows].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
 
-/** JSON.parse silently keeps the last duplicate property, so inspect every object before trusting its result. */
-function hasDuplicateProperties(raw: string): boolean {
-  let index = 0;
-  const whitespace = () => { while (/\s/u.test(raw[index] ?? '') && raw[index] !== '') index += 1; };
-  const readString = (): string => {
-    const start = index++;
-    while (index < raw.length) {
-      if (raw[index] === '\\') index += 2;
-      else if (raw[index++] === '"') return JSON.parse(raw.slice(start, index)) as string;
-    }
-    return '';
-  };
-  const readValue = (): boolean => {
-    whitespace();
-    if (raw[index] === '"') { readString(); return false; }
-    if (raw[index] === '{') {
-      index += 1;
-      whitespace();
-      const keys = new Set<string>();
-      if (raw[index] === '}') { index += 1; return false; }
-      while (index < raw.length) {
-        whitespace();
-        const key = readString();
-        if (keys.has(key)) return true;
-        keys.add(key);
-        whitespace();
-        index += 1; // colon; JSON.parse has already validated the grammar
-        if (readValue()) return true;
-        whitespace();
-        const delimiter = raw[index++];
-        if (delimiter === '}') return false;
-      }
-      return false;
-    }
-    if (raw[index] === '[') {
-      index += 1;
-      whitespace();
-      if (raw[index] === ']') { index += 1; return false; }
-      while (index < raw.length) {
-        if (readValue()) return true;
-        whitespace();
-        const delimiter = raw[index++];
-        if (delimiter === ']') return false;
-      }
-      return false;
-    }
-    while (index < raw.length && !/[\s,\]}]/u.test(raw[index] ?? '')) index += 1;
-    return false;
-  };
-  return readValue();
-}
-
-/** Export scalar operator layout only; deterministic order and no renderer IDs or graph data. */
-export function encodePortableLayout(layout: RememberedLayout, sourcePage?: string): string {
-  if (sourcePage !== undefined && !isPathname(sourcePage)) throw new TypeError('Invalid source page');
+/** Stable, v2-only operator intent; no names, bindings, addresses or renderer state. */
+export function encodePortableLayout(layout: RememberedLayout, sourcePage?: string, wireStyle?: PortableWireStyle): string {
+  if (sourcePage !== undefined && !pathname(sourcePage)) throw new TypeError('Invalid source page');
   if (layout.cards.size > PORTABLE_LAYOUT_MAX_CARDS) throw new RangeError('Too many layout positions');
-  const cards = [...layout.cards].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-  const seen = new Set<string>();
-  for (const [key, position] of cards) {
-    if (!isRememberedKey(key)) throw new TypeError('Invalid logical identity');
-    if (seen.has(key)) throw new TypeError('Duplicate logical identity');
-    seen.add(key);
-    if (!decodeRememberedPosition(position)) throw new TypeError('Invalid position');
+  const cards = sorted(layout.cards);
+  for (const [key, value] of cards) if (!isRememberedKey(key) || !decodeRememberedPosition(value)) throw new TypeError('Invalid position identity');
+  if (layout.camera && !decodeRememberedCamera(layout.camera)) throw new TypeError('Invalid camera');
+  if (layout.routes?.size) throw new TypeError('Accepted routes require asynchronous portable export');
+  const pending = layout.pendingRoutes ?? new Map<string, PendingRoutePreference>();
+  if (pending.size > REMEMBERED_MAP_LIMITS.routes) throw new RangeError('Too many route preferences');
+  if (wireStyle !== undefined && !validStyle(wireStyle)) throw new TypeError('Invalid wire display style');
+  const routes: PortableRoute[] = [];
+  for (const [fingerprint, row] of sorted(pending)) {
+    const geometry = decodeRememberedRouteGeometry(row.geometry);
+    if (!isRouteFingerprint(fingerprint) || !layout.cards.has(row.ownerKey) || !layout.cards.has(row.targetKey) || !geometry) throw new TypeError('Invalid route or missing card placement');
+    routes.push({ fingerprint, ownerKey: row.ownerKey, targetKey: row.targetKey, geometry });
   }
-  if (layout.camera !== undefined && !decodeRememberedCamera(layout.camera)) throw new TypeError('Invalid camera');
-  const payload = {
-    format: FORMAT,
-    version: PORTABLE_LAYOUT_VERSION,
-    ...(sourcePage === undefined ? {} : { sourcePage }),
-    cards: cards.map(([key, position]) => ({ key, x: position.x, y: position.y, pinned: position.pinned })),
-    ...(layout.camera === undefined ? {} : { camera: layout.camera })
-  };
-  // Keep the portable representation compact and bounded by the durable-row overhead allowance above.
+  const sizeRows = layout.sizes ?? new Map<string, RememberedSize>();
+  if (sizeRows.size > REMEMBERED_MAP_LIMITS.sizes) throw new RangeError('Too many size preferences');
+  const sizes: PortableSize[] = sorted(sizeRows).map(([key, input]): PortableSize => {
+    const value = decodeRememberedSize(key, input);
+    if (!value || !layout.cards.has(key)) throw new TypeError('Invalid size preference or missing card placement');
+    if (value.mode === 'custom') return { key, mode: 'custom', rows: value.rows! };
+    if (value.mode === 'compact') return { key, mode: 'compact', ...(value.compactRows ? { compactRows: value.compactRows } : {}) };
+    if (value.mode === 'expand') return { key, mode: 'expand' };
+    return { key, mode: 'auto' };
+  });
+  const choices = new Map(layout.pendingRepresentations);
+  if ((layout.representations?.size ?? 0) + choices.size > REMEMBERED_MAP_LIMITS.representations) throw new RangeError('Too many connection overrides');
+  for (const [key, value] of layout.representations ?? []) {
+    const row = decodeRememberedRepresentation(key, value);
+    if (!row) throw new TypeError('Invalid connection override identity');
+    const { fingerprint, ownerKey, targetKey, representation } = row;
+    const prior = choices.get(fingerprint);
+    // An unresolved import cannot shadow a verified digest using fabricated references.
+    if (!prior || prior.ownerKey !== ownerKey || prior.targetKey !== targetKey) choices.set(fingerprint, { ownerKey, targetKey, representation });
+  }
+  let overrideBytes = 0;
+  const representations = Object.fromEntries(sorted(choices).map(([fingerprint, input]) => {
+    const row = decodePendingRepresentation(fingerprint, input);
+    if (!row || !layout.cards.has(row.ownerKey) || !layout.cards.has(row.targetKey)) throw new TypeError('Invalid connection override or missing card placement');
+    overrideBytes += rememberedBytes(fingerprint) + rememberedBytes(JSON.stringify(row));
+    if (overrideBytes > REMEMBERED_MAP_LIMITS.representationBytes) throw new RangeError('Connection overrides exceed size limit');
+    return [fingerprint, row] as const;
+  }));
+  const payload = { format: FORMAT, version: PORTABLE_LAYOUT_VERSION, ...(sourcePage === undefined ? {} : { sourcePage }),
+    cards: cards.map(([key, p]) => ({ key, x: p.x, y: p.y, pinned: p.pinned })),
+    ...(layout.camera ? { camera: layout.camera } : {}), ...(routes.length ? { routes } : {}), ...(sizes.length ? { sizes } : {}),
+    ...(choices.size ? { representations } : {}), ...(wireStyle === undefined ? {} : { wireStyle }) };
   const raw = `${JSON.stringify(payload)}\n`;
   if (encoder.encode(raw).byteLength > PORTABLE_LAYOUT_MAX_BYTES) throw new RangeError('Layout export exceeds size limit');
   return raw;
 }
 
-/** Strict parser: reject unknown fields/versions, duplicate keys and non-canonical identities before mutation. */
+/** Async export includes accepted routes using only their canonical identity digest. */
+export async function encodePortableLayoutAsync(layout: RememberedLayout, sourcePage?: string, wireStyle?: PortableWireStyle): Promise<string> {
+  const { routes, ...rest } = layout;
+  const pending = new Map(layout.pendingRoutes);
+  if ((routes?.size ?? 0) > REMEMBERED_MAP_LIMITS.routes) throw new RangeError('Too many route preferences');
+  let count = 0;
+  for (const [id, input] of routes ?? []) {
+    const row = decodeRememberedRoute(id, input);
+    if (!row) throw new TypeError('Invalid route preference identity');
+    const fingerprint = await portableRouteFingerprint(row);
+    const next: PendingRoutePreference = { ownerKey: row.ownerKey, targetKey: row.targetKey, geometry: row.geometry };
+    const previous = pending.get(fingerprint);
+    // A newer backup row wins for the same digest and pair. An inconsistent
+    // pair cannot shadow a known identity, even though both rows are inert.
+    if (!previous || previous.ownerKey !== next.ownerKey || previous.targetKey !== next.targetKey) pending.set(fingerprint, next);
+    if (++count % 32 === 0) await new Promise<void>(resolve => { setTimeout(resolve, 0); });
+  }
+  const exportable: RememberedLayout = { ...rest, pendingRoutes: pending };
+  return encodePortableLayout(exportable, sourcePage, wireStyle);
+}
+
+/** Reject unknown fields, duplicate JSON properties, non-v2 envelopes and invalid retained intent. */
 export function decodePortableLayout(raw: string): PortableLayoutDecode {
   if (typeof raw !== 'string' || encoder.encode(raw).byteLength > PORTABLE_LAYOUT_MAX_BYTES) return { ok: false, error: 'too-large' };
-  let value: unknown;
-  try { value = JSON.parse(raw) as unknown; } catch { return { ok: false, error: 'malformed' }; }
-  if (hasDuplicateProperties(raw)) return { ok: false, error: 'malformed' };
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return { ok: false, error: 'malformed' };
-  const root = value as Record<string, unknown>;
-  const rootFields = Object.hasOwn(root, 'sourcePage')
-    ? ['format', 'version', 'sourcePage', 'cards', ...(Object.hasOwn(root, 'camera') ? ['camera'] : [])]
-    : ['format', 'version', 'cards', ...(Object.hasOwn(root, 'camera') ? ['camera'] : [])];
-  if (!exactFields(root, rootFields) || root.format !== FORMAT) return { ok: false, error: 'malformed' };
-  if (root.version !== PORTABLE_LAYOUT_VERSION) return { ok: false, error: 'unsupported-version' };
-  if (root.sourcePage !== undefined && !isPathname(root.sourcePage)) return { ok: false, error: 'invalid-source' };
+  let v: unknown; try { v = JSON.parse(raw) as unknown; } catch { return { ok: false, error: 'malformed' }; }
+  if (dup(raw) || !record(v)) return { ok: false, error: 'malformed' };
+  const root = v;
+  if (root.version !== PORTABLE_LAYOUT_VERSION) return { ok: false, error: root.format === FORMAT ? 'unsupported-version' : 'malformed' };
+  const fields = ['format', 'version', 'cards', ...['sourcePage', 'camera', 'routes', 'sizes', 'representations', 'wireStyle'].filter(key => Object.hasOwn(root, key))];
+  if (root.format !== FORMAT || !exact(root, fields)) return { ok: false, error: 'malformed' };
+  if (root.sourcePage !== undefined && !pathname(root.sourcePage)) return { ok: false, error: 'invalid-source' };
   if (!Array.isArray(root.cards)) return { ok: false, error: 'malformed' };
   if (root.cards.length > PORTABLE_LAYOUT_MAX_CARDS) return { ok: false, error: 'too-many-cards' };
   const cards = new Map<string, SessionCardPosition>();
-  for (const item of root.cards) {
-    if (typeof item !== 'object' || item === null || Array.isArray(item)) return { ok: false, error: 'malformed' };
-    const row = item as Record<string, unknown>;
-    if (!exactFields(row, ['key', 'x', 'y', 'pinned'])) return { ok: false, error: 'malformed' };
-    if (!isRememberedKey(row.key)) return { ok: false, error: 'invalid-identity' };
-    if (cards.has(row.key)) return { ok: false, error: 'duplicate-identity' };
-    const position = decodeRememberedPosition({ x: row.x, y: row.y, pinned: row.pinned });
-    if (!position) return { ok: false, error: 'invalid-position' };
-    cards.set(row.key, position);
+  for (const rawRow of root.cards as unknown[]) { const row: unknown = rawRow; if (!record(row) || !exact(row, ['key', 'x', 'y', 'pinned'])) return { ok: false, error: 'malformed' };
+    if (!isRememberedKey(row.key)) return { ok: false, error: 'invalid-identity' }; if (cards.has(row.key)) return { ok: false, error: 'duplicate-identity' };
+    const p = decodeRememberedPosition({ x: row.x, y: row.y, pinned: row.pinned }); if (!p) return { ok: false, error: 'invalid-position' }; cards.set(row.key, p); }
+  let camera: SessionCamera | undefined; if (Object.hasOwn(root, 'camera')) { camera = decodeRememberedCamera(root.camera); if (!camera) return { ok: false, error: 'invalid-camera' }; }
+  const pendingRoutes = new Map<string, { ownerKey: string; targetKey: string; geometry: RememberedRouteGeometry }>();
+  if (root.routes !== undefined) { if (!Array.isArray(root.routes) || root.routes.length > REMEMBERED_MAP_LIMITS.routes) return { ok: false, error: 'invalid-preference' };
+    for (const routeValue of root.routes as unknown[]) { const rawRoute: unknown = routeValue; if (!record(rawRoute) || !exact(rawRoute, ['fingerprint', 'ownerKey', 'targetKey', 'geometry'])) return { ok: false, error: 'invalid-preference' };
+      const { fingerprint, ownerKey, targetKey } = rawRoute; const geometry = decodeRememberedRouteGeometry(rawRoute.geometry);
+      if (!isRouteFingerprint(fingerprint) || !isRememberedKey(ownerKey) || !isRememberedKey(targetKey) || !cards.has(ownerKey) || !cards.has(targetKey) || !geometry || pendingRoutes.has(fingerprint)) return { ok: false, error: 'invalid-preference' };
+      pendingRoutes.set(fingerprint, { ownerKey, targetKey, geometry }); } }
+  const sizes = new Map<string, RememberedSize>();
+  if (root.sizes !== undefined) { if (!Array.isArray(root.sizes) || root.sizes.length > REMEMBERED_MAP_LIMITS.sizes) return { ok: false, error: 'invalid-preference' };
+     for (const sizeValue of root.sizes as unknown[]) { const row: unknown = sizeValue; if (!record(row) || typeof row.key !== 'string' || !cards.has(row.key)) return { ok: false, error: 'invalid-preference' }; const size = decodeRememberedSize(row.key, Object.fromEntries(Object.entries(row).filter(([k]) => k !== 'key')));
+       if (!size || sizes.has(row.key)) return { ok: false, error: 'invalid-preference' }; sizes.set(row.key, size); } }
+  const wireStyle = root.wireStyle;
+  if (wireStyle !== undefined && !validStyle(wireStyle)) return { ok: false, error: 'invalid-preference' };
+  const pendingRepresentations = new Map<string, PendingRepresentation>();
+  if (Object.hasOwn(root, 'representations')) {
+    if (!record(root.representations)) return { ok: false, error: 'invalid-preference' };
+    const entries = Object.entries(root.representations);
+    if (entries.length > REMEMBERED_MAP_LIMITS.representations) return { ok: false, error: 'invalid-preference' };
+    let bytes = 0;
+    for (const [fingerprint, value] of entries) {
+      const row = decodePendingRepresentation(fingerprint, value);
+      if (!row || !cards.has(row.ownerKey) || !cards.has(row.targetKey)) return { ok: false, error: 'invalid-preference' };
+      bytes += rememberedBytes(fingerprint) + rememberedBytes(JSON.stringify(row));
+      if (bytes > REMEMBERED_MAP_LIMITS.representationBytes) return { ok: false, error: 'invalid-preference' };
+      pendingRepresentations.set(fingerprint, row);
+    }
   }
-  let camera: SessionCamera | undefined;
-  if (Object.hasOwn(root, 'camera')) {
-    camera = decodeRememberedCamera(root.camera);
-    if (!camera) return { ok: false, error: 'invalid-camera' };
-  }
-  return { ok: true, layout: { cards, ...(camera ? { camera } : {}) }, ...(root.sourcePage ? { sourcePage: root.sourcePage } : {}) };
+  return { ok: true, layout: { cards, ...(camera ? { camera } : {}), ...(pendingRoutes.size ? { pendingRoutes } : {}), ...(sizes.size ? { sizes } : {}),
+    ...(pendingRepresentations.size ? { pendingRepresentations } : {}) }, ...(root.sourcePage ? { sourcePage: root.sourcePage } : {}), ...(wireStyle === undefined ? {} : { wireStyle }) };
 }

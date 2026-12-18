@@ -10,6 +10,19 @@ export class TopologyLayer extends Konva.Layer {
     super({ name });
     // A native full draw already covers any pending scene-only invalidation.
     this.on('draw.selectionScene', () => this.cancelSceneFrame());
+    this.on('listeningChange.topologyHit', () => {
+      const stage = this.getStage();
+      if (stage && this.listening()) this.getHitCanvas().setSize(stage.width(), stage.height());
+    });
+  }
+
+  // The trace overlay never uses Konva colour picking. Avoid
+  // allocating viewport-sized hit surfaces until legacy picking is enabled.
+  override setSize(size: { width: number; height: number }): this {
+    if (this.listening()) return super.setSize(size);
+    this.getCanvas().setSize(size.width, size.height);
+    this._setSmoothEnabled();
+    return this;
   }
 
   batchDrawScene(): void {

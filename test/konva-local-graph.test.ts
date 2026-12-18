@@ -16,11 +16,9 @@ import {
 import { arrangeDisplayedLocalGraph, arrangeLocalGraph, closestFeasibleY, hasReadableLocalConnection, indexLocalGraphGeometry, localCardRectanglesOverlap, localGraphGeometryForPositions, localPortsForNode, placeInitialLocalGraph, placeLocalGraph, scoreLocalArrangement } from '../src/experiments/konva-canvas/local-placement';
 import { localCardId, projectLocalGraph } from '../src/experiments/konva-canvas/local-projection';
 import { LocalEnrichmentProjection } from '../src/experiments/konva-canvas/local-enrichment-projection';
-import { cardHeight, curvePoint, edgeCurve, edgeCurves, portPoint } from '../src/experiments/konva-canvas/fixture';
+import { cardHeight, portPoint } from '../src/experiments/konva-canvas/fixture';
 import { createRemoteEnrichmentReaders, startRemoteEnrichment } from '../src/experiments/konva-canvas/remote-enrichment';
 import { proposeSceneArrangementProgressive, type ArrangementSnapshot } from '../src/experiments/konva-canvas/layout-proposal';
-
-const retainedRoutingEnabled = (import.meta as ImportMeta & { env: { VITE_KONVA_ROUTING?: string } }).env.VITE_KONVA_ROUTING !== '0';
 
 function sample(): LocalSnapshot {
   return {
@@ -73,10 +71,9 @@ describe('local topology graph, layout, and renderer projection', () => {
     const namesByColumn = [...new Set(peers.map(node => placement.get(node.id)!.x))].sort((a, b) => a - b).map(x => peers
       .filter(node => placement.get(node.id)!.x === x).sort((a, b) => placement.get(a.id)!.y - placement.get(b.id)!.y).map(node => node.name));
     const expected = [0, 8, 16].map(start => actions.slice(start, start + 8).map(action => action.node));
-    // The legacy cubic bypass repair may move cards vertically, but it must
-    // not change their port-ordered subcolumn membership.
+    // Balanced subcolumns retain their contiguous port-ordered membership.
     expect(namesByColumn.map(names => new Set(names))).toEqual(expected.map(names => new Set(names)));
-    if (retainedRoutingEnabled) expect(namesByColumn).toEqual(expected);
+    expect(namesByColumn).toEqual(expected);
     const reversed = { ...graph, connections: new Map([...graph.connections].reverse()) };
     expect(placeLocalGraph(reversed, { ...viewport, layoutPolicy: 'automatic' })).toEqual(placement);
   });
@@ -100,16 +97,12 @@ describe('local topology graph, layout, and renderer projection', () => {
     const bounds = [...placement].map(([id, point]) => ({ ...point, height: geometry.heightsByNode.get(id)! }));
     const hubBounds = bounds.find(card => card.x === hub)!;
     const fan = bounds.filter(card => card.x !== hub);
-    // Legacy bypass repair can shift individual peers; centering uses the
-    // original packed fan span, starting at y=0 in this single component.
-    const top = retainedRoutingEnabled ? Math.min(...fan.map(card => card.y)) : 0;
-    const bottom = retainedRoutingEnabled ? Math.max(...fan.map(card => card.y + card.height)) : Math.max(
-      ...[...new Set(fan.map(card => card.x))].map(x => fan.filter(card => card.x === x).reduce((sum, card) => sum + card.height + rowGap, -rowGap))
-    );
+    const top = Math.min(...fan.map(card => card.y));
+    const bottom = Math.max(...fan.map(card => card.y + card.height));
     expect(hubBounds.y + hubBounds.height / 2).toBeCloseTo((top + bottom) / 2);
   });
 
-  it.each([6, 24, 100])('adaptively balances %i-peer stars with bounded contiguous columns', count => {
+  it.each([6, 24, 100, 145])('adaptively balances %i-peer stars with bounded contiguous columns', count => {
     const graph = buildLocalGraph({ locals: [{ name: 'Hub', readState: 'read', actions: Array.from({ length: count }, (_, index) => ({
       alias: `peer-${String(index).padStart(3, '0')}`, node: `Peer ${index}`, endpoint: 'Run'
     })) }] });
@@ -153,6 +146,24 @@ describe('local topology graph, layout, and renderer projection', () => {
     expect(currentChecks).toBeGreaterThan(2);
   });
 
+  it('scores the socket rows actually accepted by a resizing Arrange proposal', async () => {
+    const graph = buildLocalGraph({ locals: [{ name: 'Hub', readState: 'read', actions: Array.from({ length: 24 }, (_, index) => ({
+      alias: `send-${index}`, node: 'Sink', endpoint: 'Run'
+    })) }] });
+    const { nodes, edges } = projectLocalGraph(graph, undefined, undefined, 768);
+    const hub = nodes.find(node => node.name === 'Hub')!;
+    const snapshot: ArrangementSnapshot = { cards: nodes, pinned: new Set(), modes: new Map([[hub.id, 'expand']]),
+      inspectedPorts: new Map(), graph, reservations: [], viewportWidth: 1366, viewportHeight: 768, generation: 1, signature: 'resize' };
+    const proposal = await proposeSceneArrangementProgressive(snapshot, 'directional', new AbortController().signal);
+    expect(proposal?.sizes.has(hub.id)).toBe(true);
+    const accepted = new Map(nodes.map(card => {
+      const footprint = proposal!.sizes.get(card.id) ?? card.footprint!;
+      return [card.id, { ...card, ...proposal!.positions.get(card.id), footprint }];
+    }));
+    const ys = edges.flatMap(({ from, to }) => [from, to].map(socket => portPoint(accepted.get(socket.nodeId)!, socket.portId).y));
+    expect(proposal!.proposedQuality?.span).toEqual(Math.max(...ys) - Math.min(...ys));
+  });
+
   it.each([false, true])('balances the committed Directional 24-peer star and is a no-op on repeat (pinned: %s)', async pinHub => {
     const graph = buildLocalGraph({ locals: [{ name: 'Hub', readState: 'read', actions: Array.from({ length: 24 }, (_, index) => ({
       alias: `peer-${String(index).padStart(3, '0')}`, node: `Peer ${String(index).padStart(3, '0')}`, endpoint: 'Run'
@@ -168,6 +179,8 @@ describe('local topology graph, layout, and renderer projection', () => {
     const first = await run();
     const second = await run();
     expect(first).toBeDefined();
+    expect(first).toMatchObject({ currentQuality: { crossings: expect.any(Number), span: expect.any(Number) },
+      proposedQuality: { crossings: expect.any(Number), span: expect.any(Number) } });
     expect(second?.replay.after).toEqual(first?.replay.after);
     const span = (cards: { y: number; height: number }[]) => {
       return Math.max(...cards.map(card => card.y + card.height)) - Math.min(...cards.map(card => card.y));
@@ -259,11 +272,11 @@ describe('local topology graph, layout, and renderer projection', () => {
     expect(hasReadableLocalConnection(densePair, { width: 1366, height: 768 })).toBe(true);
     expect(hasReadableLocalConnection(densePair, { width: 960, height: 600 })).toBe(true);
     // Only the legacy 150-unit corridor fits at this width.
-    expect(hasReadableLocalConnection(densePair, { width: 250, height: 2000 })).toBe(!retainedRoutingEnabled);
+    expect(hasReadableLocalConnection(densePair, { width: 250, height: 2000 })).toBe(true);
     expect(hasReadableLocalConnection(buildLocalGraph({ locals: [{ name: 'Empty', readState: 'read' }] }), { width: 1366, height: 768 })).toBe(false);
   });
 
-  it.skipIf(!retainedRoutingEnabled)('uses bounded overflow socket rows and honors explicit column gaps', () => {
+  it('uses bounded overflow socket rows and honors explicit column gaps', () => {
     const actions = Array.from({ length: 20 }, (_, index) => ({ alias: `action-${String(index).padStart(2, '0')}`,
       node: 'Peer', endpoint: `endpoint-${String(index).padStart(2, '0')}` }));
     const graph = buildLocalGraph({ locals: [{ name: 'Owner', readState: 'read', actions }, { name: 'Peer', readState: 'read' }] });
@@ -290,7 +303,7 @@ describe('local topology graph, layout, and renderer projection', () => {
     const competingPeer = [...competing.nodes.values()].find(node => node.name === 'Target')!;
     const proposed = placeLocalGraph(competing, { viewportHeight: 768 });
     const demanded = proposed.get(competingPeer.id)!.x - proposed.get(source.id)!.x - 218;
-    expect(demanded).toBeGreaterThan(150);
+    expect(demanded).toBe(150); // Available physical lane capacity fits; don't blanket-widen the rank.
     const current = new Map([...proposed].map(([id, point]) => [id, point]));
     const arranged = arrangeLocalGraph(competing, current, new Set([source.id]), { viewportHeight: 768 });
     expect(arranged.get(competingPeer.id)!.x - current.get(source.id)!.x - 218).toBeGreaterThanOrEqual(demanded);
@@ -303,7 +316,7 @@ describe('local topology graph, layout, and renderer projection', () => {
     expect(repaired.get(competingPeer.id)).toEqual(proposed.get(competingPeer.id));
   });
 
-  it.skipIf(!retainedRoutingEnabled)('moves an auto peer past a pinned peer without moving either pin', () => {
+  it('moves an auto peer past a pinned peer without moving either pin', () => {
     const graph = buildLocalGraph({ locals: [{ name: 'A', readState: 'read', actions: [
       { alias: 'first', node: 'C', endpoint: 'Run' }, { alias: 'second', node: 'B', endpoint: 'Run' }
     ] }] });
@@ -318,7 +331,7 @@ describe('local topology graph, layout, and renderer projection', () => {
     expect(scoreLocalArrangement(graph, new Map([...current, ...arranged]), geometry).crossings).toBe(0);
   });
 
-  it.skipIf(!retainedRoutingEnabled)('settles the inverted three-card link order and keeps an eight-peer fan crossing-free', () => {
+  it('settles the inverted three-card link order and keeps an eight-peer fan crossing-free', () => {
     const three = buildLocalGraph({ locals: [
       { name: 'A source', readState: 'read', actions: [{ alias: 'first', node: 'B hub', endpoint: 'z-last' }] },
       { name: 'C source', readState: 'read', actions: [{ alias: 'second', node: 'B hub', endpoint: 'a-first' }] },
@@ -340,7 +353,7 @@ describe('local topology graph, layout, and renderer projection', () => {
     expect(scoreLocalArrangement(star, starPoints, starGeometry).crossings).toBe(0);
   });
 
-  it.skipIf(!retainedRoutingEnabled)('keeps the baseline crossing score when outer A/C cards are pinned around B', () => {
+  it('keeps direct-wire crossings stable when outer A/C cards are pinned around B', () => {
     const graph = buildLocalGraph({ locals: [
       { name: 'A source', readState: 'read', actions: [{ alias: 'first', node: 'B hub', endpoint: 'a-first' }] },
       { name: 'C source', readState: 'read', actions: [{ alias: 'second', node: 'B hub', endpoint: 'z-last' }] },
@@ -551,53 +564,6 @@ describe('local topology graph, layout, and renderer projection', () => {
     }
   });
 
-  function bypassGraph() {
-    const target = (...names: string[]) => names.map((node, index) => ({ alias: `to ${node} ${index}`, node, endpoint: 'Run' }));
-    return buildLocalGraph({ locals: [
-      { name: 'N1', readState: 'read', actions: target('N2', 'N8') },
-      { name: 'N2', readState: 'read', actions: target('N6') },
-      { name: 'N3', readState: 'read', actions: target('N4', 'N1', 'N6') },
-      { name: 'N5', readState: 'read', actions: target('N6') },
-      { name: 'N7', readState: 'read', actions: target('N0', 'N1', 'N5') },
-      ...['N0', 'N4', 'N6', 'N8'].map(name => ({ name, readState: 'read' as const }))
-    ] });
-  }
-
-  it.skipIf(retainedRoutingEnabled)('keeps the bypass layout settled when a second card is pinned in place after a fractional Arrange', () => {
-    const graph = bypassGraph();
-    const options = { viewportWidth: 1366, viewportHeight: 768 };
-    const current = placeLocalGraph(graph, options);
-    const nodeId = (name: string) => [...graph.nodes.values()].find(node => node.name === name)!.id;
-    const n7 = nodeId('N7');
-    const n6 = nodeId('N6');
-    current.set(n7, { x: 0.1, y: 0.2 });
-    const first = arrangeLocalGraph(graph, current, new Set([n7]), options);
-    const settled = new Map([...current, ...first]);
-    // N6 sorts before N7, so it now defines the translation back to the base layout.
-    const again = arrangeLocalGraph(graph, settled, new Set([n7, n6]), options);
-    expect(again.size).toBe(7);
-    expect(again.has(n6) || again.has(n7)).toBe(false);
-    for (const [id, point] of again) {
-      expect(Math.abs(point.x - settled.get(id)!.x)).toBeLessThanOrEqual(1e-9);
-      expect(Math.abs(point.y - settled.get(id)!.y)).toBeLessThanOrEqual(1e-9);
-    }
-  });
-
-  it.skipIf(retainedRoutingEnabled).each([{ x: 0, y: 0 }, { x: 10_000, y: 700 }])('keeps the preferred N1-N8 bypass layout unchanged with N2 pinned and offset $x,$y', (offset) => {
-    const graph = bypassGraph();
-    const ids = new Map([...graph.nodes.values()].map(node => [localCardId(node.id), node.id]));
-    const geometry = indexLocalGraphGeometry(graph);
-    const preferred = placeLocalGraph(graph, {}, { ...geometry, heightsByNode: new Map([...geometry.heightsByNode.keys()].map(id => [id, 112])) });
-    const current = new Map([...ids].map(([card, logical]) => {
-      const point = preferred.get(logical)!;
-      return [card, { x: point.x + offset.x, y: point.y + offset.y }];
-    }));
-    const n2 = localCardId([...graph.nodes.values()].find(({ name }) => name === 'N2')!.id);
-    const arranged = arrangeDisplayedLocalGraph(graph, current, new Set([n2]),
-      new Map([...current.keys()].map(id => [id, { width: 218, height: 112 }])), {});
-    expect(arranged).toEqual(new Map([...current].filter(([id]) => id !== n2)));
-  });
-
   it('keeps translated automatic cards inside world limits around a pin near the positive edge', () => {
     const graph = buildLocalGraph({ locals: [
       { name: 'Owner', readState: 'read', actions: [{ alias: 'next', node: 'Peer', endpoint: 'Run' }] },
@@ -646,7 +612,7 @@ describe('local topology graph, layout, and renderer projection', () => {
     }
   });
 
-  it('moves only an unrelated intermediate card out of all initial bypass paths', () => {
+  it('keeps direct placement positions and projects every configured event wire', () => {
     const graph = buildLocalGraph({ locals: [
       { name: 'Example 1', readState: 'read', events: [{ alias: 'Gate2Input1', node: 'Example 2', endpoint: 'LogLevel' }] },
       { name: 'Example Frontend', readState: 'read', events: [
@@ -660,94 +626,12 @@ describe('local topology graph, layout, and renderer projection', () => {
     const byName = (name: string) => [...graph.nodes.values()].find((node) => node.name === name)!;
     const point = (name: string) => positions.get(byName(name).id)!;
     expect(point('Example 1').x).toBe(368);
-    if (retainedRoutingEnabled) {
-      expect(point('Example 1').y).toBe(0);
-      expect(point('Example Frontend').y).toBe(0);
-    } else {
-      expect(point('Example 1').y).toBeCloseTo(12 - cardHeight(projection.nodes.find((node) => node.name === 'Example 1')!) / 2);
-    }
+    expect(point('Example 1').y).toBe(0);
+    expect(point('Example Frontend').y).toBe(0);
     expect(point('Example 2')).toEqual({ x: 0, y: 0 });
     expect(point('Example Frontend')).toEqual({ x: 736, y: 0 });
-    if (retainedRoutingEnabled) return;
-
-    const nodeById = new Map(projection.nodes.map((node) => [node.id, node]));
-    // Identify each subscription by its semantic owner/alias and referenced event.
-    const subscription = (owner: string, alias: string, endpoint: string) => projection.edges.find((edge) => {
-      const from = nodeById.get(edge.from.nodeId)!;
-      const to = nodeById.get(edge.to.nodeId)!;
-      return edge.ownerId === projection.nodes.find((node) => node.name === owner)!.id && from.name !== owner && to.name === owner &&
-        from.ports.some((port) => port.id === edge.from.portId && port.label === endpoint) &&
-        to.ports.some((port) => port.id === edge.to.portId && port.label === alias);
-    })!;
-    const upstream = subscription('Example 1', 'Gate2Input1', 'LogLevel');
-    const skip = subscription('Example Frontend', 'Preset', 'LogLevel');
-    const adjacent = subscription('Example Frontend', 'Switch', 'Gate1Output');
-    expect(skip.from).toMatchObject({ nodeId: projection.nodes.find((node) => node.name === 'Example 2')!.id });
-    expect(skip.to).toMatchObject({ nodeId: projection.nodes.find((node) => node.name === 'Example Frontend')!.id });
     expect(projection.edges).toHaveLength(3);
     expect(projection.edges.every((edge) => edge.bindingKind === 'event')).toBe(true);
-
-    const obstruction = projection.nodes.find((node) => node.name === 'Example 1')!;
-    const routed = edgeCurves(skip, nodeById);
-    for (const curve of edgeCurves(skip, nodeById)) for (let step = 1; step < 96; step += 1) {
-      const sample = curvePoint(curve, step / 96);
-      expect(sample.x < obstruction.x - 18 || sample.x > obstruction.x + obstruction.width + 18 ||
-        sample.y < obstruction.y - 18 || sample.y > obstruction.y + cardHeight(obstruction) + 18).toBe(true);
-    }
-    expect(edgeCurves(skip, nodeById)[0]?.start).toEqual(portPoint(nodeById.get(skip.from.nodeId)!, skip.from.portId));
-    expect(edgeCurves(skip, nodeById)[0]?.end).toEqual(portPoint(nodeById.get(skip.to.nodeId)!, skip.to.portId));
-    expect(edgeCurves(upstream, nodeById)[0]?.end).toEqual(portPoint(nodeById.get(upstream.to.nodeId)!, upstream.to.portId));
-    expect(routed).toEqual([edgeCurve(skip, nodeById)]);
-    expect(edgeCurves(upstream, nodeById)).toEqual([edgeCurve(upstream, nodeById)]);
-    expect(edgeCurves(adjacent, nodeById)).toEqual([edgeCurve(adjacent, nodeById)]);
-    expect(point('Example Frontend')).toEqual({ x: 736, y: 0 });
-  });
-
-  it.skipIf(retainedRoutingEnabled)('keeps intersecting bypass dependencies clear when an intermediate card is also a wire endpoint', () => {
-    const actions = (...bindings: [alias: string, node: string][]) =>
-      bindings.map(([alias, node]) => ({ alias, node, endpoint: `p${alias}` }));
-    const locals: LocalSnapshot['locals'] = [
-      { name: 'A', readState: 'read', actions: actions(['a12', 'F']) },
-      { name: 'B', readState: 'read', actions: actions(['a2', 'D'], ['a3', 'E'], ['a5', 'D']) },
-      { name: 'C', readState: 'read', actions: actions(['a11', 'F'], ['a14', 'D'], ['a16', 'G']) },
-      { name: 'D', readState: 'read' },
-      { name: 'E', readState: 'read', actions: actions(['a4', 'F']) },
-      { name: 'F', readState: 'read', actions: actions(['a8', 'G']) },
-      { name: 'G', readState: 'read' }
-    ];
-    const graph = buildLocalGraph({ locals });
-    const positions = placeLocalGraph(graph);
-    const { nodes, edges } = projectLocalGraph(graph, positions);
-    const nodeById = new Map(nodes.map((node) => [node.id, node]));
-    const a = nodes.find((node) => node.name === 'A')!;
-    const bypass = edges.find((edge) => nodeById.get(edge.from.nodeId)!.name === 'B' &&
-      nodeById.get(edge.to.nodeId)!.name === 'D' &&
-      nodeById.get(edge.from.nodeId)!.ports.some((port) => port.id === edge.from.portId && port.label === 'a2'))!;
-
-    // The old single pass moved A first, then moved D and swung this midpoint back inside A.
-    const midpoint = curvePoint(edgeCurve(bypass, nodeById), 0.5);
-    expect(midpoint.x).toBeGreaterThan(a.x);
-    expect(midpoint.x).toBeLessThan(a.x + a.width);
-    expect(midpoint.y < a.y || midpoint.y > a.y + cardHeight(a)).toBe(true);
-
-    const checked: string[] = [];
-    for (const edge of edges) {
-      const direct = edgeCurve(edge, nodeById);
-      const blockers = nodes.filter((node) => node.x > direct.start.x && node.x + node.width < direct.end.x);
-      if (!blockers.length) continue;
-      expect(edgeCurves(edge, nodeById)).toEqual([direct]);
-      const alias = nodeById.get(edge.from.nodeId)!.ports.find((port) => port.id === edge.from.portId)!.label;
-      checked.push(alias);
-      for (const card of blockers) {
-        const hit = Array.from({ length: 191 }, (_, index) => curvePoint(direct, (index + 1) / 192)).some((point) =>
-          point.x >= card.x - 18 && point.x <= card.x + card.width + 18 &&
-          point.y >= card.y - 18 && point.y <= card.y + cardHeight(card) + 18);
-        expect(hit, `${alias} crosses ${card.name}`).toBe(false);
-      }
-    }
-    expect(checked.sort()).toEqual(['a16', 'a2', 'a5']);
-    const reordered = [...locals].reverse().map((node) => node.actions ? { ...node, actions: [...node.actions].reverse() } : node);
-    expect(placeLocalGraph(buildLocalGraph({ locals: reordered }))).toEqual(positions);
   });
 
   it('preserves local nodes, emits correctly directed action and event wires, and shares targets', () => {
@@ -789,7 +673,7 @@ describe('local topology graph, layout, and renderer projection', () => {
       .toEqual([['Preset', 'out', 'right'], ['Preset', 'in', 'left']]);
   });
 
-  it('assigns stable lanes by destination row even when source and destination orders disagree', () => {
+  it('projects stable independent direct wires when source and destination orders disagree', () => {
     const owners: LocalSnapshot['locals'] = [
       { name: 'Owner', readState: 'read', actions: [
         { alias: 'Second', node: 'Peer', endpoint: 'Set A' },
@@ -809,40 +693,9 @@ describe('local topology graph, layout, and renderer projection', () => {
 
     expect(pair).toHaveLength(2);
     expect(new Set(pair.map((edge) => edge.id)).size).toBe(2);
-    expect(pair.map(({ laneIndex, laneCount }) => [laneIndex, laneCount])).toEqual([[1, 2], [0, 2]]);
     expect(portPoint(owner, pair[0]!.from.portId).y).toBeLessThan(portPoint(owner, pair[1]!.from.portId).y);
-    expect(portPoint(peer, pair[0]!.to.portId).y).toBeGreaterThan(portPoint(peer, pair[1]!.to.portId).y);
-    expect(reordered.edges.map(({ id, laneIndex, laneCount }) => [id, laneIndex, laneCount]))
-      .toEqual(first.edges.map(({ id, laneIndex, laneCount }) => [id, laneIndex, laneCount]));
-    const positions = new Map([[owner.id, { x: 300, y: 0 }], [peer.id, { x: 0, y: 0 }]]);
-    const nodeMap = new Map(first.nodes.map((node) => [node.id, node]));
-    const routeRails = pair.map((edge) => edgeCurves(edge, nodeMap, positions)
-      .filter((curve) => curve.start.y === curve.end.y && curve.start.x !== curve.end.x)
-      .sort((a, b) => Math.abs(b.end.x - b.start.x) - Math.abs(a.end.x - a.start.x))[0]!.start.y);
-    expect(Math.abs(routeRails[0]! - routeRails[1]!)).toBeCloseTo(12);
-  });
-
-  it('gives opposed multi-binding groups stable row ranks and reserves space for both bands', () => {
-    const owners: LocalSnapshot['locals'] = [{
-      name: 'A', readState: 'read',
-      actions: Array.from({ length: 4 }, (_, index) => ({ alias: `Action ${index}`, node: 'Z', endpoint: `Set ${index}` })),
-      events: Array.from({ length: 3 }, (_, index) => ({ alias: `Event ${index}`, node: 'Z', endpoint: `Changed ${index}` }))
-    }, { name: 'Z', readState: 'read' }];
-    const make = (reverse = false) => buildLocalGraph({ locals: (reverse ? [...owners].reverse() : owners).map((owner) => ({
-      ...owner,
-      ...(reverse && owner.actions ? { actions: [...owner.actions].reverse() } : {}),
-      ...(reverse && owner.events ? { events: [...owner.events].reverse() } : {})
-    })) });
-    const projection = projectLocalGraph(make());
-    const reordered = projectLocalGraph(make(true));
-    const laneAssignments = projection.edges.map(({ id, laneIndex, laneCount, oppositeLaneCount }) => [id, laneIndex, laneCount, oppositeLaneCount]);
-    expect(projection.edges).toHaveLength(7);
-    for (const source of projection.nodes) {
-      const group = projection.edges.filter((edge) => edge.from.nodeId === source.id);
-      expect(group.map((edge) => edge.laneIndex).sort((a, b) => a! - b!)).toEqual(group.map((_, index) => index));
-      expect(group.every((edge) => edge.laneCount === group.length && edge.oppositeLaneCount === 7 - group.length)).toBe(true);
-    }
-    expect(reordered.edges.map(({ id, laneIndex, laneCount, oppositeLaneCount }) => [id, laneIndex, laneCount, oppositeLaneCount])).toEqual(laneAssignments);
+    expect(reordered.edges.map(({ id, from, to }) => ({ id, from, to })))
+      .toEqual(first.edges.map(({ id, from, to }) => ({ id, from, to })));
   });
 
   it('produces order-independent placement and projection with collision-safe IDs', () => {

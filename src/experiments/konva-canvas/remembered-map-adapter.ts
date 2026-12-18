@@ -1,9 +1,9 @@
-import { REMEMBERED_MAP_LIMITS, rememberedBytes } from './remembered-map-model';
+import { REMEMBERED_MAP_LIMITS as limits, rememberedBytes, rememberedExtraTables, rememberedMapScope, scopeKeyFor } from './remembered-storage-schema';
 
-export const REMEMBERED_DB_NAME = 'nodel.topology-canvas.remembered';
-export const REMEMBERED_DB_VERSION = 1;
+export const REMEMBERED_DB_NAME = 'nodel.topology-canvas.remembered.v2';
+export const REMEMBERED_DB_VERSION = 2;
 export const REMEMBERED_DB_ROWS = 'rows';
-export const rememberedTables = ['layout', 'cards', 'assignments'] as const;
+export const rememberedTables = ['layout', 'cards', 'assignments', ...rememberedExtraTables] as const;
 export type RememberedTable = typeof rememberedTables[number];
 export type RememberedRawRows = ReadonlyMap<string, unknown> | null; // null = invalid or over budget
 export interface RememberedRawSnapshot {
@@ -11,13 +11,14 @@ export interface RememberedRawSnapshot {
   readonly tables: Readonly<Record<RememberedTable, RememberedRawRows>>;
 }
 export interface RememberedRawChange {
-  readonly meta: string;
+  readonly meta?: string; // absent = verify CAS without advancing the revision
   readonly expectedMeta: unknown;
   readonly rows: readonly (readonly [RememberedTable, string, string | null])[];
   readonly reset?: readonly RememberedTable[];
 }
 export interface RememberedGuard {
   readonly signal?: AbortSignal;
+  readonly receipt?: string;
   check(this: void): boolean;
 }
 export type RememberedWriteOutcome = 'committed' | 'conflict' | 'obsolete';
@@ -29,6 +30,7 @@ export interface RememberedAdapter {
 export interface RememberedRawLayout {
   readonly meta: unknown;
   readonly rows: RememberedRawRows;
+  readonly extras: Readonly<Pick<RememberedRawSnapshot['tables'], typeof rememberedExtraTables[number]>>;
 }
 
 interface ExistingLayoutReader {
@@ -36,14 +38,50 @@ interface ExistingLayoutReader {
 }
 
 const counts: Record<RememberedTable, number> = {
-  layout: REMEMBERED_MAP_LIMITS.layoutCards + 1, cards: REMEMBERED_MAP_LIMITS.observationCards,
-  assignments: REMEMBERED_MAP_LIMITS.assignments
+  layout: limits.layoutCards + 1, cards: limits.observationCards, assignments: limits.assignments,
+  routes: limits.routes, pendingRoutes: limits.routes, sizes: limits.sizes,
+  representations: limits.representations, pendingRepresentations: limits.representations
 };
-const byteLimit = (table: RememberedTable) => table === 'layout' ? REMEMBERED_MAP_LIMITS.layoutBytes : REMEMBERED_MAP_LIMITS.observationBytes;
+const byteLimit = (table: RememberedTable) => table === 'layout' ? limits.layoutBytes : table === 'sizes' ? limits.sizeBytes :
+  table === 'routes' || table === 'pendingRoutes' ? limits.routeBytes :
+    table === 'representations' || table === 'pendingRepresentations' ? limits.representationBytes : limits.observationBytes;
 const key = (scope: string, table: string, id = '') => [scope, table, id];
 const rowBytes = (id: string, raw: string) => rememberedBytes(id) + rememberedBytes(raw);
 export { rowBytes as rememberedRowBytes };
-const readBatch = 128;
+const readBatch = 256;
+// The assignment table can have many more pages than cards or positions.
+// Request it first so the continuation can be queued while the browser is
+// reading those other tables, still inside the same bounded snapshot.
+const snapshotReadOrder: readonly RememberedTable[] = ['assignments', ...rememberedTables.filter(table => table !== 'assignments')];
+
+/** Start just the bounded physical snapshot alongside module transfer. The
+ * store still owns decoding, revision checks and every subsequent read. */
+export function startRememberedRead(pathname: string) {
+  const db = createIndexedDbRememberedAdapter();
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  let key: string;
+  try { key = scopeKeyFor(rememberedMapScope(pathname)); }
+  catch { return undefined; } // The normal view-state read reports invalid scope.
+  let first: Promise<RememberedRawSnapshot> | undefined = db.read(key, controller.signal);
+  void first.catch(() => { /* Store receives the original rejection even if imports finish later. */ });
+  const adapter: RememberedAdapter = {
+    write: db.write.bind(db),
+    async read(scope, signal) {
+      const pending = first;
+      first = undefined;
+      if (!pending || scope !== key) {
+        if (pending) cancel();
+        return db.read(scope, signal);
+      }
+      if (signal?.aborted) cancel();
+      signal?.addEventListener('abort', cancel, { once: true });
+      try { return await pending; }
+      finally { signal?.removeEventListener('abort', cancel); }
+    }
+  };
+  return { adapter, cancel };
+}
 
 export class RememberedAdapterError extends Error {
   constructor(readonly code: 'unavailable' | 'blocked' | 'quota' | 'aborted') {
@@ -58,17 +96,21 @@ function fault(error: DOMException | null): RememberedAdapterError {
 /** One instance represents a browser profile's backing store; share it to test multiple clients. */
 export function createMemoryRememberedAdapter(): RememberedAdapter {
   const scopes = new Map<string, { meta: unknown; tables: Record<RememberedTable, Map<string, unknown>> }>();
-  const empty = () => ({ meta: undefined, tables: { layout: new Map(), cards: new Map(), assignments: new Map() } });
+  const empty = () => ({ meta: undefined, tables: Object.fromEntries(rememberedTables.map(table => [table, new Map<string, unknown>()])) as
+    Record<RememberedTable, Map<string, unknown>> });
   return {
     read(scope, signal) {
       if (signal?.aborted) return Promise.reject(new RememberedAdapterError('aborted'));
       const { meta, tables } = scopes.get(scope) ?? empty();
-      return Promise.resolve({ meta, tables: { layout: new Map(tables.layout), cards: new Map(tables.cards), assignments: new Map(tables.assignments) } });
+      const snapshot = empty().tables;
+      for (const table of rememberedTables) snapshot[table] = new Map(tables[table]);
+      return Promise.resolve({ meta, tables: snapshot });
     },
     write(scope, change, guard) {
       const data = scopes.get(scope) ?? empty();
       if (data.meta !== change.expectedMeta) return Promise.resolve('conflict');
       if (guard && (guard.signal?.aborted || !guard.check())) return Promise.resolve('obsolete');
+      if (change.meta === undefined) return Promise.resolve('committed');
       for (const table of change.reset ?? []) data.tables[table].clear();
       for (const [table, id, body] of change.rows) {
         if (body === null) data.tables[table].delete(id);
@@ -114,7 +156,7 @@ export function createIndexedDbRememberedAdapter({
         request.onupgradeneeded = (event) => {
           // A database may have disappeared after enumeration. Also handle browsers
           // without databases(): abort creation before anything can be committed.
-          if (done || existingOnly) { absent = event.oldVersion === 0; request.transaction?.abort(); }
+          if (done || existingOnly || event.oldVersion !== 0) { absent = event.oldVersion === 0; request.transaction?.abort(); }
           else request.result.createObjectStore(REMEMBERED_DB_ROWS);
         };
         request.onblocked = () => fail(new RememberedAdapterError('blocked'));
@@ -176,7 +218,7 @@ export function createIndexedDbRememberedAdapter({
 
   function readTables(db: IDBDatabase, scope: string, selected: readonly RememberedTable[], signal?: AbortSignal) {
     return transaction<RememberedRawSnapshot>(db, 'readonly', (rows, set) => {
-      const tables: Record<RememberedTable, RememberedRawRows> = { layout: null, cards: null, assignments: null };
+      const tables = Object.fromEntries(rememberedTables.map(table => [table, null])) as Record<RememberedTable, RememberedRawRows>;
       const snapshot: { meta: unknown; tables: typeof tables } = { meta: undefined, tables };
       set(snapshot);
       const meta = rows.get(key(scope, 'meta'));
@@ -194,11 +236,10 @@ export function createIndexedDbRememberedAdapter({
               const rowKey = keyAt(i);
               const id: unknown = Array.isArray(rowKey) && rowKey.length === 3 ? rowKey[2] : undefined;
               const body = valueAt(i);
-              if (typeof id !== 'string' || typeof body !== 'string' || id.length > REMEMBERED_MAP_LIMITS.rowBytes ||
-                body.length > REMEMBERED_MAP_LIMITS.rowBytes) return;
+              if (typeof id !== 'string' || typeof body !== 'string' || id.length > limits.rowBytes || body.length > limits.rowBytes) return;
               const cost = rowBytes(id, body);
               bytes += cost;
-              if (cost > REMEMBERED_MAP_LIMITS.rowBytes || bytes > byteLimit(table)) return;
+              if (cost > limits.rowBytes || bytes > byteLimit(table)) return;
               collected.set(id, body);
             }
             if (length < limit) tables[table] = collected;
@@ -231,37 +272,57 @@ export function createIndexedDbRememberedAdapter({
   return {
     async read(scope, signal) {
       const db = await open(signal);
-      try { return await readTables(db, scope, rememberedTables, signal); }
+      try { return await readTables(db, scope, snapshotReadOrder, signal); }
       finally { db.close(); }
     },
     async readExistingLayout(scope, signal) {
       const db = await open(signal, true);
       if (!db) return undefined;
       try {
-        const { meta, tables } = await readTables(db, scope, ['layout'], signal);
-        return { meta, rows: tables.layout };
+        const { meta, tables } = await readTables(db, scope, ['layout', ...rememberedExtraTables], signal);
+        return { meta, rows: tables.layout, extras: tables };
       } finally { db.close(); }
     },
     async write(scope, change, guard) {
       const db = await open(guard?.signal);
+      let revoked = false;
       try {
-        return await transaction<RememberedWriteOutcome>(db, 'readwrite', (rows, set, fail) => {
-          const request = rows.get(key(scope, 'meta'));
+        return await transaction<RememberedWriteOutcome>(db, change.meta === undefined ? 'readonly' : 'readwrite', (rows, set, fail) => {
+          const metaKey = key(scope, 'meta');
+          const owns = () => !guard || (!guard.signal?.aborted && guard.check());
+          const request = rows.get(metaKey);
           request.onsuccess = () => {
             try {
-              if (guard && (guard.signal?.aborted || !guard.check())) { set('obsolete'); return; }
+              if (!owns()) { set('obsolete'); return; }
               if (request.result !== change.expectedMeta) { set('conflict'); return; }
-              for (const table of change.reset ?? []) rows.delete(range(scope, table));
-              for (const [table, id, body] of change.rows) {
-                const rowKey = key(scope, table, id);
-                if (body === null) rows.delete(rowKey);
-                else rows.put(body, rowKey);
+              if (change.meta !== undefined) {
+                for (const table of change.reset ?? []) rows.delete(range(scope, table));
+                for (const [table, id, body] of change.rows) {
+                  const rowKey = key(scope, table, id);
+                  if (body === null) rows.delete(rowKey);
+                  else rows.put(body, rowKey);
+                }
+                rows.put(change.meta, metaKey);
               }
-              rows.put(change.meta, key(scope, 'meta'));
-              set('committed');
+              if (!guard) { set('committed'); return; }
+              // Keep the transaction abortable until all prior requests and
+              // their callbacks have run. Checking in oncomplete is too late:
+              // IndexedDB has already committed by then.
+              const fence = rows.get(metaKey);
+              fence.onsuccess = () => {
+                try {
+                  if (!owns()) { rows.transaction.abort(); revoked = true; return; }
+                  // Linearize authorization and commit in this same event.
+                  rows.transaction.commit?.();
+                  set('committed');
+                } catch (error) { fail(error); }
+              };
             } catch (error) { fail(error); }
           };
         }, guard?.signal);
+      } catch (error) {
+        if (revoked) return 'obsolete';
+        throw error;
       } finally { db.close(); }
     }
   };

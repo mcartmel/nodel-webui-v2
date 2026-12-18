@@ -1,5 +1,5 @@
 import type { FixtureEdge, FixtureNode, FixturePort, PortSide } from './fixture';
-import type { OverflowDirection, TakeoffRole } from './card-footprint';
+import { MAX_PHYSICAL_PORT_ROWS, type CustomFootprintRequest, type FootprintMode, type OverflowDirection, type TakeoffRole } from './card-footprint';
 
 export const BINDINGS_PER_PAGE = 8;
 
@@ -28,6 +28,8 @@ export interface ChooserContext extends OverflowScope {
   overlap?: ReadonlyMap<string, string>;
   binding?: Pick<BindingChoice, 'id' | 'identity'>;
 }
+/** Renderer callback contract for the shared inspector/grip resize command. */
+export type FootprintResizeRequest = { readonly mode: Exclude<FootprintMode, 'custom'> } | CustomFootprintRequest;
 
 /** Evidence and route ink may change without changing the binding's identity. */
 export function bindingIdentity(edge: FixtureEdge): string {
@@ -111,7 +113,9 @@ interface ChooserModel {
   overflowRoles?: Readonly<Record<TakeoffRole, number>>;
   canExpand: boolean;
   canCompact: boolean;
-  footprintMode?: 'auto' | 'compact' | 'expand';
+  footprintMode?: FootprintMode;
+  footprintRows?: number;
+  fittedRows?: number;
   footprintConstraint?: string;
   savedMap?: { canRemove: boolean; detail: string };
 }
@@ -120,9 +124,13 @@ interface ChooserActions {
   read(context: ChooserContext, temporary: boolean): ChooserModel | undefined;
   select(context: ChooserContext, choice: BindingChoice, temporary: boolean): boolean;
   isTraced(binding: Pick<BindingChoice, 'id' | 'identity'>): boolean;
+  connection?(choice: BindingChoice): { detail: string; source?: () => void; destination?: () => void; toggle?: { label: string; active: boolean; run: () => void } } | undefined;
+  closeExact?(binding: NonNullable<ChooserContext['binding']>): void;
   /** All validated overlap choices, not just the rendered page; undefined releases the preview. */
   previewOverlap?(choices: readonly BindingChoice[] | undefined): void;
   resize(context: ChooserContext, mode: 'auto' | 'expand' | 'compact'): string;
+  /** Implemented by renderers adopting strict Custom row sizing. */
+  resizeFootprint?(context: ChooserContext, request: FootprintResizeRequest): string;
   restoreFocus(previous: HTMLElement | undefined): void;
   forget?(context: ChooserContext): void;
 }
@@ -147,6 +155,12 @@ export class BindingChooser {
   private readonly status = document.createElement('p');
   private readonly list = document.createElement('ol');
   private readonly detail = document.createElement('p');
+  private readonly connectionDetail = document.createElement('p');
+  private readonly connectionActions = document.createElement('div');
+  private readonly source = this.button('Go to source', () => this.connection?.source?.());
+  private readonly destination = this.button('Go to destination', () => this.connection?.destination?.());
+  private readonly toggle = this.button('', () => this.connection?.toggle?.run());
+  private connection: ReturnType<NonNullable<ChooserActions['connection']>>;
   private readonly back = this.button('Back to all bindings', () => {
     if (this.context?.binding) this.inspect({ nodeId: this.context.nodeId }, true);
     else if (this.context) {
@@ -170,9 +184,14 @@ export class BindingChooser {
   private readonly constraint = document.createElement('p');
   private readonly previous = this.button('Previous page', () => this.turn(-1));
   private readonly next = this.button('Next page', () => this.turn(1));
-  private readonly expand = this.button('Expand ports', () => this.resize('expand'));
-  private readonly compact = this.button('Compact ports', () => this.resize('compact'));
-  private readonly automatic = this.button('Auto ports', () => this.resize('auto'));
+  private readonly expand = this.button('Fit all ports', () => this.resize('expand'));
+  private readonly compact = this.button('Compact', () => this.resize('compact'));
+  private readonly automatic = this.button('Auto', () => this.resize('auto'));
+  private readonly custom = this.button('Custom', () => this.applyCustom());
+  private readonly customRows = document.createElement('input');
+  private readonly customRowsLabel = document.createElement('label');
+  private readonly customMinus = this.button('−', () => this.stepCustom(-1));
+  private readonly customPlus = this.button('+', () => this.stepCustom(1));
   private readonly dismissButton = this.button('Close', () => this.dismiss());
   private readonly savedDetail = document.createElement('p');
   private readonly remove = this.button('Remove from saved map', () => { if (this.context) this.actions.forget?.(this.context); });
@@ -214,10 +233,25 @@ export class BindingChooser {
     const actionsRow = document.createElement('div');
     actionsRow.className = 'canvas-binding-actions';
     this.savedDetail.hidden = this.remove.hidden = true;
-    actionsRow.append(this.automatic, this.expand, this.compact, this.remove);
+    this.customRows.type = 'number';
+    this.customRows.min = '0';
+    this.customRows.max = String(MAX_PHYSICAL_PORT_ROWS);
+    this.customRows.step = '1';
+    this.customRows.inputMode = 'numeric';
+    this.customRows.setAttribute('aria-label', 'Custom physical port rows');
+    this.customRowsLabel.textContent = 'Rows';
+    this.customRowsLabel.append(this.customRows);
+    this.customRows.addEventListener('keydown', event => {
+      if (event.key === 'Enter') { event.preventDefault(); this.applyCustom(); }
+    });
+    actionsRow.append(this.automatic, this.compact, this.expand, this.custom, this.customMinus, this.customRowsLabel, this.customPlus, this.remove);
     this.detail.className = 'canvas-binding-detail';
     this.detail.setAttribute('aria-live', 'polite');
-    this.panel.append(header, this.nodeName, this.status, this.savedDetail, this.detail, this.back, this.scopes, this.list, this.pagination, this.feedback, this.constraint, actionsRow);
+    this.connectionDetail.setAttribute('aria-live', 'polite');
+    this.connectionActions.className = 'canvas-binding-actions';
+    this.connectionActions.append(this.source, this.destination, this.toggle);
+    this.panel.append(header, this.nodeName, this.status, this.savedDetail, this.detail, this.connectionDetail, this.connectionActions,
+      this.back, this.scopes, this.list, this.pagination, this.feedback, this.constraint, actionsRow);
     this.panel.addEventListener('keydown', this.keyDown);
     this.panel.addEventListener('focusin', event => {
       const target = event.target;
@@ -238,8 +272,11 @@ export class BindingChooser {
 
   get open(): boolean { return this.context !== undefined; }
   get inspecting(): boolean { return this.open && !this.temporary || this.suspended !== undefined; }
-
   inspect(context: ChooserContext, focus = false): void {
+    // Replacing the list with exact details can remove the focused binding
+    // row. Capture its owner before rendering, not the resulting body focus.
+    const active = document.activeElement;
+    const opener = focus && active instanceof HTMLElement && active !== document.body && !this.panel.contains(active) ? active : undefined;
     if (this.temporary) this.dismiss(false);
     const current = this.context;
     if (current?.nodeId === context.nodeId && current.binding?.id === context.binding?.id &&
@@ -247,8 +284,7 @@ export class BindingChooser {
       this.refresh();
     } else this.show(context);
     if (focus && this.open) {
-      const active = document.activeElement;
-      if (active instanceof HTMLElement && !this.panel.contains(active)) this.returnFocus = active;
+      if (opener) this.returnFocus = opener;
       this.heading.focus({ preventScroll: true });
     }
   }
@@ -264,6 +300,7 @@ export class BindingChooser {
   }
 
   private show(context: ChooserContext): void {
+    if (this.context?.binding && !this.temporary) this.actions.closeExact?.(this.context.binding);
     this.context = context;
     this.page = 0;
     this.selected = undefined;
@@ -296,6 +333,19 @@ export class BindingChooser {
     this.back.hidden = !detail;
     const description = detail ? `${detail.accessibleName}${detail.alias === undefined ? '' : ` · Alias: ${detail.alias}`}${detail.ownerName ? ` · Owner: ${detail.ownerName}` : ''}${detail.historical ? '' : detail.kind ? ' · Current' : ' · Synthetic connection'}` : '';
     if (this.detail.textContent !== description) this.detail.textContent = description;
+    this.connection = detail ? this.actions.connection?.(detail) : undefined;
+    const connectionText = this.connection?.detail ?? '';
+    if (this.connectionDetail.textContent !== connectionText) this.connectionDetail.textContent = connectionText;
+    this.connectionDetail.hidden = !connectionText;
+    this.source.hidden = !this.connection?.source;
+    this.destination.hidden = !this.connection?.destination;
+    this.toggle.hidden = !this.connection?.toggle;
+    if (this.connection?.toggle) {
+      this.toggle.textContent = this.connection.toggle.label;
+      this.toggle.setAttribute('aria-pressed', String(this.connection.toggle.active));
+    }
+    this.connectionActions.hidden = this.source.hidden && this.destination.hidden && this.toggle.hidden;
+    if ([this.source, this.destination, this.toggle].some(button => button.hidden && button === document.activeElement)) this.heading.focus({ preventScroll: true });
     const { side, direction, role } = this.context;
     const scope = this.context.overlap ? 'overlapping wire targets' : side ? `${side} overflow${direction ? ` ${direction}` : ''}${role ? ` · ${role === 'alias' ? 'remote aliases' : 'local endpoints'}` : ''}` : 'ports and bindings';
     this.nodeName.textContent = name;
@@ -354,6 +404,7 @@ export class BindingChooser {
           const temporary = this.temporary;
           const selectionContext = this.context;
           const suspended = this.suspended;
+          const hadPanelFocus = this.panel.contains(document.activeElement);
           this.selecting = true;
           let selected: boolean;
           try { selected = this.actions.select(selectionContext, choice, temporary); }
@@ -368,7 +419,7 @@ export class BindingChooser {
             this.selected = choice;
             this.refresh(false);
             this.lastFocusedBinding = undefined;
-            if (this.panel.contains(document.activeElement) && this.open) this.heading.focus({ preventScroll: true });
+            if (hadPanelFocus && this.open) this.heading.focus({ preventScroll: true });
           } else if (temporary) {
             // A trace update may synchronously reconcile bindings. Preserve
             // the temporary transaction's snapshot until it is committed.
@@ -376,12 +427,8 @@ export class BindingChooser {
             this.suspended = suspended;
             this.temporary = true;
             this.restoreInspection(true, choice);
-          }
-          else {
-            this.selected = choice;
-            // Revealing a filtered port may move it out of the overflow scope.
-            if (this.context.side) this.context = { nodeId: this.context.nodeId };
-            this.refresh();
+          } else {
+            this.inspect({ nodeId: choice.ownerId ?? selectionContext.nodeId, binding: choice }, true);
           }
         });
         button.dataset.bindingId = choice.id;
@@ -446,16 +493,21 @@ export class BindingChooser {
     this.next.disabled = this.page + 1 >= this.pageCount;
     const pageLabel = `Page ${this.page + 1} of ${this.pageCount}`;
     if (this.pageCount && this.pageText.textContent !== pageLabel) this.pageText.textContent = pageLabel;
-    this.automatic.hidden = model.footprintMode === undefined;
+    this.automatic.hidden = this.custom.hidden = this.customRowsLabel.hidden = this.customMinus.hidden = this.customPlus.hidden = model.footprintMode === undefined;
     this.expand.hidden = model.footprintMode === undefined && !canExpand;
     this.compact.hidden = model.footprintMode === undefined && !canCompact;
-    for (const [button, mode] of [[this.automatic, 'auto'], [this.expand, 'expand'], [this.compact, 'compact']] as const) {
+    for (const [button, mode] of [[this.automatic, 'auto'], [this.expand, 'expand'], [this.compact, 'compact'], [this.custom, 'custom']] as const) {
       if (model.footprintMode) button.setAttribute('aria-pressed', String(model.footprintMode === mode));
       else button.removeAttribute('aria-pressed');
     }
+    if (model.footprintRows !== undefined && this.customRows !== document.activeElement) this.customRows.value = String(model.footprintRows);
+    this.customRows.max = String(MAX_PHYSICAL_PORT_ROWS);
     this.automatic.disabled = model.footprintMode === 'auto';
-    this.constraint.hidden = !model.footprintConstraint;
-    if (this.constraint.textContent !== (model.footprintConstraint ?? '')) this.constraint.textContent = model.footprintConstraint ?? '';
+    const sizingDetail = model.footprintRows === undefined || model.fittedRows === undefined ? ''
+      : `Requested ${model.footprintRows} rows; fitted ${model.fittedRows}. Empty rows are reserved space; hidden ports remain available in overflow.`;
+    const constraint = [model.footprintConstraint, sizingDetail].filter(Boolean).join(' ');
+    this.constraint.hidden = !constraint;
+    if (this.constraint.textContent !== constraint) this.constraint.textContent = constraint;
     if (focused && !active?.isConnected) {
       (this.bindingButton(focused) ?? this.heading).focus({ preventScroll: true });
     } else if ((active === this.expand && this.expand.hidden) || (active === this.compact && this.compact.hidden) || (active === this.automatic && this.automatic.disabled)) {
@@ -499,7 +551,7 @@ export class BindingChooser {
 
   close(restore = true): void {
     if (!this.context) return;
-    const overlap = this.context.overlap;
+    const { overlap, binding } = this.context;
     const focused = this.panel.contains(document.activeElement);
     const returnFocus = this.returnFocus;
     this.context = undefined;
@@ -509,6 +561,7 @@ export class BindingChooser {
     this.lastFocusedBinding = undefined;
     this.panel.hidden = true;
     if (overlap) this.actions.previewOverlap?.(undefined);
+    if (binding) this.actions.closeExact?.(binding);
     if (restore && focused) this.actions.restoreFocus(returnFocus);
   }
 
@@ -524,6 +577,9 @@ export class BindingChooser {
   };
 
   private readonly keyDown = (event: KeyboardEvent) => {
+    // Let browser-native spinbutton arrow handling update the requested row
+    // count; the inspector's list navigation only applies outside form fields.
+    if (event.target instanceof HTMLSelectElement || event.target instanceof HTMLInputElement && event.target.type === 'number') return;
     if (event.key === 'PageDown' || event.key === 'PageUp') {
       event.preventDefault();
       this.turn(event.key === 'PageDown' ? 1 : -1);
@@ -553,7 +609,28 @@ export class BindingChooser {
 
   private resize(mode: 'auto' | 'expand' | 'compact'): void {
     if (!this.context) return;
-    this.feedback.textContent = this.actions.resize(this.context, mode);
+    this.feedback.textContent = this.actions.resizeFootprint?.(this.context, { mode }) ?? this.actions.resize(this.context, mode);
+    this.refresh();
+  }
+
+  private stepCustom(delta: number): void {
+    const parsed = Number(this.customRows.value);
+    const current = Number.isSafeInteger(parsed) ? parsed : 0;
+    this.customRows.value = String(Math.max(0, Math.min(MAX_PHYSICAL_PORT_ROWS, current + delta)));
+    this.applyCustom();
+  }
+
+  private applyCustom(): void {
+    if (!this.context) return;
+    const rows = this.customRows.valueAsNumber;
+    if (!Number.isSafeInteger(rows) || rows < 0 || rows > MAX_PHYSICAL_PORT_ROWS) {
+      this.feedback.textContent = `Enter a whole number from 0 to ${MAX_PHYSICAL_PORT_ROWS}.`;
+      this.customRows.focus();
+      return;
+    }
+    this.feedback.textContent = this.actions.resizeFootprint
+      ? this.actions.resizeFootprint(this.context, { mode: 'custom', rows })
+      : 'Custom sizing is not available in this renderer.';
     this.refresh();
   }
 }

@@ -63,7 +63,7 @@ async function installFixture(page: Page): Promise<void> {
     };
     window.portableLayoutHarness = {
       payload: JSON.stringify({
-        format: 'nodel-topology-layout', version: 1, sourcePage: '/different.html',
+        format: 'nodel-topology-layout', version: 2, sourcePage: '/different.html',
         cards: [
           { key: 'simple:alpha', x: 0, y: 0, pinned: true },
           { key: 'simple:pending', x: 80, y: 90, pinned: false }
@@ -116,6 +116,7 @@ test('portable backup binding has accessible preview, hidden styling, safe merge
   const exportPromise = page.waitForEvent('download');
   await exportButton.click();
   const saved = await readDownload(await exportPromise);
+  expect(saved.version).toBe(2);
   expect(saved.cards).toEqual([{ key: 'simple:recovered', x: 31, y: 42, pinned: true }]);
   expect(saved.wires).toBeUndefined();
 
@@ -124,6 +125,10 @@ test('portable backup binding has accessible preview, hidden styling, safe merge
   expect(await preview.evaluate((element) => getComputedStyle(element).display)).toBe('none');
   const fileInput = page.getByLabel('Import layout file');
   const payload = await page.evaluate(() => window.portableLayoutHarness.payload);
+  const unsupported = JSON.stringify({ ...JSON.parse(payload) as object, version: 1 });
+  await fileInput.setInputFiles({ name: 'legacy.json', mimeType: 'application/json', buffer: Buffer.from(unsupported) });
+  await expect(page.getByRole('status')).toContainText('Import rejected: unsupported version.');
+  await expect(preview).toBeHidden();
   await fileInput.setInputFiles({ name: 'layout.json', mimeType: 'application/json', buffer: Buffer.from(payload) });
   await expect(preview).toBeVisible();
   expect(await preview.evaluate((element) => getComputedStyle(element).display)).toBe('grid');
@@ -193,4 +198,27 @@ test('Cancel during delayed export-before-apply suppresses stale download but pe
   const fresh = await readDownload(await freshDownload);
   expect(fresh.cards).toEqual([{ key: 'simple:recovered', x: 31, y: 42, pinned: true }]);
   expect(staleDownloads).toBe(0);
+});
+
+test('large v2 file preview remains cancellable on 4× throttled Chromium', async ({ page, context }) => {
+  await installFixture(page);
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
+  const point = (x: number, y: number) => ({ x, y });
+  const cards = Array.from({ length: 4096 }, (_, i) => ({ key: `simple:workstation${i.toString(16).padStart(4, '0')}${'x'.repeat(420)}`, x: i, y: i, pinned: false }));
+  const geometry = { version: 1, family: 'corridor', source: { side: 'right', point: point(0, 0) }, target: { side: 'left', point: point(100, 0) },
+    sourceLead: point(10, 0), targetLead: point(90, 0), bends: [] };
+  const routes = Array.from({ length: 10_000 }, (_, i) => ({ fingerprint: `sha256:${i.toString(16).padStart(64, '0')}`,
+    ownerKey: cards[i % cards.length]!.key, targetKey: cards[(i + 1) % cards.length]!.key, geometry }));
+  const buffer = Buffer.from(JSON.stringify({ format: 'nodel-topology-layout', version: 2, cards, routes }));
+  await page.getByText('Layout backup', { exact: true }).click();
+  const start = performance.now();
+  await page.getByLabel('Import layout file').setInputFiles({ name: 'large-layout.json', mimeType: 'application/json', buffer });
+  const preview = page.getByRole('region', { name: 'Layout merge preview' });
+  await expect(preview).toContainText('Legacy connection hints are kept for backup only (10000 route hints, 0 representation hints).', { timeout: 18000 });
+  const elapsed = Math.round(performance.now() - start);
+  await page.getByRole('button', { name: 'Cancel import' }).click();
+  await expect(preview).toBeHidden();
+  expect(await page.evaluate(() => window.portableLayoutHarness.mergeCalls)).toBeUndefined();
+  test.info().annotations.push({ type: '4× CPU', description: `${buffer.byteLength} bytes; ${elapsed} ms file selection to merge preview` });
 });

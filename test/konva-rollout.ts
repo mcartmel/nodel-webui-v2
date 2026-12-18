@@ -61,9 +61,10 @@ export function verifyRollout(bounded: Bounded, remembered: Remembered) {
     Object.values(gate.checks).every(value => value === true) && warm.length === 9 && warm.every(r => hydratedWithin20s(r.dataHydration?.atMs));
   const samples = warm.filter(r => /^warm-node-plus-wire-r[1-5]$/.test(r.run));
   const times = samples.flatMap(({ styleToRedraw: s }) => {
-    if (!s?.actualStyle || !s.wireLayerDrawSceneObserved || !s.idleWindowDisjoint || !s.before?.ready || !s.after?.ready ||
-        s.before.style !== 'routed' || s.after.style !== 'curved' || !(s.after.revision > s.before.revision) ||
-        !(s.after.lastRouteDrawAtMs >= s.drawAt) || !Number.isFinite(s.styleSelectionStartMs) || !Number.isFinite(s.drawAt) ||
+    if (s?.actualStyle !== true || s.wireLayerDrawSceneObserved !== true || s.idleWindowDisjoint !== true ||
+        s.before?.ready !== true || s.after?.ready !== true || s.before.style !== 'straight' || s.after.style !== 'curved' ||
+        !Number.isInteger(s.before.revision) || !Number.isInteger(s.after.revision) || s.after.revision <= s.before.revision ||
+        !Number.isFinite(s.after.lastRouteDrawAtMs) || s.after.lastRouteDrawAtMs < s.drawAt || !Number.isFinite(s.styleSelectionStartMs) || !Number.isFinite(s.drawAt) ||
         !Number.isFinite(s.latencyMs) || s.latencyMs < 0 || Math.abs(s.drawAt - s.styleSelectionStartMs - s.latencyMs) > .001) return [];
     return [s.latencyMs];
   });

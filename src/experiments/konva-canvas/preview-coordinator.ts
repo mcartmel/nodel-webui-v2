@@ -5,7 +5,8 @@ import {
 import { assertLocalInventoryMembership, readLocalInventory, type LocalSnapshot } from './local-snapshot';
 import { startRemoteEnrichment, type RemoteEnrichmentBatch } from './remote-enrichment';
 import { ownerFromName } from './enrichment-transport';
-import type { SessionCamera, SessionCardPosition } from './session-layout';
+import type { RememberedLayout } from './remembered-map-model';
+import type { SessionCardPosition } from './session-layout';
 import { RememberedScanEvidence, startRememberedScanStream } from './remembered-map-evidence';
 
 type LiveRelease = 'show-now' | 'deadline' | 'priority-settled' | 'local-connected';
@@ -40,10 +41,7 @@ export interface PreviewObservations {
 
 export interface PreviewCache {
   readonly observations?: PreviewObservations;
-  readonly layout?: {
-    readonly cards: ReadonlyMap<string, SessionCardPosition>;
-    readonly camera?: SessionCamera;
-  };
+  readonly layout?: RememberedLayout;
 }
 
 type PreviewOptions = Pick<SchedulerOptions, 'limiter' | 'timing' | 'readers' | 'measure' | 'readLocalInventory'>;

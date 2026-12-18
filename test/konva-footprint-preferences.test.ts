@@ -27,6 +27,14 @@ describe('footprint preferences', () => {
     expect(new FootprintPreferences(storage).get('logical identity')).toBe('auto');
   });
 
+  it('round-trips strict Custom integer requests and rejects invalid values from store or caller', () => {
+    const storage = new MemoryStorage() as unknown as Storage;
+    const preferences = new FootprintPreferences(storage);
+    preferences.set('custom card', 'custom', undefined, 24);
+    expect(new FootprintPreferences(storage).preference('custom card')).toEqual({ mode: 'custom', rows: 24 });
+    expect(() => preferences.set('bad', 'custom', undefined, 1.5)).toThrow(RangeError);
+  });
+
   it('uses opaque Java-code-unit identities and falls back to memory on storage failure', () => {
     const storage = { getItem() { throw new Error('denied'); }, setItem() { throw new Error('denied'); } } as unknown as Storage;
     const preferences = new FootprintPreferences(storage);

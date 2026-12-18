@@ -3,34 +3,39 @@ import {
   type RememberedGuard, type RememberedRawRows, type RememberedRawSnapshot, type RememberedTable
 } from './remembered-map-adapter';
 import {
-  assignmentKey, decodeLegacyRememberedLayout, decodeRememberedAssignment, decodeRememberedCamera, decodeRememberedCard,
-  decodeRememberedPosition, isRecord, isRememberedKey, rememberedMapScope, REMEMBERED_MAP_LIMITS as limits,
-  type RememberedAssignment, type RememberedCard, type RememberedLayout, type RememberedMapScope
+  assignmentKey, decodeRememberedAssignment, decodeRememberedCamera, decodeRememberedCard,
+  decodeRememberedPosition, isRecord, isRememberedKey, rememberedMapScope, rememberedExtraDecoders,
+  rememberedExtraKeys, rememberedExtraTables, rememberedLayoutDelta, isRememberedReceipt, representationFingerprint, routeFingerprintInput,
+  sameRememberedRow, REMEMBERED_MAP_LIMITS as limits,
+  type RememberedAssignment, type RememberedCard, type RememberedLayout, type RememberedLayoutDelta, type RememberedMapScope,
+  type RememberedRoutePreference, type PendingRoutePreference, type RememberedSize, type RememberedRepresentation, type PendingRepresentation
 } from './remembered-map-model';
 import type { PreviewCache, PreviewObservations } from './preview-coordinator';
 import type { SessionCamera, SessionCardPosition } from './session-layout';
+import { scopeKeyFor } from './remembered-storage-schema';
 
-const DATA_VERSION = 1;
+const DATA_VERSION = 2;
 const CAMERA = ''; // Disjoint from logical card keys.
 type Revision = number;
-type Section = 'layout' | 'observations';
-export type RememberedWarning = { readonly section: Section | 'storage' | 'migration'; readonly code:
+type Section = 'layout' | 'observations' | ExtraTable;
+export type RememberedWarning = { readonly section: Section | 'storage'; readonly code:
   'invalid' | 'limit' | 'unavailable' | 'blocked' | 'quota' | 'aborted' | 'conflict' };
 
 export interface RememberedRead extends PreviewCache {
   readonly revision?: Revision;
+  readonly receipt?: string;
   readonly warnings: readonly RememberedWarning[];
 }
 
 /** Layout positions without an observation are pending; they never generate a card. */
-export interface RememberedDelta {
-  readonly positions?: ReadonlyMap<string, SessionCardPosition | null>;
-  readonly camera?: SessionCamera | null;
+export interface RememberedDelta extends RememberedLayoutDelta {
   readonly cards?: ReadonlyMap<string, RememberedCard | null>;
   readonly assignments?: ReadonlyMap<string, RememberedAssignment | null>;
 }
 
-export type RememberedCommit = { readonly status: 'committed'; readonly revision: Revision } |
+type CoalescedHints = { readonly pendingRoutes?: ReadonlyMap<string, null>; readonly pendingRepresentations?: ReadonlyMap<string, null> };
+type ImportedHintKeys = { readonly pendingRoutes: ReadonlySet<string>; readonly pendingRepresentations: ReadonlySet<string> };
+export type RememberedCommit = { readonly status: 'committed'; readonly revision: Revision; readonly coalescedHints?: CoalescedHints } |
   { readonly status: 'conflict' | 'obsolete' } | { readonly status: 'failed'; readonly warning: RememberedWarning };
 
 /** A permit from current full-scan evidence, not a permission inferred from cache alone. */
@@ -39,13 +44,22 @@ export interface RememberedForgetPermit extends RememberedGuard {
 }
 
 interface Table<T> { readonly rows: Map<string, T>; bytes: number }
+interface ExtraTableState<T> extends Table<T> { readonly invalid?: Set<string> }
+type ExtraTable = typeof rememberedExtraTables[number];
+interface Extras {
+  routes: ExtraTableState<RememberedRoutePreference> | undefined;
+  pendingRoutes: ExtraTableState<PendingRoutePreference> | undefined;
+  sizes: ExtraTableState<RememberedSize> | undefined;
+  representations: ExtraTableState<RememberedRepresentation> | undefined;
+  pendingRepresentations: ExtraTableState<PendingRepresentation> | undefined;
+}
 type LayoutRow = SessionCardPosition | SessionCamera;
-interface State {
+interface State extends Extras {
   meta: string | undefined;
   revision: Revision;
   hasLayout: boolean;
   layout: Table<LayoutRow> | undefined;
-  legacyFallback: RememberedLayout | undefined;
+  receipt?: string;
   cards: Table<RememberedCard> | undefined;
   assignments: Table<RememberedAssignment> | undefined;
 }
@@ -54,8 +68,7 @@ type RawChanges = (readonly [RememberedTable, string, string | null])[];
 const empty = <T>(): Table<T> => ({ rows: new Map(), bytes: 0 });
 const oldRowBytes = (id: string, row: unknown) => row === undefined ? 0 : rememberedRowBytes(id, JSON.stringify(row));
 const parse = (value: unknown): unknown => typeof value === 'string' && value.length <= limits.rowBytes ? JSON.parse(value) as unknown : undefined;
-const metaRow = (revision: Revision, hasLayout: boolean) => JSON.stringify({ version: DATA_VERSION, revision, hasLayout });
-const scopeKeyFor = ({ pathname, source }: RememberedMapScope) => JSON.stringify([pathname, source]);
+const metaRow = (revision: Revision, hasLayout: boolean, receipt?: string) => JSON.stringify({ version: DATA_VERSION, revision, hasLayout, receipt });
 const layoutRow = (id: string, row: unknown) => id === CAMERA ? decodeRememberedCamera(row) : isRememberedKey(id) ? decodeRememberedPosition(row) : undefined;
 const cardRow = (id: string, row: unknown) => { const card = decodeRememberedCard(row); return card?.key === id ? card : undefined; };
 const assignmentRow = (id: string, row: unknown) => {
@@ -84,14 +97,15 @@ function decodeTable<T>(rows: RememberedRawRows, count: number, bytes: number, d
   return decoded;
 }
 
-function decodeMeta(raw: unknown): { revision: Revision; hasLayout: boolean } | undefined {
+function decodeMeta(raw: unknown): { revision: Revision; hasLayout: boolean; receipt?: string } | undefined {
   if (raw === undefined) return { revision: 0, hasLayout: false };
   if (typeof raw !== 'string' || raw.length > 128) return;
   try {
     const value = parse(raw);
-    if (!isRecord(value) || Object.keys(value).length !== 3 || value.version !== DATA_VERSION || typeof value.revision !== 'number' ||
+    if (!isRecord(value) || Object.keys(value).length !== (value.receipt === undefined ? 3 : 4) ||
+      (value.receipt !== undefined && !isRememberedReceipt(value.receipt)) || value.version !== DATA_VERSION || typeof value.revision !== 'number' ||
       !Number.isSafeInteger(value.revision) || value.revision < 1 || typeof value.hasLayout !== 'boolean') return;
-    return { revision: value.revision, hasLayout: value.hasLayout };
+    return { revision: value.revision, hasLayout: value.hasLayout, ...(value.receipt ? { receipt: value.receipt } : {}) };
   } catch { return; }
 }
 
@@ -111,17 +125,57 @@ function decodeState({ meta, tables }: RememberedRawSnapshot): State | undefined
     [...assignments.rows.values()].some(({ ownerKey, targetKey }) => !cards!.rows.has(ownerKey) || !cards!.rows.has(targetKey))) {
     cards = assignments = undefined;
   }
-  return { meta: typeof meta === 'string' ? meta : undefined, ...metadata, layout, legacyFallback: undefined, cards, assignments };
+  return { meta: typeof meta === 'string' ? meta : undefined, ...metadata, layout, cards, assignments, ...decodeExtras(tables) };
 }
 
-function copyLayout(table: Table<LayoutRow>): RememberedLayout {
+function decodeExtra<T>(rows: RememberedRawRows, count: number, bytes: number, decode: (id: string, row: unknown) => T | undefined): ExtraTableState<T> | undefined {
+  if (!rows || rows.size > count) return;
+  const result = { ...empty<T>(), invalid: new Set<string>() };
+  let diskBytes = 0;
+  for (const [id, raw] of rows) {
+    if (typeof raw !== 'string' || id.length > limits.rowBytes || raw.length > limits.rowBytes) return;
+    const cost = rememberedRowBytes(id, raw);
+    diskBytes += cost;
+    if (cost > limits.rowBytes || diskBytes > bytes) return;
+    try {
+      const row = decode(id, parse(raw));
+      if (row && JSON.stringify(row) === raw) { result.rows.set(id, row); result.bytes += cost; continue; }
+    } catch { /* Quarantine this row, not its peers or the current positions. */ }
+    result.invalid.add(id);
+  }
+  return result;
+}
+
+function decodeExtras(rows: Pick<RememberedRawSnapshot['tables'], ExtraTable>): Extras {
+  let routes = decodeExtra(rows.routes, limits.routes, limits.routeBytes, rememberedExtraDecoders.routes);
+  let pendingRoutes = decodeExtra(rows.pendingRoutes, limits.routes, limits.routeBytes, rememberedExtraDecoders.pendingRoutes);
+  if ((routes?.rows.size ?? 0) + (pendingRoutes?.rows.size ?? 0) > limits.routes || (routes?.bytes ?? 0) + (pendingRoutes?.bytes ?? 0) > limits.routeBytes) {
+    routes = pendingRoutes = undefined;
+  }
+  let representations = decodeExtra(rows.representations, limits.representations, limits.representationBytes, rememberedExtraDecoders.representations);
+  let pendingRepresentations = decodeExtra(rows.pendingRepresentations, limits.representations, limits.representationBytes, rememberedExtraDecoders.pendingRepresentations);
+  if ((representations?.rows.size ?? 0) + (pendingRepresentations?.rows.size ?? 0) > limits.representations ||
+      (representations?.bytes ?? 0) + (pendingRepresentations?.bytes ?? 0) > limits.representationBytes) representations = pendingRepresentations = undefined;
+  return { routes, pendingRoutes, sizes: decodeExtra(rows.sizes, limits.sizes, limits.sizeBytes, rememberedExtraDecoders.sizes), representations, pendingRepresentations };
+}
+
+function copyLayout(table: Table<LayoutRow>, extras: Extras): RememberedLayout {
   const cards = new Map<string, SessionCardPosition>();
   let camera: SessionCamera | undefined;
   for (const [id, row] of table.rows) {
     if ('pinned' in row) cards.set(id, { ...row });
     else camera = { ...row };
   }
-  return { cards, ...(camera ? { camera } : {}) };
+  return { cards, ...(camera ? { camera } : {}),
+    ...(extras.routes?.rows.size ? { routes: cloneRows(extras.routes.rows, rememberedExtraDecoders.routes) } : {}),
+    ...(extras.pendingRoutes?.rows.size ? { pendingRoutes: cloneRows(extras.pendingRoutes.rows, rememberedExtraDecoders.pendingRoutes) } : {}),
+    ...(extras.sizes?.rows.size ? { sizes: cloneRows(extras.sizes.rows, rememberedExtraDecoders.sizes) } : {}),
+    ...(extras.representations?.rows.size ? { representations: new Map([...extras.representations.rows].map(([k, v]) => [k, { ...v }])) } : {}),
+    ...(extras.pendingRepresentations?.rows.size ? { pendingRepresentations: new Map([...extras.pendingRepresentations.rows].map(([k, v]) => [k, { ...v }])) } : {}) };
+}
+
+function cloneRows<T>(rows: ReadonlyMap<string, T>, decode: (id: string, value: T) => T | undefined): Map<string, T> {
+  return new Map([...rows].map(([id, row]) => [id, decode(id, row)!])); // Already decoded/owned.
 }
 
 /** User-initiated rollback export only: no store/migration, writer, or observation read. */
@@ -131,7 +185,7 @@ export async function readExistingRememberedLayout(pathname: string, signal?: Ab
   const metadata = decodeMeta(raw.meta);
   const layout = metadata && decodeLayout(raw.rows, metadata.hasLayout);
   if (!metadata || !layout) throw new Error('Saved layout is invalid.');
-  return metadata.hasLayout ? copyLayout(layout) : undefined;
+  return metadata.hasLayout ? copyLayout(layout, decodeExtras(raw.extras)) : undefined;
 }
 
 function copyObservations(cards: Table<RememberedCard>, assignments: Table<RememberedAssignment>): PreviewObservations {
@@ -180,13 +234,26 @@ function stage<T>(table: RememberedTable, section: Section, saved: Table<T>, cha
   } };
 }
 
-function prepare(s: State, delta: RememberedDelta) {
-  const { positions, camera, cards, assignments } = delta;
+const sameHintPair = (a: { ownerKey: string; targetKey: string }, b: { ownerKey: string; targetKey: string }) =>
+  a.ownerKey === b.ownerKey && a.targetKey === b.targetKey;
+
+function* effectiveRows<T>(baseline: Table<T> | undefined, patch: ReadonlyMap<string, T | null> | undefined) {
+  for (const [id, row] of baseline?.rows ?? []) if (!patch?.has(id)) yield row;
+  for (const row of patch?.values() ?? []) if (row !== null) yield row;
+}
+
+function removeCoalesced<T>(rows: ReadonlyMap<string, T | null> | undefined, coalesced: ReadonlyMap<string, null> | undefined) {
+  return coalesced?.size ? new Map([...rows ?? [], ...coalesced]) : rows;
+}
+
+function prepare(s: State, delta: RememberedDelta, imported?: ImportedHintKeys) {
+  const { positions, camera, cards, assignments, routes, representations } = delta;
   const changes: RawChanges = [];
-  const touchesLayout = positions !== undefined || camera !== undefined;
+  const touchesPositions = positions !== undefined || camera !== undefined;
+  const touchesLayout = touchesPositions || rememberedExtraTables.some(table => delta[table] !== undefined);
   const touchesHistory = cards !== undefined || assignments !== undefined;
   const applies: (() => void)[] = [];
-  if (touchesLayout) {
+  if (touchesPositions) {
     requireChange(s.layout, 'layout');
     requireChange((positions?.size ?? 0) <= limits.layoutCards * 2, 'layout', 'limit');
     const edits = new Map<string, LayoutRow | null>();
@@ -199,6 +266,67 @@ function prepare(s: State, delta: RememberedDelta) {
     const hasCamera = camera === undefined ? s.layout.rows.has(CAMERA) : camera !== null;
     requireChange(next.size - Number(hasCamera) <= limits.layoutCards && next.bytes <= limits.layoutBytes, 'layout', 'limit');
     applies.push(next.apply);
+  }
+  // Observation writes never activate or retire legacy layout hints.
+  const extra = <K extends ExtraTable, V>(table: K, baseline: ExtraTableState<V> | undefined, patch: ReadonlyMap<string, V | null> | undefined,
+    decoder: (id: string, row: unknown) => V | undefined, rowLimit: number, byteLimit: number) => {
+    if (!patch?.size) return baseline && { size: baseline.rows.size, bytes: baseline.bytes };
+    requireChange(baseline && s.layout, table);
+    requireChange(patch.size <= rowLimit * 2, table, 'limit');
+    for (const id of patch.keys()) requireChange(rememberedExtraKeys[table](id), table);
+    for (const id of baseline.invalid ?? []) changes.push([table, id, null]);
+    const next = stage(table, table, baseline, patch, changes, decoder);
+    requireChange(next.size <= rowLimit && next.bytes <= byteLimit, table, 'limit');
+    applies.push(() => { next.apply(); baseline.invalid?.clear(); });
+    return next;
+  };
+  // An exact export/import round trip must not spend another slot or byte budget.
+  // Use the saved identity's digest and check the pair and payload, not discovery.
+  let duplicateRoutes: Map<string, null> | undefined;
+  if (imported?.pendingRoutes.size) {
+    const pairKey = (row: PendingRoutePreference) => JSON.stringify([row.ownerKey, row.targetKey]);
+    const pairs = new Set<string>();
+    for (const fingerprint of imported.pendingRoutes) {
+      const row = delta.pendingRoutes?.get(fingerprint);
+      if (row) pairs.add(pairKey(row));
+    }
+    if (pairs.size) for (const row of effectiveRows(s.routes, routes)) {
+      if (!pairs.has(pairKey(row))) continue;
+      const fingerprint = representationFingerprint(routeFingerprintInput(row));
+      if (!imported.pendingRoutes.has(fingerprint)) continue;
+      const incoming = delta.pendingRoutes?.get(fingerprint);
+      const prior = s.pendingRoutes?.rows.get(fingerprint);
+      if (incoming && sameHintPair(row, incoming) && (!prior || sameHintPair(prior, incoming)) && sameRememberedRow(row.geometry, incoming.geometry)) {
+        (duplicateRoutes ??= new Map()).set(fingerprint, null);
+      }
+    }
+  }
+  const r = extra('routes', s.routes, routes, rememberedExtraDecoders.routes, limits.routes, limits.routeBytes);
+  const p = extra('pendingRoutes', s.pendingRoutes, removeCoalesced(delta.pendingRoutes, duplicateRoutes), rememberedExtraDecoders.pendingRoutes, limits.routes, limits.routeBytes);
+  if (routes?.size || delta.pendingRoutes?.size) {
+    requireChange(r && p, 'routes');
+    requireChange(r.size + p.size <= limits.routes && r.bytes + p.bytes <= limits.routeBytes, 'routes', 'limit');
+  }
+  extra('sizes', s.sizes, delta.sizes, rememberedExtraDecoders.sizes, limits.sizes, limits.sizeBytes);
+  const u = extra('representations', s.representations, representations, rememberedExtraDecoders.representations, limits.representations, limits.representationBytes);
+  let duplicateRepresentations: Map<string, null> | undefined;
+  if (delta.pendingRepresentations?.size) {
+    const activeByFingerprint = new Map<string, RememberedRepresentation>();
+    for (const row of effectiveRows(s.representations, representations)) activeByFingerprint.set(row.fingerprint, row);
+    for (const [fingerprint, row] of delta.pendingRepresentations) if (row) {
+      const accepted = activeByFingerprint.get(fingerprint);
+      const refs = [accepted, s.pendingRepresentations?.rows.get(fingerprint)];
+      requireChange(refs.every(prior => !prior || sameHintPair(row, prior)), 'pendingRepresentations');
+      if (imported?.pendingRepresentations.has(fingerprint) && accepted?.representation === row.representation) {
+        (duplicateRepresentations ??= new Map()).set(fingerprint, null);
+      }
+    }
+  }
+  const v = extra('pendingRepresentations', s.pendingRepresentations, removeCoalesced(delta.pendingRepresentations, duplicateRepresentations), rememberedExtraDecoders.pendingRepresentations,
+    limits.representations, limits.representationBytes);
+  if (representations?.size || delta.pendingRepresentations?.size) {
+    requireChange(u && v, 'representations');
+    requireChange(u.size + v.size <= limits.representations && u.bytes + v.bytes <= limits.representationBytes, 'representations', 'limit');
   }
   if (touchesHistory) {
     requireChange(s.cards && s.assignments, 'observations');
@@ -215,29 +343,48 @@ function prepare(s: State, delta: RememberedDelta) {
     requireChange(c.size <= limits.observationCards && a.size <= limits.assignments && c.bytes + a.bytes <= limits.observationBytes, 'observations', 'limit');
     applies.push(c.apply, a.apply);
   }
-  return { changes, hasLayout: s.hasLayout || touchesLayout, apply: () => { for (const apply of applies) apply(); } };
+  const coalescedHints: CoalescedHints | undefined = duplicateRoutes || duplicateRepresentations ? {
+    ...(duplicateRoutes ? { pendingRoutes: duplicateRoutes } : {}),
+    ...(duplicateRepresentations ? { pendingRepresentations: duplicateRepresentations } : {})
+  } : undefined;
+  return { changes, coalescedHints, hasLayout: s.hasLayout || touchesLayout, apply: () => { for (const apply of applies) apply(); } };
 }
 
 function storageWarning(error: unknown): RememberedWarning {
   return { section: 'storage', code: error instanceof RememberedAdapterError ? error.code : 'unavailable' };
 }
 
-/** Bind an Apply operation to the supplied data before entering the async transaction queue. */
-function snapshotDelta({ positions, camera, cards, assignments }: RememberedDelta): RememberedDelta {
+/** Bind an operation to validated, owned data before awaiting any transaction. */
+export function snapshotRememberedDelta({ positions, camera, cards, assignments, routes, pendingRoutes, sizes, representations, pendingRepresentations }: RememberedDelta): RememberedDelta {
   requireChange((positions?.size ?? 0) <= limits.layoutCards * 2, 'layout', 'limit');
   requireChange((cards?.size ?? 0) <= limits.observationCards * 2 && (assignments?.size ?? 0) <= limits.assignments * 2, 'observations', 'limit');
   const copy = <T extends object>(entries: ReadonlyMap<string, T | null>) => new Map([...entries].map(([id, row]) => [id, row === null ? null : { ...row }] as const));
-  return { ...(positions === undefined ? {} : { positions: copy(positions) }), ...(camera === undefined ? {} : { camera: camera === null ? null : { ...camera } }),
-    ...(cards === undefined ? {} : { cards: copy(cards) }), ...(assignments === undefined ? {} : { assignments: copy(assignments) }) };
-}
-
-function withLegacyLayout(state: State, delta: RememberedDelta): RememberedDelta {
-  const legacy = state.legacyFallback;
-  if (!legacy || (delta.positions === undefined && delta.camera === undefined)) return delta;
-  const positions = new Map<string, SessionCardPosition | null>(legacy.cards);
-  for (const [id, position] of delta.positions ?? []) positions.set(id, position);
-  const camera = delta.camera === undefined ? legacy.camera : delta.camera;
-  return { ...delta, positions, ...(camera === undefined ? {} : { camera }) };
+  const points = new Map<string, SessionCardPosition | null>();
+  for (const [key, row] of positions ?? []) {
+    const point = row === null ? null : decodeRememberedPosition(row);
+    requireChange(isRememberedKey(key) && point !== undefined, 'layout');
+    points.set(key, point);
+  }
+  const nextCamera = camera === null ? null : decodeRememberedCamera(camera);
+  requireChange(camera === undefined || nextCamera !== undefined, 'layout');
+  const extra = <T>(table: ExtraTable, rows: ReadonlyMap<string, T | null>, decode: (id: string, row: unknown) => T | undefined) => {
+    requireChange(rows.size <= (table === 'sizes' ? limits.sizes : table === 'representations' || table === 'pendingRepresentations' ? limits.representations : limits.routes) * 2, table, 'limit');
+    const result = new Map<string, T | null>();
+    for (const [id, value] of rows) {
+      requireChange(rememberedExtraKeys[table](id), table);
+      const decoded = value === null ? null : decode(id, value);
+      requireChange(decoded !== undefined, table);
+      result.set(id, decoded);
+    }
+    return result;
+  };
+  return { ...(positions === undefined ? {} : { positions: points }), ...(nextCamera === undefined ? {} : { camera: nextCamera }),
+    ...(cards === undefined ? {} : { cards: copy(cards) }), ...(assignments === undefined ? {} : { assignments: copy(assignments) }),
+    ...(routes ? { routes: extra('routes', routes, rememberedExtraDecoders.routes) } : {}),
+    ...(pendingRoutes ? { pendingRoutes: extra('pendingRoutes', pendingRoutes, rememberedExtraDecoders.pendingRoutes) } : {}),
+    ...(sizes ? { sizes: extra('sizes', sizes, rememberedExtraDecoders.sizes) } : {}),
+    ...(representations ? { representations: extra('representations', representations, rememberedExtraDecoders.representations) } : {}),
+    ...(pendingRepresentations ? { pendingRepresentations: extra('pendingRepresentations', pendingRepresentations, rememberedExtraDecoders.pendingRepresentations) } : {}) };
 }
 
 /** Load once per view generation. Writes reuse its validated baseline, but IDB checks the current revision.
@@ -248,7 +395,7 @@ export class RememberedMapStore {
   private queue: Promise<unknown> = Promise.resolve();
   private conflicted = false;
 
-  constructor(scope: RememberedMapScope, private readonly adapter: RememberedAdapter, private readonly readLegacy?: () => string | null) {
+  constructor(scope: RememberedMapScope, private readonly adapter: RememberedAdapter) {
     if (scope.source !== 'real') throw new Error('Only real topology has a remembered map');
     this.scopeKey = scopeKeyFor(rememberedMapScope(scope.pathname));
   }
@@ -263,43 +410,12 @@ export class RememberedMapStore {
       catch (error) { return { warnings: [storageWarning(error)] }; }
       if (!state) return { warnings: [{ section: 'storage', code: 'invalid' }] };
       this.baseline = state;
-      let legacy: RememberedLayout | undefined;
-      if (state.layout && !state.hasLayout && this.readLegacy && !signal?.aborted) {
-        try {
-          const raw = this.readLegacy();
-          if (raw !== null) {
-            legacy = decodeLegacyRememberedLayout(raw);
-            if (!legacy) warnings.push({ section: 'migration', code: 'invalid' });
-          }
-        } catch { warnings.push({ section: 'migration', code: 'unavailable' }); }
-      }
-      for (let attempt = 0; legacy && !signal?.aborted; ++attempt) {
-        state.legacyFallback = legacy;
-        const result = await this.write(state.revision, { positions: new Map() },
-          signal ? { signal, check: () => !signal.aborted } : undefined, 'explicit');
-        if (result.status === 'conflict') {
-          // A different tab won migration/import/clear. Never use the legacy fallback over that tab's edits.
-          try { state = decodeState(await this.adapter.read(this.scopeKey, signal)); }
-          catch (error) { return { warnings: [storageWarning(error)] }; }
-          this.baseline = state;
-          if (!state) return { warnings: [{ section: 'storage', code: 'invalid' }] };
-          this.conflicted = false;
-          if (state.hasLayout || !state.layout) legacy = undefined;
-          else if (attempt >= 1) {
-            // Observation-only writes can race migration. Keep legacy pending for the first later layout transaction.
-            state.legacyFallback = legacy;
-            warnings.push({ section: 'migration', code: 'conflict' });
-            break;
-          }
-        } else if (result.status === 'failed') warnings.push({ section: 'migration', code: result.warning.code });
-        else if (result.status === 'committed') legacy = undefined;
-        if (result.status !== 'conflict') break;
-      }
       if (signal?.aborted) return { warnings: [{ section: 'storage', code: 'aborted' }] };
       if (!state.layout) warnings.push({ section: 'layout', code: 'invalid' });
       if (!state.cards || !state.assignments) warnings.push({ section: 'observations', code: 'invalid' });
-      const layout = legacy ?? (state.layout && state.hasLayout ? copyLayout(state.layout) : undefined);
-      return { revision: state.revision, warnings, ...(layout ? { layout } : {}),
+      for (const section of rememberedExtraTables) if (!state[section] || state[section]?.invalid?.size) warnings.push({ section, code: 'invalid' });
+      const layout = state.layout && state.hasLayout ? copyLayout(state.layout, state) : undefined;
+      return { revision: state.revision, warnings, ...(state.receipt ? { receipt: state.receipt } : {}), ...(layout ? { layout } : {}),
         ...(state.cards && state.assignments ? { observations: copyObservations(state.cards, state.assignments) } : {}) };
     });
   }
@@ -309,10 +425,10 @@ export class RememberedMapStore {
   }
 
   private enqueueDelta(expected: Revision, delta: RememberedDelta, guard: RememberedGuard | undefined,
-    intent: 'background' | 'explicit'): Promise<RememberedCommit> {
+    intent: 'background' | 'explicit', imported?: ImportedHintKeys): Promise<RememberedCommit> {
     try {
-      const edit = snapshotDelta(delta);
-      return this.serial(() => this.write(expected, edit, guard, intent));
+      const edit = snapshotRememberedDelta(delta);
+      return this.serial(() => this.write(expected, edit, guard, intent, imported));
     } catch (error) {
       return Promise.resolve({ status: 'failed', warning: error instanceof RejectedChange ? error.warning : storageWarning(error) });
     }
@@ -320,55 +436,95 @@ export class RememberedMapStore {
 
   /** Validate and commit the whole previewed layout delta under one CAS, including staged deletions. */
   mergeLayout(expected: Revision, imported: RememberedLayout, guard?: RememberedGuard,
-    staged?: Pick<RememberedDelta, 'positions' | 'camera'>): Promise<RememberedCommit> {
-    const positions = new Map(staged?.positions);
-    for (const [key, position] of imported.cards) positions.set(key, position);
-    const camera = imported.camera ?? staged?.camera;
-    return this.enqueueDelta(expected, { positions, ...(camera === undefined ? {} : { camera }) }, guard, 'explicit');
+    staged?: RememberedLayoutDelta): Promise<RememberedCommit> {
+    return this.mergeLayoutDelta(expected, rememberedLayoutDelta(imported), guard, staged);
   }
 
-  forget(expected: Revision, permit: RememberedForgetPermit, staged?: Pick<RememberedDelta, 'positions' | 'camera'>): Promise<RememberedCommit> {
+  mergeLayoutDelta(expected: Revision, delta: RememberedLayoutDelta, guard?: RememberedGuard, staged?: RememberedLayoutDelta): Promise<RememberedCommit> {
+    return this.commitLayoutPatch(expected, delta, guard, staged, {
+      pendingRoutes: new Set(delta.pendingRoutes?.keys()), pendingRepresentations: new Set(delta.pendingRepresentations?.keys())
+    });
+  }
+
+  commitLayout(expected: Revision, edited: RememberedLayoutDelta, guard?: RememberedGuard, staged?: RememberedLayoutDelta): Promise<RememberedCommit> {
+    return this.commitLayoutPatch(expected, edited, guard, staged);
+  }
+
+  private commitLayoutPatch(expected: Revision, edited: RememberedLayoutDelta, guard?: RememberedGuard, staged?: RememberedLayoutDelta,
+    imported?: ImportedHintKeys): Promise<RememberedCommit> {
+    const delta = { positions: new Map([...(staged?.positions ?? []), ...(edited.positions ?? [])]) } as RememberedLayoutDelta;
+    const camera = edited.camera === undefined ? staged?.camera : edited.camera;
+    return this.enqueueDelta(expected, { ...delta, ...(camera === undefined ? {} : { camera }),
+      routes: new Map([...(staged?.routes ?? []), ...(edited.routes ?? [])]),
+      pendingRoutes: new Map([...(staged?.pendingRoutes ?? []), ...(edited.pendingRoutes ?? [])]),
+      representations: new Map([...(staged?.representations ?? []), ...(edited.representations ?? [])]),
+      pendingRepresentations: new Map([...(staged?.pendingRepresentations ?? []), ...(edited.pendingRepresentations ?? [])]),
+      sizes: new Map([...(staged?.sizes ?? []), ...(edited.sizes ?? [])]) }, guard, 'explicit', imported);
+  }
+
+  forget(expected: Revision, permit: RememberedForgetPermit, staged?: RememberedLayoutDelta): Promise<RememberedCommit> {
     // Commit surviving local edits in the deletion transaction. Otherwise an
     // immediate reload could see the new revision but not those edits.
     let layout: RememberedDelta;
-    try { layout = snapshotDelta(staged ?? {}); }
+    try { layout = snapshotRememberedDelta(staged ?? {}); }
     catch (error) { return Promise.resolve({ status: 'failed', warning: error instanceof RejectedChange ? error.warning : storageWarning(error) }); }
     return this.serial(async () => {
       const state = this.baseline;
       if (!state || this.conflicted || state.revision !== expected) return { status: 'conflict' };
-      if (!state.layout || !state.cards || !state.assignments) return { status: 'failed', warning: { section: 'storage', code: 'invalid' } };
+      if (!state.layout || !state.cards || !state.assignments || !state.routes || !state.pendingRoutes || !state.sizes || !state.representations || !state.pendingRepresentations) {
+        return { status: 'failed', warning: { section: 'storage', code: 'invalid' } };
+      }
       if (!state.cards.rows.has(permit.key) || permit.signal?.aborted || !permit.check()) return { status: 'obsolete' };
       const assignments = new Map<string, null>();
       for (const [id, row] of state.assignments.rows) if (row.ownerKey === permit.key || row.targetKey === permit.key) assignments.set(id, null);
       const positions = new Map(layout.positions);
       positions.set(permit.key, null);
-      return this.write(expected, { ...layout, positions, cards: new Map([[permit.key, null]]), assignments }, permit);
+      const sizes = new Map(layout.sizes);
+      sizes.set(permit.key, null);
+      const touching = <T extends { ownerKey: string; targetKey: string }>(saved: Table<T>, edits: ReadonlyMap<string, T | null> | undefined) => {
+        const result = new Map(edits);
+        for (const rows of [saved.rows, result]) for (const [id, row] of rows) {
+          if (row && (row.ownerKey === permit.key || row.targetKey === permit.key)) result.set(id, null);
+        }
+        return result;
+      };
+      return this.write(expected, { ...layout, positions, sizes, routes: touching(state.routes, layout.routes),
+        representations: touching(state.representations, layout.representations),
+        pendingRepresentations: touching(state.pendingRepresentations, layout.pendingRepresentations),
+        pendingRoutes: touching(state.pendingRoutes, layout.pendingRoutes), cards: new Map([[permit.key, null]]), assignments }, permit);
     });
   }
 
-  /** Clears only this real page. Keep a revision tombstone and migration marker (no stale tab/legacy resurrection). */
+  /** Clears only this real page. Keep a revision tombstone to reject stale edits. */
   clear(expected: Revision, guard?: RememberedGuard): Promise<RememberedCommit> {
     return this.serial(async () => {
       const state = this.baseline;
       if (!state || this.conflicted || state.revision !== expected) return { status: 'conflict' };
-      return this.persist(state, [], true, () => { state.layout = empty(); state.cards = empty(); state.assignments = empty(); }, guard, rememberedTables);
+      return this.persist(state, [], true, () => {
+        state.layout = empty(); state.cards = empty(); state.assignments = empty();
+        for (const table of rememberedExtraTables) state[table] = empty<never>();
+      }, guard, rememberedTables);
     });
   }
 
   private async write(expected: Revision, delta: RememberedDelta, guard?: RememberedGuard,
-    intent: 'background' | 'explicit' = 'explicit'): Promise<RememberedCommit> {
+    intent: 'background' | 'explicit' = 'explicit', imported?: ImportedHintKeys): Promise<RememberedCommit> {
     const state = this.baseline;
     if (!state || this.conflicted || state.revision !== expected) return { status: 'conflict' };
     try {
-      const { changes, hasLayout, apply } = prepare(state, withLegacyLayout(state, delta));
+      const { changes, coalescedHints, hasLayout, apply } = prepare(state, delta, imported);
       // A replay of the loaded baseline isn't an edit. Don't create metadata,
       // advance a revision, or conflict with another tab over nothing.
-      if (intent === 'background' && !changes.length && !(hasLayout && state.legacyFallback)) {
+      if (intent === 'background' && !changes.length) {
         if (guard?.signal?.aborted || (guard && !guard.check())) return { status: 'obsolete' };
-        return { status: 'committed', revision: state.revision };
+        const status = await this.adapter.write(this.scopeKey, { expectedMeta: state.meta, rows: [] }, guard);
+        if (status === 'conflict') this.conflicted = true;
+        return status === 'committed' ? { status, revision: state.revision } : { status };
       }
-      return await this.persist(state, changes, hasLayout, apply, guard);
+      const result = await this.persist(state, changes, hasLayout, apply, guard);
+      return result.status === 'committed' && coalescedHints ? { ...result, coalescedHints } : result;
     } catch (error) {
+      if (error instanceof RememberedAdapterError && error.code === 'aborted') return { status: 'obsolete' };
       return { status: 'failed', warning: error instanceof RejectedChange ? error.warning : storageWarning(error) };
     }
   }
@@ -378,7 +534,7 @@ export class RememberedMapStore {
     if (state.revision >= Number.MAX_SAFE_INTEGER) return { status: 'failed', warning: { section: 'storage', code: 'limit' } };
     if (guard?.signal?.aborted) return { status: 'obsolete' };
     const revision = state.revision + 1;
-    const meta = metaRow(revision, hasLayout);
+    const meta = metaRow(revision, hasLayout, isRememberedReceipt(guard?.receipt) ? guard.receipt : undefined);
     try {
       const status = await this.adapter.write(this.scopeKey, { expectedMeta: state.meta, meta, rows, ...(reset ? { reset } : {}) }, guard);
       if (status !== 'committed') {
@@ -389,7 +545,6 @@ export class RememberedMapStore {
       state.meta = meta;
       state.revision = revision;
       state.hasLayout = hasLayout;
-      if (hasLayout) state.legacyFallback = undefined;
       return { status, revision };
     } catch (error) {
       if (error instanceof RememberedAdapterError && error.code === 'aborted') return { status: 'obsolete' };

@@ -1,14 +1,35 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import type { Layer } from 'konva/lib/Layer.js';
 import type { Group } from 'konva/lib/Group.js';
 import type { Text as KonvaText } from 'konva/lib/shapes/Text.js';
 import type { KonvaWindow } from './scene-acceptance';
-import { fixtureEdges, fixtureNodes } from '../../src/experiments/konva-canvas/fixture';
+import { directCurves } from '../../src/experiments/konva-canvas/direct-wires';
+import { curvePoint, fixtureEdges, fixtureNodes } from '../../src/experiments/konva-canvas/fixture';
 
 declare const window: KonvaWindow;
 
+const projectorWire = fixtureEdges.find(edge => edge.id === 'controller-projector-a')!;
+
+async function projectorWirePoint(page: Page) {
+  const curves = directCurves(projectorWire, new Map(fixtureNodes.map(node => [node.id, node])), 'curved');
+  const candidates = curves.flatMap(curve => [0.5, 0.25, 0.75].map(t => curvePoint(curve, t)));
+  const { id } = projectorWire;
+  await page.waitForFunction(id => window.Konva?.stages[0]?.find('.topology-wire').some(wire => wire.id() === id), id);
+  return page.evaluate(async ({ id, candidates }) => {
+    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    const stage = window.Konva!.stages[0]!;
+    const rect = stage.getContent().getBoundingClientRect();
+    const transform = stage.getAbsoluteTransform();
+    const hit = candidates.map(point => transform.point(point)).find(point => stage.getIntersection(point)?.id() === id);
+    if (!hit) throw new Error(`No native hit on direct wire ${id}`);
+    return { x: rect.left + hit.x, y: rect.top + hit.y };
+  }, { id, candidates });
+}
+
 test('adaptive wire compositing, selected-only hit ownership, zoom bands and device preferences', async ({ page }) => {
   await page.goto('/topology-canvas.html');
+  const budget = await page.evaluate(() => window.topologyStartupShell!.previewDeadline - performance.timeOrigin);
+  expect([0, 3000]).toContain(budget);
   await page.waitForFunction(() => (window.Konva?.stages[0]?.find('.topology-wire').length ?? 0) > 0);
   const wireMode = (value: string) => page.locator(`[data-wire-visibility-choice][value="${value}"]`);
   const detailMode = (value: string) => page.locator(`[data-node-detail-choice][value="${value}"]`);
@@ -35,18 +56,24 @@ test('adaptive wire compositing, selected-only hit ownership, zoom bands and dev
   expect(initial.traceOpacity).toBe(1);
   expect(initial.traceCanvasOpacity).toBe('1');
 
+  await page.keyboard.press('Escape');
+  const point = await projectorWirePoint(page);
+  await page.getByRole('button', { name: 'View', exact: true }).click();
   await wireMode('selected').check();
+  await page.keyboard.press('Escape');
+  await page.mouse.click(point.x, point.y);
+  await expect(page.getByRole('dialog', { name: /^Connection details/ })).toBeHidden();
   const noneSelected = await page.evaluate(() => window.Konva!.stages[0]!.find('.topology-wire').filter(wire => wire.listening()).length);
   expect(noneSelected).toBe(0);
   await expect.poll(() => page.evaluate(() => window.Konva!.stages[0]!.find('.topology-wire').filter(wire => wire.listening()).length)).toBe(0);
   const graphSource = page.getByRole('combobox', { name: 'Graph source' });
   await graphSource.selectOption('50');
-  await page.waitForURL('**/topology-canvas.html?nodes=50');
+  await page.waitForURL(url => url.searchParams.get('nodes') === '50');
   await page.waitForFunction(() => window.Konva?.stages?.[0]?.find('.topology-card').length === 50);
   await page.waitForFunction(() => (window.Konva?.stages?.[0]?.find('.topology-wire').length ?? 0) > 0);
   expect(await page.evaluate(() => window.Konva!.stages[0]!.find('.topology-wire').filter(wire => wire.listening()).length)).toBe(0);
   await graphSource.selectOption('9');
-  await page.waitForURL('**/topology-canvas.html?nodes=9');
+  await page.waitForURL(url => url.searchParams.get('nodes') === '9');
   await page.waitForFunction(() => window.Konva?.stages?.[0]?.find('.topology-card').length === 9);
   await page.getByRole('button', { name: 'Select tool' }).click();
   const connectedId = fixtureNodes.find(node => fixtureEdges.some(edge => edge.from.nodeId === node.id || edge.to.nodeId === node.id))!.id;
@@ -108,34 +135,14 @@ test('adaptive wire compositing, selected-only hit ownership, zoom bands and dev
   await expect(detailMode('full')).toBeChecked();
   const prefKey = await page.evaluate(() => Object.keys(localStorage).find(key => key.startsWith('nodel.konva.view.v1:')));
   expect(prefKey).toBeTruthy();
-  await page.goto('/topology-canvas.html?compareWires=1');
-  await page.getByRole('button', { name: 'View', exact: true }).click();
-  await wireMode('hidden').check();
-  await detailMode('adaptive').check();
-  await page.goto('/topology-canvas.html');
-  await page.getByRole('button', { name: 'View', exact: true }).click();
-  await expect(wireMode('full')).toBeChecked();
-  await expect(detailMode('full')).toBeChecked();
 });
 
 test('trace canvas follows an actual card drag', async ({ page }) => {
   await page.goto('/topology-canvas.html');
-  await page.waitForFunction(() => (window.Konva?.stages[0]?.find('.topology-wire').length ?? 0) > 0);
-  const wirePoint = await page.evaluate(() => {
-    const stage = window.Konva!.stages[0]!;
-    const content = stage.getContent().getBoundingClientRect();
-    for (let y = 2; y < stage.height(); y += 4) for (let x = 2; x < stage.width(); x += 4) {
-      const shape = stage.getIntersection({ x, y });
-      if (shape?.hasName('topology-wire')) return { x: content.x + x, y: content.y + y, id: shape.id() };
-    }
-    return undefined;
-  });
-  expect(wirePoint).toBeTruthy();
-  const edge = fixtureEdges.find(({ id }) => id === wirePoint!.id)!;
-  await page.evaluate(edgeId => {
-    const wire = window.Konva!.stages[0]!.find('.topology-wire').find(shape => shape.id() === edgeId)!;
-    wire.fire('click', { evt: new MouseEvent('click', { button: 0 }) });
-  }, wirePoint!.id);
+  const wirePoint = await projectorWirePoint(page);
+  await page.mouse.click(wirePoint.x, wirePoint.y);
+  await expect(page.locator('#topology-binding-count')).toHaveText('Exact binding');
+  await expect(page.locator('.canvas-binding-detail')).toContainText('Projector A');
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   const traceCanvasHash = () => page.evaluate(() => {
     const canvas = window.Konva!.stages[0]!.findOne<Layer>('.trace-ink')!.getCanvas()._canvas;
@@ -154,13 +161,14 @@ test('trace canvas follows an actual card drag', async ({ page }) => {
     const point = group.getAbsoluteTransform().point({ x: 60, y: 20 });
     const content = stage.getContent().getBoundingClientRect();
     return { x: content.x + point.x, y: content.y + point.y };
-  }, edge.from.nodeId);
+  }, projectorWire.from.nodeId);
   await page.mouse.move(endpoint.x, endpoint.y);
   await page.mouse.down();
   await page.mouse.move(endpoint.x + 120, endpoint.y + 90, { steps: 6 });
   await page.mouse.up();
-  await expect(page.locator('.canvas-stage')).toHaveAttribute('data-route-ready', 'true');
+  await expect.poll(async () => (await traceCanvasHash()).hash).not.toBe(beforePixels.hash);
   const afterPixels = await traceCanvasHash();
+  expect(afterPixels.covered).toBeGreaterThan(0);
   expect(afterPixels.hash).not.toBe(beforePixels.hash);
   const freshPixels = await page.evaluate(() => {
     const layer = window.Konva!.stages[0]!.findOne<Layer>('.trace-ink')!;
@@ -258,17 +266,32 @@ test('adaptive label ink crosses text, bar and omission bands without changing t
 test('base wire ink survives tracing, zooming, and Escape without a base redraw', async ({ page }) => {
   await page.goto('/topology-canvas.html');
   const surface = page.locator('.canvas-stage');
-  await expect(surface).toHaveAttribute('data-route-ready', 'true');
+  await expect(page.getByRole('button', { name: 'Zoom in' })).toBeEnabled();
   await surface.focus();
   const base = () => page.evaluate(() => window.Konva!.stages[0]!.findOne<Layer>('.wires')!.getNativeCanvasElement().toDataURL());
   await page.getByRole('button', { name: 'Zoom in' }).click();
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   const zoomedBase = await base();
   await page.getByRole('button', { name: 'Zoom out' }).click();
-  await page.evaluate(() => window.Konva!.stages[0]!.findOne('.topology-wire')!.fire('click', { evt: new MouseEvent('click', { button: 0 }) }));
+  const wire = await projectorWirePoint(page);
+  await page.mouse.click(wire.x, wire.y);
+  await expect(page.locator('#topology-binding-count')).toHaveText('Exact binding');
+  await expect(page.locator('.canvas-binding-detail')).toContainText('Projector A');
+  await expect.poll(() => page.evaluate(({ x, y }) => {
+    const stage = window.Konva!.stages[0]!;
+    const trace = stage.findOne<Layer>('.trace-ink')!;
+    const cards = stage.findOne<Layer>('.cards')!;
+    if (trace.getZIndex() <= cards.getZIndex()) return false;
+    const canvas = trace.getNativeCanvasElement();
+    const rect = canvas.getBoundingClientRect();
+    const px = Math.round((x - rect.left) * canvas.width / rect.width);
+    const py = Math.round((y - rect.top) * canvas.height / rect.height);
+    return canvas.getContext('2d')!.getImageData(px - 2, py - 2, 5, 5).data.some((value, i) => i % 4 === 3 && value > 0);
+  }, wire)).toBe(true);
   await page.getByRole('button', { name: 'Zoom in' }).click();
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   expect(await base()).toBe(zoomedBase);
+  await page.keyboard.press('Escape');
   await surface.press('Escape');
   await expect.poll(() => page.evaluate(() => {
     const canvas = window.Konva!.stages[0]!.findOne<Layer>('.trace-ink')!.getNativeCanvasElement();

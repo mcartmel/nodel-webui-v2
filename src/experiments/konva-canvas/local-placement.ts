@@ -1,4 +1,4 @@
-import { cardHeight, cardHeightForPortCounts, curvePoint, edgeCurve, NODE_WIDTH, portRowCenter, type Curve, type FixtureNode, type FixturePort, type Point } from './fixture';
+import { cardHeight, cardHeightForPortCounts, NODE_WIDTH, portRowCenter, type FixtureNode, type FixturePort, type Point } from './fixture';
 import type { LocalGraph, LocalGraphNode, LocalGraphPort } from './local-graph';
 import { arrangePositionChanged } from './arrange-position';
 import { fittedCameraScale } from './camera-selection';
@@ -21,8 +21,6 @@ export interface LocalPlacementOptions {
   onBalanceApplied?: () => void;
 }
 
-const retainedRoutingEnabled = (import.meta as ImportMeta & { env: { VITE_KONVA_ROUTING?: string } }).env.VITE_KONVA_ROUTING !== '0';
-
 export const LOCAL_GRAPH_INITIAL_CARD_LIMIT = 40;
 export const LOCAL_GRAPH_FALLBACK_SAMPLE_SIZE = 8;
 
@@ -35,10 +33,6 @@ export interface LocalGraphMembership {
 
 const compare = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
 
-const BYPASS_CLEARANCE = 18;
-const BYPASS_SWEEPS = 3;
-const BYPASS_PAIR_LIMIT = 4_096;
-const BYPASS_CHECK_LIMIT = 50_000;
 const ARRANGE_LOCAL_PAIR_LIMIT = 50_000;
 const ORDER_SCORE_WORK_LIMIT = 250_000;
 const INVENTORY_GRID_COLUMNS = 10;
@@ -46,10 +40,6 @@ const INVENTORY_GRID_COLUMN_GAP = 44;
 const INVENTORY_GRID_ROW_GAP = 32;
 const INVENTORY_GRID_MINIMUM_ROWS = 4;
 const INVENTORY_GROWTH_COLUMNS = 3;
-
-function intervalsOverlap(a: { start: number; end: number }, b: { start: number; end: number }): boolean {
-  return a.start < b.end && b.start < a.end;
-}
 
 type Band = { start: number; end: number };
 const contains = (band: Band, y: number): boolean => y >= band.start && y <= band.end;
@@ -121,105 +111,6 @@ export function placeDisconnectedInventoryCard(
 
 export function disconnectedInventorySlotPitch(card: FixtureNode): number {
   return Math.max(cardHeight(card), cardHeightForPortCounts(INVENTORY_GRID_MINIMUM_ROWS, INVENTORY_GRID_MINIMUM_ROWS)) + INVENTORY_GRID_ROW_GAP;
-}
-
-/** Forward skip cubics are monotone in x. Bracket the padded card's span conservatively. */
-function bracketX(curve: Curve, x: number): [number, number] {
-  let low = 0;
-  let high = 1;
-  for (let step = 0; step < 16; step += 1) {
-    const mid = (low + high) / 2;
-    if (curvePoint(curve, mid).x < x) low = mid;
-    else high = mid;
-  }
-  return [low, high];
-}
-
-/** Placement-only refinement: move unrelated cards out of initial direct bypasses. */
-function clearInitialBypasses(graph: LocalGraph, positions: Map<string, Point>, geometry: LocalGraphGeometry): void {
-  const fixtureNodes = new Map<string, FixtureNode>();
-  for (const [id, node] of graph.nodes) {
-    const ports: FixturePort[] = (geometry.portsByNode.get(id) ?? []).map((port) => {
-      const side = port.kind === 'remote-action' || port.kind === 'local-event' ? 'right' : 'left';
-      return { id: port.id, label: port.name, direction: side === 'right' ? 'out' : 'in', side, localKind: port.kind };
-    });
-    fixtureNodes.set(id, { id, name: node.name, x: positions.get(id)!.x, y: 0, width: localWidth(geometry, id), ports,
-      ...(geometry.viewportHeight !== undefined ? { footprint: createCardFootprint(ports, isFullyInspected(node), geometry.viewportHeight, projectedFootprintPreference(node.key)) } : {}) });
-  }
-
-  // X and socket rows never change. Index each forward bypass/blocker pair once.
-  const trial = new Map(positions);
-  type Bypass = { blocker: FixtureNode; band: () => Band };
-  const overCard = new Map([...fixtureNodes.keys()].map((id) => [id, [] as Bypass[]]));
-  const bypasses: Bypass[] = [];
-  let checks = 0;
-  for (const connection of graph.connections.values()) {
-    const from = graph.ports.get(connection.fromPortId)!;
-    const to = graph.ports.get(connection.toPortId)!;
-    const fromX = fixtureNodes.get(from.nodeId)!.x;
-    const toX = fixtureNodes.get(to.nodeId)!.x;
-    if (toX - fromX <= 2 * NODE_WIDTH) continue;
-    const curve = edgeCurve({ id: connection.id, from: { nodeId: from.nodeId, portId: from.id },
-      to: { nodeId: to.nodeId, portId: to.id } }, fixtureNodes);
-    for (const blocker of fixtureNodes.values()) {
-      // Decline dense inputs rather than refine against only a partial index.
-      if (++checks > BYPASS_CHECK_LIMIT) return;
-      if (blocker.x <= curve.start.x || blocker.x + blocker.width >= curve.end.x) continue;
-      if (bypasses.length === BYPASS_PAIR_LIMIT) return;
-      const [low] = bracketX(curve, blocker.x - BYPASS_CLEARANCE);
-      const [, high] = bracketX(curve, blocker.x + blocker.width + BYPASS_CLEARANCE);
-      // Horizontal endpoint tangents make y monotone as well. Moving a node
-      // changes only its endpoint y, so reuse these two interpolation weights.
-      const a = low * low * (3 - 2 * low);
-      const b = high * high * (3 - 2 * high);
-      const height = geometry.heightsByNode.get(blocker.id)!;
-      const bypass: Bypass = { blocker, band: () => {
-        const startY = curve.start.y + trial.get(from.nodeId)!.y;
-        const endY = curve.end.y + trial.get(to.nodeId)!.y;
-        const y1 = startY + (endY - startY) * a;
-        const y2 = startY + (endY - startY) * b;
-        return { start: Math.min(y1, y2) - BYPASS_CLEARANCE - height, end: Math.max(y1, y2) + BYPASS_CLEARANCE };
-      } };
-      overCard.get(blocker.id)!.push(bypass);
-      bypasses.push(bypass);
-    }
-  }
-
-  const collisions = () => new Set(bypasses.filter((bypass) => contains(bypass.band(), trial.get(bypass.blocker.id)!.y)));
-  const candidates = [...fixtureNodes.values()].filter((card) => overCard.get(card.id)!.length > 0)
-    .sort((a, b) => compare(a.id, b.id));
-  let accepted = collisions();
-  for (let sweep = 0; accepted.size && sweep < BYPASS_SWEEPS; sweep += 1) {
-    let moved = false;
-    for (const card of candidates) {
-      const current = trial.get(card.id)!;
-      const forbidden = overCard.get(card.id)!.map((bypass) => bypass.band());
-      if (!forbidden.some((band) => contains(band, current.y))) continue;
-
-      const height = geometry.heightsByNode.get(card.id)!;
-      const cardRect = { start: card.x, end: card.x + card.width };
-      for (const other of fixtureNodes.values()) {
-        if (++checks > BYPASS_CHECK_LIMIT) return;
-        if (other.id === card.id || !intervalsOverlap(cardRect, { start: other.x, end: other.x + other.width })) continue;
-        const otherY = trial.get(other.id)!.y;
-        forbidden.push({ start: otherY - height, end: otherY + geometry.heightsByNode.get(other.id)! });
-      }
-
-      const y = closestFeasibleY(current.y, forbidden);
-      if (y !== current.y) {
-        trial.set(card.id, { x: current.x, y });
-        moved = true;
-      }
-    }
-    if (!moved) break;
-    // Guard the whole tentative sweep: a later endpoint move can swing a
-    // curve back over an earlier card. Keep only a strict subset of the last
-    // accepted collision set. A rejected sweep can still seed the next trial.
-    const remaining = collisions();
-    if (remaining.size >= accepted.size || [...remaining].some((bypass) => !accepted.has(bypass))) continue;
-    for (const card of candidates) positions.set(card.id, trial.get(card.id)!);
-    accepted = remaining;
-  }
 }
 
 export interface LocalGraphGeometry {
@@ -300,7 +191,8 @@ function medianOrder(
     }
     return { crossings, span };
   };
-  const better = (a: ReturnType<typeof score>, b: ReturnType<typeof score>) => a.crossings < b.crossings || (a.crossings === b.crossings && a.span < b.span);
+  const better = (a: ReturnType<typeof score>, b: ReturnType<typeof score>) => a.crossings < b.crossings ||
+    (a.crossings === b.crossings && a.span < b.span);
   const originalScore = score();
   let best = originalScore;
   const bestOrders = new Map(columns.map(column => [column, [...buckets.get(column)!]]));
@@ -385,50 +277,12 @@ function columnYOffsets(
   return positions;
 }
 
-function demandedGaps(graph: LocalGraph, columns: readonly (readonly string[])[], geometry: LocalGraphGeometry,
-  socketRows: ReadonlyMap<string, number>): number[] {
-  if (columns.length < 2) return [];
-  const columnById = new Map<string, number>();
-  for (const [index, ids] of columns.entries()) for (const id of ids) columnById.set(id, index);
-  const intervalsByGap = Array.from({ length: columns.length - 1 }, () => [] as (Band & { takeoff: string })[]);
-  for (const connection of graph.connections.values()) {
-    const from = graph.ports.get(connection.fromPortId), to = graph.ports.get(connection.toPortId);
-    if (!from || !to) continue;
-    const fromColumn = columnById.get(from.nodeId), toColumn = columnById.get(to.nodeId);
-    if (fromColumn === undefined || toColumn === undefined || Math.abs(fromColumn - toColumn) !== 1) continue;
-    const a = socketRows.get(from.nodeId)! + socketOffset(geometry, from, from.nodeId);
-    const b = socketRows.get(to.nodeId)! + socketOffset(geometry, to, to.nodeId);
-    if (a === b) continue; // Horizontal wires occupy no vertical lane interval.
-    intervalsByGap[Math.min(fromColumn, toColumn)]!.push({ start: Math.min(a, b), end: Math.max(a, b), takeoff: (fromColumn < toColumn ? from : to).id });
-  }
-  return intervalsByGap.map(laneGap);
+/** Deterministic quality evidence for direct-wire crossings and occupied span. */
+export interface LocalArrangementScore {
+  readonly crossings: number;
+  readonly span: number;
+  readonly complete: boolean;
 }
-
-function laneGap(intervals: readonly (Band & { takeoff: string })[]): number {
-  const points = intervals.flatMap(interval => [{ y: interval.start, delta: 1, takeoff: interval.takeoff },
-    { y: interval.end, delta: -1, takeoff: interval.takeoff }]).sort((a, b) => a.y - b.y || a.delta - b.delta || compare(a.takeoff, b.takeoff));
-  const activeByTakeoff = new Map<string, number>();
-  let peak = 0;
-  for (const point of points) {
-    const active = (activeByTakeoff.get(point.takeoff) ?? 0) + point.delta;
-    if (active > 0) activeByTakeoff.set(point.takeoff, active); else activeByTakeoff.delete(point.takeoff);
-    peak = Math.max(peak, activeByTakeoff.size);
-  }
-  return Math.max(110, Math.min(250, 150 + Math.max(0, peak - 1) * 12 + (peak > 1 ? 24 : 0)));
-}
-
-function arrangementColumnGap(graph: LocalGraph, positions: ReadonlyMap<string, Point>, geometry: LocalGraphGeometry): number {
-  const columns = new Map<number, string[]>();
-  for (const [id, point] of positions) {
-    const ids = columns.get(point.x) ?? [];
-    ids.push(id); columns.set(point.x, ids);
-  }
-  const ordered = [...columns].sort(([a], [b]) => a - b).map(([, ids]) => ids);
-  return demandedGaps(graph, ordered, geometry, new Map([...positions].map(([id, point]) => [id, point.y])))
-    .reduce((gap, lane) => Math.max(gap, lane), 110);
-}
-
-export interface LocalArrangementScore { readonly crossings: number; readonly span: number; readonly complete: boolean }
 
 /** Count strict inversions without inspecting every pair of links. */
 function countInversions(values: number[]): number {
@@ -479,8 +333,7 @@ export function scoreLocalArrangement(
   let crossings = 0;
   for (const links of corridors.values()) if (links.length > 1) {
     // Break equal takeoff heights by the destination; touching or shared
-    // endpoints are not strict inversions. Different corridors cannot be
-    // compared by endpoint order alone (bypasses may route out of the way).
+    // endpoints are not strict inversions. Compare only the same x corridor.
     links.sort((a, b) => a.leftY - b.leftY || a.rightY - b.rightY);
     crossings += countInversions(links.map(link => link.rightY));
   }
@@ -781,17 +634,13 @@ export function placeLocalGraph(graph: LocalGraph, options: LocalPlacementOption
       const center = Math.floor((fan.length - 1) / 2);
       ordered.forEach((id, i) => { fan[center + (i % 2 ? (i + 1) / 2 : -i / 2)] = id; });
     }
-    if (retainedRoutingEnabled) {
-      medianOrder(graph, buckets, geometry, rowGap, splitRanks);
-    }
+    medianOrder(graph, buckets, geometry, rowGap, splitRanks);
     const localPositions = new Map<string, Point>();
     let x = 0;
     let componentWidth = 0;
     let componentHeight = 0;
     const orderedColumns = [...buckets].sort(([a], [b]) => a - b);
     const yOffsets = columnYOffsets(orderedColumns, adjacency, geometry, rowGap, splitRanks);
-    const gaps = retainedRoutingEnabled && options.columnGap === undefined
-      ? demandedGaps(graph, orderedColumns.map(([, items]) => items), geometry, yOffsets) : [];
     for (let columnIndex = 0; columnIndex < orderedColumns.length; columnIndex += 1) {
       const [, items] = orderedColumns[columnIndex]!;
       let columnWidth = 0;
@@ -803,7 +652,7 @@ export function placeLocalGraph(graph: LocalGraph, options: LocalPlacementOption
         const height = geometry.heightsByNode.get(id)!;
         componentHeight = Math.max(componentHeight, y + height);
       }
-      x += columnWidth + (gaps[columnIndex] ?? columnGap);
+      x += columnWidth + columnGap;
     }
     components.push({ id: [...peers].sort(compare)[0]!, local: localPeers.length > 0, width: componentWidth, height: componentHeight, points: localPositions });
   }
@@ -860,9 +709,6 @@ export function placeLocalGraph(graph: LocalGraph, options: LocalPlacementOption
       result.set(id, { x: columnOffsets[column]!, y: rowOffsets[row]! });
     });
   }
-  // Legacy cubic bypass repair shifts cards based on the obsolete direct-curve
-  // renderer. The gated router validates corridors without moving cards late.
-  if (!retainedRoutingEnabled) clearInitialBypasses(graph, result, geometry);
   geometryByPositions.set(result, { graph, geometry });
   return result;
 }
@@ -1189,10 +1035,7 @@ export function arrangeLocalGraph(
   }
   const componentGap = options.componentGap ?? 180;
   const rowGap = options.rowGap ?? 28;
-  // Pin-conflict clearance follows the demanded routed lane gap, not a stale
-  // 150-unit default. Explicit caller spacing remains authoritative.
-  const columnGap = options.columnGap ?? (retainedRoutingEnabled && fixedPositions.size
-    ? arrangementColumnGap(graph, proposed, actualGeometry) : 150);
+  const columnGap = options.columnGap ?? 150;
   const footprint = (id: string): LocalCardFootprint => ({ width: localWidth(actualGeometry, id), height: heightsByNode.get(id) ?? 90 });
   const result = new Map<string, Point>();
   // Match the same undirected components used by the placement pass. Isolated
@@ -1231,7 +1074,7 @@ export function arrangeLocalGraph(
       // Match the sweep's per-column Y reference, even when the component
       // anchor is in another column. Clearance still sees the real pins.
       const columnShifts = new Map<number, { top: number; dy: number }>();
-      if (retainedRoutingEnabled) for (const id of ids) {
+      for (const id of ids) {
         const fixed = fixedPositions.get(id);
         const point = proposed.get(id)!;
         if (fixed && point.y < (columnShifts.get(point.x)?.top ?? Infinity)) {
@@ -1286,7 +1129,6 @@ export function arrangeLocalGraph(
       occupied.push({ ...card, ...point, component });
     }
   }
-  if (!retainedRoutingEnabled) return result;
   const finalPositions = new Map(currentPositions);
   for (const [id, point] of result) finalPositions.set(id, point);
   // Evaluate the final accepted coordinates, not the canonical ordering that
@@ -1379,7 +1221,7 @@ export function hasReadableLocalConnection(
     if (graph.nodes.get(from.nodeId)?.origin !== 'local' && graph.nodes.get(to.nodeId)?.origin !== 'local') continue;
     // Lanes widen the corridor, not the cards. Budget the widest gap without
     // running a speculative layout or charging each link another row.
-    const bounds = { width: NODE_WIDTH * 2 + (retainedRoutingEnabled ? 250 : 150),
+    const bounds = { width: NODE_WIDTH * 2 + 150,
       height: geometry.heightsByNode.get(from.nodeId)! + geometry.heightsByNode.get(to.nodeId)! + 28 };
     if (fittedCameraScale(viewport.width, viewport.height, bounds.width, bounds.height) >= minimumZoom) return true;
   }

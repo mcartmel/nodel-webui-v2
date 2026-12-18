@@ -5,7 +5,7 @@ import { renderArrangePreview } from './arrange-preview';
 export type StartupShellAction = 'show-now' | 'preview-release' | 'show-all-discovered' | 'arrange-by-connections';
 export type PreviewReleaseReason = PreviewRelease;
 type LayoutCommit = (temporary: boolean) => Promise<LayoutCommandResult>;
-type GroupLayoutKind = 'group' | 'move' | 'arrange';
+type GroupLayoutKind = 'group' | 'move' | 'arrange' | 'resize' | 'undo-resize';
 type GroupLayoutCommand = { commit: LayoutCommit; kind: GroupLayoutKind };
 
 export interface StartupShellCounts {
@@ -236,10 +236,11 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
     if (arrangeTemporary) arrangeTemporary.hidden = true;
     if (arrangeStatus) arrangeStatus.textContent = '';
     if (arrangeTitle) arrangeTitle.textContent = !group ? defaultTitle : group.kind === 'group' ? 'Save group layout'
-      : group.kind === 'move' ? 'Undo move' : 'Undo Arrange';
+      : group.kind === 'move' ? 'Undo move' : group.kind === 'resize' ? 'Save card size' : group.kind === 'undo-resize' ? 'Undo resize' : 'Undo Arrange';
     if (arrangeDescription) {
       if (group) arrangeDescription.textContent = group.kind === 'group' ? 'This move is too large for temporary reload protection. Save all positions together.'
-        : 'Restore the previous layout together, without changing the camera or connections.';
+        : group.kind === 'resize' ? 'Save the requested card size and its layout dependencies together.'
+          : 'Restore the previous layout together, without changing the camera or connections.';
       else {
         arrangeDescription.textContent = 'Reposition automatically placed cards using ';
         const policyLabel = doc.createElement('span');
@@ -356,7 +357,7 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
       if (!group && applied) onArrangeApplied(arrangePolicy);
       if (layoutStatus) {
         if (result.status === 'temporary') layoutStatus.textContent = 'Temporary layout — not saved. Export the current view before reloading.';
-        else if (!group || group.kind === 'group' || !applied) layoutStatus.textContent = applied ? 'Layout saved.' : 'Layout unchanged.';
+        else if (!group || group.kind === 'group' || group.kind === 'resize' || !applied) layoutStatus.textContent = applied ? 'Layout saved.' : 'Layout unchanged.';
         else if (layoutStatus.textContent === 'Layout saved.') layoutStatus.textContent = '';
       }
       if (fromDialog) closeArrange(applied, !token.interrupted);

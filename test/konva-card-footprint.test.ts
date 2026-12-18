@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { decideFootprintRows, CardFootprint, canExpandFootprint, createCardFootprint, footprintHeight, initialFootprintRows, visibleRowBudget } from '../src/experiments/konva-canvas/card-footprint';
+import { decideFootprintRows, CardFootprint, canExpandFootprint, createCardFootprint, footprintHeight, initialFootprintRows, MAX_PHYSICAL_PORT_ROWS, visibleRowBudget } from '../src/experiments/konva-canvas/card-footprint';
 import { readablePortsEnabled } from '../src/experiments/konva-canvas/footprint-preferences';
-import { CARD_HEADER_HEIGHT, NODE_WIDTH, OVERFLOW_RAIL_HEIGHT, OVERFLOW_ROLE_HIT_HEIGHT, PORTS_TOP, PORT_ROW_HEIGHT, cardHeight, cardHeightForPortCounts, edgeCurve, edgeCurves, overflowSocketOffset, portPoint, type FixtureEdge, type FixtureNode, type FixturePort } from '../src/experiments/konva-canvas/fixture';
+import { CARD_HEADER_HEIGHT, NODE_WIDTH, OVERFLOW_RAIL_HEIGHT, OVERFLOW_ROLE_HIT_HEIGHT, PORTS_TOP, PORT_ROW_HEIGHT, cardHeight, cardHeightForPortCounts, overflowSocketOffset, portPoint, type FixtureEdge, type FixtureNode, type FixturePort } from '../src/experiments/konva-canvas/fixture';
+import { directCurves } from '../src/experiments/konva-canvas/direct-wires';
 import { portWheelStep } from '../src/experiments/konva-canvas/port-wheel';
 import { buildLocalGraph } from '../src/experiments/konva-canvas/local-graph';
 import { placeLocalGraph } from '../src/experiments/konva-canvas/local-placement';
@@ -52,8 +53,22 @@ describe('real Konva card footprint', () => {
     expect(decideFootprintRows({ left: 8, right: 1 }, 650, 'auto', current, undefined, limit)).toEqual({ left: 4, right: 1 });
     expect(decideFootprintRows({ left: 0, right: 0 }, 300, 'auto', { left: 10, right: 3 })).toEqual({ left: 10, right: 3 });
     const full = createCardFootprint(many(25, 'port'), true, 650, { mode: 'expand' });
-    expect(full.rows.right).toBe(16);
+    expect(full.rows.right).toBe(25);
+    expect(full.overflowCount('right')).toBe(0);
     expect(full.sized('compact', 650)?.rows.right).toBe(6);
+  });
+
+  it('keeps Auto capped, fits all live ports beyond the automatic limit and permits blank Custom rows', () => {
+    const ports = many(24, 'fit');
+    expect(createCardFootprint(ports, true, 1600).rows.right).toBe(16);
+    const fit = createCardFootprint(ports, true, 1600, { mode: 'expand' });
+    expect(fit.rows.right).toBe(24);
+    const custom = createCardFootprint(ports, true, 1600, { mode: 'custom', rows: 30 });
+    expect(custom.rows).toEqual({ left: 30, right: 30 });
+    expect(custom.overflowCount('right')).toBe(0);
+    expect(custom.height).toBe(footprintHeight({ left: 30, right: 30 }));
+    expect(custom.sized('auto', 650)?.rows.right).toBe(11);
+    expect(() => createCardFootprint([], true, 650, { mode: 'custom', rows: MAX_PHYSICAL_PORT_ROWS + 1 })).toThrow(RangeError);
   });
 
   it('packs dense and pending cards using exactly the reservation the first scene projects', () => {
@@ -148,16 +163,17 @@ describe('real Konva card footprint', () => {
     const target = { ...source, id: 'target', x: 500, footprint: new CardFootprint({ left: 0, right: 0 }) };
     const edge: FixtureEdge = { id: 'edge', from: { nodeId: source.id, portId: 'overflow-alias' }, to: { nodeId: target.id, portId: 'target-port' } };
     target.footprint!.append([port('target-port')]);
-    const routeAfterRoleMix = edgeCurve(edge, new Map([[source.id, source], [target.id, target]]));
+    const wire = () => directCurves(edge, new Map([[source.id, source], [target.id, target]]), 'curved')[0]!;
+    const routeAfterRoleMix = wire();
     expect(routeAfterRoleMix.start.y).toBe(source.y + aliasOnly.railTop('below') + 6);
     expect(routeAfterRoleMix.start.y - (source.y + aliasOnly.railTop('below')))
       .toBe(OVERFLOW_ROLE_HIT_HEIGHT / 2 + 1);
     aliasOnly.move('right', 1);
     expect(aliasOnly.overflowSocketOffset('right', 'above', 'alias')).toBe(12);
     expect(aliasOnly.overflowSocketOffset('right', 'below', 'local')).toBe(12);
-    expect(edgeCurve(edge, new Map([[source.id, source], [target.id, target]])).start.y).toBe(source.y + PORTS_TOP + PORT_ROW_HEIGHT / 2);
+    expect(wire().start.y).toBe(source.y + PORTS_TOP + PORT_ROW_HEIGHT / 2);
     aliasOnly.move('right', 0);
-    expect(edgeCurve(edge, new Map([[source.id, source], [target.id, target]])).start.y)
+    expect(wire().start.y)
       .toBe(source.y + aliasOnly.railTop('below') + 6);
   });
 
@@ -222,11 +238,11 @@ describe('real Konva card footprint', () => {
     expect(portPoint(source, 'published').y).toBeLessThan(source.y + cardHeight(source));
 
     const edges: FixtureEdge[] = ['late-0', 'late-1'].map(id => ({ id, from: { nodeId: source.id, portId: id }, to: { nodeId: peer.id, portId: 'target' } }));
-    const nodes = new Map([[source.id, source], [peer.id, peer]]);
-    const drag = new Map([[source.id, { x: 100, y: 150 }]]);
+    const drag = { x: 100, y: 150 };
+    const nodes = new Map([[source.id, { ...source, ...drag }], [peer.id, peer]]);
     for (const edge of edges) {
-      const route = edgeCurves(edge, nodes, drag);
-      expect(route[0]?.start).toEqual(portPoint(source, edge.from.portId, drag.get(source.id)));
+      const route = directCurves(edge, nodes, 'curved');
+      expect(route[0]?.start).toEqual(portPoint(source, edge.from.portId, drag));
       expect(route.at(-1)?.end).toEqual(portPoint(peer, 'target'));
     }
   });
@@ -239,8 +255,8 @@ describe('real Konva card footprint', () => {
     const compactHeight = cardHeight(origin);
     const latePoint = portPoint(origin, 'later-4');
     const proposed = origin.footprint!.resize('expand')!;
-    expect(proposed.rows.right).toBe(16);
-    expect(proposed.overflowCount('right')).toBe(8);
+    expect(proposed.rows.right).toBe(24);
+    expect(proposed.overflowCount('right')).toBe(0);
     const dragOrigin = card('drag-origin:peer', [], true, 0, compactHeight + 28);
     const dragLive = card('peer', [], true, 600, 0);
     expect(canExpandFootprint(origin, proposed, [origin, dragOrigin, dragLive])).toBe(false);
@@ -305,8 +321,8 @@ describe('real Konva card footprint', () => {
     expect(footprint.attachment('late-23')).toEqual({ side: 'right', direction: 'below', role: 'alias' });
     footprint.reveal('left-29');
     const expanded = footprint.resize('expand', ['left-29', 'late-23'])!;
-    expect(expanded.attachment('late-23')).toEqual({ side: 'right', row: 15 });
-    expect(expanded.start('left')).toBe(14);
+    expect(expanded.attachment('late-23')).toEqual({ side: 'right', row: 23 });
+    expect(expanded.start('left')).toBe(0);
     const compact = expanded.resize('compact', ['left-29', 'late-23'])!;
     expect(compact.attachment('left-29')).toEqual({ side: 'left', row: 3 });
     expect(compact.attachment('late-23')).toEqual({ side: 'right', direction: 'below', role: 'alias' });

@@ -16,6 +16,15 @@
   --nodel-topology-event-strong: 15 118 110;
   --nodel-topology-selection: #b45309;
   --nodel-topology-membership: 109 40 217;
+  --topology-canvas: 233 237 242;
+  --topology-card-edge: 135 148 164;
+  --topology-card-edge-overview: 105 121 139;
+  --topology-card-muted: 241 244 247;
+  --topology-card-header: 238 242 247;
+  --topology-card-muted-header: 222 229 237;
+  --topology-card-secondary: 90 103 117;
+  --topology-muted-text: 78 91 105;
+  --topology-grid-opacity: 1;
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
@@ -38,10 +47,34 @@
   --nodel-topology-event-strong: 94 234 212;
   --nodel-topology-selection: #fbbf24;
   --nodel-topology-membership: 196 181 253;
+  --topology-canvas: 17 21 27;
+  --topology-card-edge: 82 96 115;
+  --topology-card-edge-overview: 120 136 157;
+  --topology-card-muted: 31 38 48;
+  --topology-card-header: 54 63 76;
+  --topology-card-muted-header: 44 54 67;
+  --topology-card-secondary: 163 175 187;
+  --topology-muted-text: 184 197 210;
+  --topology-grid-opacity: 1;
 }
 
 @media (forced-colors: active) {
-  :root, :root[data-theme] { --nodel-topology-selection: Highlight; }
+  :root, :root[data-theme] {
+    --nodel-topology-selection: Highlight;
+    --topology-canvas-paint: Canvas;
+    /* Field and ButtonFace can both resolve to Canvas. Blend the user's colours instead. */
+    --topology-card-paint: color-mix(in srgb, Canvas 94%, CanvasText);
+    --topology-muted-card-paint: color-mix(in srgb, Canvas 86%, CanvasText);
+    --topology-card-edge-paint: CanvasText;
+    --topology-card-text-paint: CanvasText;
+    --topology-card-secondary-paint: CanvasText;
+    --topology-muted-text-paint: CanvasText;
+    --topology-card-header-paint: color-mix(in srgb, Canvas 90%, CanvasText);
+    --topology-muted-header-paint: color-mix(in srgb, Canvas 80%, CanvasText);
+    --topology-active-edge-paint: Highlight;
+    --topology-membership-paint: LinkText;
+    --topology-marquee-paint: color-mix(in srgb, LinkText 13%, transparent);
+  }
   .canvas-stage:focus-visible { outline-color: Highlight; }
 }
 
@@ -107,7 +140,8 @@ h1 { margin: 0; font-size: 17px; line-height: 1.2; font-weight: 650; letter-spac
 .view-controls .view-preferences > button { min-width: 64px; }
 .view-controls .view-preferences > button:disabled { opacity: .5; cursor: not-allowed; }
 .view-popover { position: fixed; z-index: 8; width: min(330px, calc(100vw - 24px)); max-height: calc(100vh - 24px); overflow: auto; padding: 12px; border: 1px solid rgb(var(--nodel-border)); border-radius: 9px; background: rgb(var(--nodel-surface)); color: rgb(var(--nodel-fg)); box-shadow: 0 8px 28px rgb(0 0 0 / .18); }
-.view-popover[hidden], [data-wire-preferences][hidden], [data-wire-comparison][hidden], [data-wire-comparison-note][hidden] { display: none; }
+.view-popover[hidden], .view-popover fieldset[hidden] { display: none; }
+.wire-choice svg.wire-preview { fill: none; stroke: currentColor; stroke-width: 2; opacity: .75; }
 .view-popover fieldset { display: grid; gap: 3px; min-width: 0; margin: 0 0 12px; padding: 0; border: 0; }
 .view-popover legend { margin-bottom: 6px; color: rgb(var(--nodel-fg)); font-size: 12px; font-weight: 650; }
 .view-popover [data-wire-visibility] .wire-choice, .view-popover [data-node-detail] .wire-choice { grid-template-columns: 18px 1fr; }
@@ -116,12 +150,7 @@ h1 { margin: 0; font-size: 17px; line-height: 1.2; font-weight: 650; letter-spac
 .wire-choice:focus-within { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 1px; }
 .wire-choice input { margin: 0 0 0 4px; accent-color: rgb(var(--nodel-accent)); }
 .wire-choice small { display: block; color: rgb(var(--nodel-muted)); font-size: 10px; }
-.wire-preview { display: block; width: 46px; height: 18px; background-repeat: no-repeat; background-position: center; }
-.wire-preview-routed { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='46' height='18' viewBox='0 0 46 18'%3E%3Cpath d='M2 14h12q5 0 5-5V7q0-3 4-3h21' fill='none' stroke='%23737780' stroke-width='2'/%3E%3C/svg%3E"); }
-.wire-preview-curved, .wire-preview-auto { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='46' height='18' viewBox='0 0 46 18'%3E%3Cpath d='M2 14C17 14 11 4 23 4s8 8 21 8' fill='none' stroke='%23737780' stroke-width='2'/%3E%3C/svg%3E"); }
-.wire-preview-auto { position: relative; }
 .theme-control { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: rgb(var(--nodel-muted)); font-size: 12px; }
-.view-popover [data-wire-comparison-note] { margin: 5px 0 0; color: rgb(var(--nodel-muted)); font-size: 10px; }
 
 .size-control { display: flex; align-items: center; gap: 6px; color: rgb(var(--nodel-muted)); font-size: 12px; }
 
@@ -135,7 +164,7 @@ h1 { margin: 0; font-size: 17px; line-height: 1.2; font-weight: 650; letter-spac
 
 .view-controls button:focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 2px; }
 
-.diagram { position: relative; min-height: 0; flex: 1; overflow: hidden; margin-top: 14px; border: 1px solid rgb(var(--nodel-border)); border-radius: 10px; background-color: rgb(var(--nodel-bg)); background-image: radial-gradient(rgb(var(--nodel-border) / .75) .75px, transparent .75px); background-size: 20px 20px; }
+.diagram { position: relative; min-height: 0; flex: 1; overflow: hidden; margin-top: 14px; border: 1px solid rgb(var(--nodel-border)); border-radius: 10px; background-color: var(--topology-canvas-paint, rgb(var(--topology-canvas))); background-image: radial-gradient(rgb(var(--nodel-border) / var(--topology-grid-opacity, 1)) .75px, transparent .75px); background-size: 20px 20px; }
 
 .topology-startup-scrim { position: absolute; z-index: 4; inset: 0; display: grid; place-items: center; background: rgb(var(--nodel-bg) / .9); }
 .topology-startup-scrim[hidden], .topology-activity[hidden] { display: none; }
@@ -162,7 +191,6 @@ h1 { margin: 0; font-size: 17px; line-height: 1.2; font-weight: 650; letter-spac
 
 .canvas-stage { position: absolute; inset: 0; touch-action: none; }
 .canvas-stage:focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: -2px; }
-
 .canvas-failure { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; color: rgb(var(--nodel-muted)); font-size: 14px; }
 .canvas-failure.is-visually-hidden { position: fixed !important; inset: auto !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; display: block !important; }
 

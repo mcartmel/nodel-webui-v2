@@ -2,6 +2,7 @@ import './startup-shell';
 import type { startLocalPreview, startRememberedLocalPreview, PreviewCallbacks, RememberedPreviewCallbacks } from './preview-coordinator';
 import type { createLocalRenderer, createRememberedLocalRenderer } from './main';
 import { getPageEnrichmentLimiter } from './enrichment-limiter';
+import { startRememberedRead } from './remembered-map-adapter';
 import type { RememberedViewState } from './remembered-view-state';
 import type { RememberedOwnerEvidence } from './remembered-map-evidence';
 
@@ -14,6 +15,7 @@ const summary = document.querySelector<HTMLElement>('[data-fixture-summary]');
 // Off never opens the durable store on startup or mutates it. Explicit export may read its layout.
 // Explicit off preserves the live-only rollback path; synthetic mode stays isolated.
 const remembered = localMode && url.searchParams.get('rememberedMap') !== 'off';
+const initialRead = remembered ? startRememberedRead(url.pathname) : undefined;
 type LegacyRun = ReturnType<typeof startLocalPreview>;
 type RememberedRun = ReturnType<typeof startRememberedLocalPreview>;
 type View = Awaited<ReturnType<typeof createLocalRenderer>> | ReturnType<typeof createRememberedLocalRenderer>;
@@ -54,6 +56,7 @@ function onPageHide(event: PageTransitionEvent) {
     return;
   }
   disposed = true;
+  initialRead?.cancel();
   preview?.cancel();
   view?.dispose();
   state?.dispose();
@@ -76,6 +79,7 @@ function onPageShow(event: PageTransitionEvent) {
 function renderFailed() {
   if (!active()) return;
   failed = true;
+  initialRead?.cancel();
   preview?.cancel();
   view?.dispose();
   state?.dispose();
@@ -133,7 +137,7 @@ if (localMode && shell) {
       state = new RememberedViewState();
       const storage = state;
       const run = startRememberedLocalPreview(shell, callbacks, {
-        limiter, readCache: signal => storage.read(signal),
+        limiter, readCache: signal => storage.read(signal, initialRead?.adapter),
         accepted(_graph, batch) {
           if (transferred) return;
           for (const result of batch.results) ownerEvidence.set(result.owner.key, evidence.rememberedOwnerEvidence(result));

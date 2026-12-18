@@ -37,6 +37,48 @@ export function adaptiveWireOpacity(scale: number): number {
   return 1;
 }
 
+/** Smooth CSS-pixel border width: a legible overview edge without scaling the hit target. */
+export function cardStrokeWidth(scale: number): number {
+  return visibilityAt(scale, cardStrokeStops);
+}
+
+export type CardEdgeRgb = readonly [red: number, green: number, blue: number];
+
+/** Blend overview and working-scale edges across the 30% detail boundary. */
+export function cardEdgeColor(scale: number, overview: CardEdgeRgb, normal: CardEdgeRgb): string {
+  const t = visibilityAt(scale, cardEdgeStops);
+  const channel = (index: 0 | 1 | 2) => Math.round(overview[index] + (normal[index] - overview[index]) * t);
+  return `rgb(${channel(0)} ${channel(1)} ${channel(2)})`;
+}
+
+/** Clamp all outlines continuously, leaving most of the shortest tile dimension filled. */
+export function insetCardStroke(width: number, height: number, desired: number): number {
+  return Math.min(desired, Math.max(0, Math.min(width, height) * .22));
+}
+
+/** Visible height *inside* the edge, not a stripe hidden under the outline. */
+export function overviewStripHeight(height: number, worldPerPixel: number): number {
+  return Math.min(1.6 * worldPerPixel, Math.max(0, height * .38 - .5 * worldPerPixel));
+}
+
+const cardStrokeStops = [[.05, 1], [.1, 1.15], [.25, 1.2], [.5, 1.1], [1, 1]] as const;
+const cardEdgeStops = [[.25, 0], [.35, 1]] as const;
+const gridOpacityStops = [[.1, 0], [.25, .3], [.5, .65], [.75, .9], [1, 1]] as const;
+
+function visibilityAt(scale: number, points: readonly (readonly [number, number])[]): number {
+  const s = Math.max(0, Number.isFinite(scale) ? scale : 0);
+  if (s <= points[0]![0]) return points[0]![1];
+  for (let i = 1; i < points.length; i += 1) {
+    const [x1, y1] = points[i]!; const [x0, y0] = points[i - 1]!;
+    if (s <= x1) return y0 + (y1 - y0) * (s - x0) / (x1 - x0);
+  }
+  return 1;
+}
+
+export function gridDotOpacity(scale: number): number {
+  return visibilityAt(scale, gridOpacityStops);
+}
+
 export function detailBand(scale: number, previous: 'detailed' | 'intermediate' | 'overview' | 'network' = 'detailed') {
   // Enter/leave thresholds differ slightly to prevent flicker around boundaries.
   if (previous === 'detailed' && scale >= .60) return 'detailed';

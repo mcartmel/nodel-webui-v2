@@ -79,13 +79,11 @@
           <div class="view-preferences">
             <button type="button" data-view-preferences aria-expanded="false" aria-controls="topology-view-popover" disabled>View</button>
             <section id="topology-view-popover" class="view-popover" data-view-popover aria-label="View preferences" hidden>
-              <fieldset data-wire-preferences hidden>
+              <fieldset data-direct-preferences hidden>
                 <legend>Wire style</legend>
-                <label class="wire-choice"><input type="radio" name="wire-style" value="routed" data-wire-choice> <span class="wire-preview wire-preview-routed" aria-hidden="true"></span><span>Routed</span></label>
-                <label class="wire-choice"><input type="radio" name="wire-style" value="curved" data-wire-choice> <span class="wire-preview wire-preview-curved" aria-hidden="true"></span><span>Curved</span></label>
-                <label class="wire-choice"><input type="radio" name="wire-style" value="automatic" data-wire-choice> <span class="wire-preview wire-preview-auto" aria-hidden="true"></span><span>Automatic <small>Chooses per wire</small></span></label>
-                <label class="wire-choice" data-wire-comparison hidden><input type="radio" name="wire-style" value="whole-map" data-wire-choice> <span class="wire-preview wire-preview-routed" aria-hidden="true"></span><span data-whole-map-label>Automatic · whole map</span></label>
-                <p data-wire-comparison-note hidden>Preview only — wire preference not saved</p>
+                <label class="wire-choice"><input type="radio" name="direct-style" value="straight" data-direct-style> <svg class="wire-preview" aria-hidden="true" viewBox="0 0 46 18"><path d="M2 15H10L36 3H44"/></svg> Straight</label>
+                <label class="wire-choice"><input type="radio" name="direct-style" value="curved" data-direct-style checked> <svg class="wire-preview" aria-hidden="true" viewBox="0 0 46 18"><path d="M2 15H10C23 15 23 3 36 3H44"/></svg> Curved</label>
+                <label class="wire-choice"><input type="radio" name="direct-style" value="soft" data-direct-style> <svg class="wire-preview" aria-hidden="true" viewBox="0 0 46 18"><path d="M2 15H10C16 15 30 3 36 3H44"/></svg> Soft directional</label>
               </fieldset>
               <fieldset data-wire-visibility hidden>
                 <legend>Wire visibility</legend>

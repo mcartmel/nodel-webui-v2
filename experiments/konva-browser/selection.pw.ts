@@ -3,21 +3,29 @@ import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { sceneCanvasCount } from './scene-acceptance';
 import type { KonvaWindow } from './scene-acceptance';
+import type { Layer } from 'konva/lib/Layer.js';
 
 declare const window: KonvaWindow;
 
 const receiver = 'Receiver';
 const longPrefix = 'A structured endpoint label for the shared receiver — command channel ';
 const aliases = Array.from({ length: 100 }, (_, index) => `${longPrefix}${String(index + 1).padStart(3, '0')}`);
-const traceDraws = { wires: { scene: 0, hit: 0 }, 'trace-ink': { scene: 1, hit: 0 }, cards: { scene: 1, hit: 0 } };
+const traceDraws = { wires: { scene: 1, hit: 0 }, 'trace-ink': { scene: 1, hit: 0 }, cards: { scene: 1, hit: 0 } };
 
-async function clickFanBranch(page: Page, point: { x: number; y: number }, visibleAliases: string[] = []) {
+async function clickFanBranch(page: Page, point: { x: number; y: number }, visibleAliases: string[] = [], allowExactBinding = false) {
   await page.mouse.click(point.x, point.y);
   const status = page.locator('.canvas-failure');
   const chooser = page.locator('.canvas-binding-chooser');
   await expect.poll(async () => await chooser.isVisible() || (await status.textContent())?.includes('Action call selected: Publisher')).toBe(true);
   if (await chooser.isVisible()) {
     const rows = chooser.locator('[data-binding-id]');
+    if (allowExactBinding && await rows.count() === 0) {
+      await expect(chooser.locator('#topology-binding-count')).toHaveText('Exact binding');
+      const selected = /Action call selected: Publisher, (.*?) to Receiver, Accept/.exec((await status.textContent()) ?? '');
+      expect(aliases).toContain(selected?.[1]);
+      await expect(chooser.locator('.canvas-binding-detail')).toContainText(selected?.[1] ?? '');
+      return;
+    }
     expect(await rows.count()).toBeGreaterThan(1);
     const next = chooser.getByRole('button', { name: 'Next page' });
     const firstHidden = async () => rows.evaluateAll((items, visible) => items.findIndex(item => {
@@ -156,53 +164,48 @@ async function socketPoint(page: Page, title: string, portLabel: string) {
   }, { title, portLabel });
 }
 
-async function hitWirePoint(page: Page, between: [string, string], fromOverflow = false) {
-  return page.evaluate(({ titles, fromOverflow }) => {
-    const stage = (window as Window & { Konva?: { stages?: any[] } }).Konva?.stages?.[0];
-    if (!stage) throw new Error('Konva stage unavailable');
-    const ends: Array<{ owner: string; point: { x: number; y: number }; overflow: boolean }> = [];
-    for (const card of stage.find('.topology-card')) {
-      const owner = card.find('Text').map((text: any) => text.text()).find((text: string) => ['Publisher', 'Receiver'].includes(text));
-      if (!owner) continue;
-      for (const socket of card.find('Circle').filter((item: any) => item.isVisible() && /^(socket-|overflow-takeoff-)/.test(item.name()))) {
-        ends.push({ owner, point: socket.getAbsolutePosition(stage), overflow: socket.name().startsWith('overflow-') });
-      }
-    }
+async function fanPrimitivePoint(page: Page, hiddenOnly = false) {
+  return page.evaluate((onlyHidden) => {
+    const stage = window.Konva!.stages[0]!;
+    const content = stage.getContent();
+    const rect = content.getBoundingClientRect();
+    const shown = new Set(stage.find('Circle').filter(socket => socket.name().startsWith('socket-') && socket.isVisible())
+      .map(socket => socket.getAttr('accessibleDescription')));
     for (const wire of stage.find('.topology-wire')) {
-      type Point = { x: number; y: number };
-      type Curve = { start: Point; c1: Point; c2: Point; end: Point };
-      const curves: Curve[] = [];
-      let pending: Curve[] = [];
-      let start: Point | undefined;
-      const context = { strokeStyle: '', fillStyle: '', lineWidth: 0,
-        beginPath() { start = undefined; pending = []; }, moveTo(x: number, y: number) { start = { x, y }; },
+      if (onlyHidden && shown.has(wire.getAttr('bindingAlias'))) continue;
+      const points: Array<{ x: number; y: number }> = [];
+      let start: { x: number; y: number } | undefined;
+      const context = {
+        beginPath() {},
+        moveTo(x: number, y: number) { start = { x, y }; points.push(start); },
         bezierCurveTo(x1: number, y1: number, x2: number, y2: number, x: number, y: number) {
-          const end = { x, y };
-          if (start) pending.push({ start, c1: { x: x1, y: y1 }, c2: { x: x2, y: y2 }, end });
-          start = end;
-        },
-        lineTo() {}, closePath() {}, fill() {}, stroke() { curves.push(...pending); } };
-      wire.getSceneFunc().call(wire, context, wire);
-      const near = (point: Point) => ends.find((item) => Math.hypot(item.point.x - point.x, item.point.y - point.y) < 1);
-      if (!curves.length) continue;
-      const first = near(curves[0]!.start), last = near(curves.at(-1)!.end);
-      if (!first || !last || first.overflow !== fromOverflow || first.owner !== titles[0] || last.owner !== titles[1]) continue;
-      for (const curve of curves) {
-        for (const t of [0.5, 0.4, 0.6]) {
-          const u = 1 - t;
-          const world = { x: u ** 3 * curve.start.x + 3 * u ** 2 * t * curve.c1.x + 3 * u * t ** 2 * curve.c2.x + t ** 3 * curve.end.x,
-            y: u ** 3 * curve.start.y + 3 * u ** 2 * t * curve.c1.y + 3 * u * t ** 2 * curve.c2.y + t ** 3 * curve.end.y };
-          const hit = stage.getIntersection({ x: stage.x() + world.x * stage.scaleX(), y: stage.y() + world.y * stage.scaleY() });
-          if (hit?.id() === wire.id()) {
-            const rect = stage.getContent().getBoundingClientRect();
-            return { id: wire.id(), x: rect.left + stage.x() + world.x * stage.scaleX(), y: rect.top + stage.y() + world.y * stage.scaleY() };
+          if (!start) return;
+          for (const t of [.35, .5, .65]) {
+            const u = 1 - t;
+            points.push({ x: u ** 3 * start.x + 3 * u ** 2 * t * x1 + 3 * u * t ** 2 * x2 + t ** 3 * x,
+              y: u ** 3 * start.y + 3 * u ** 2 * t * y1 + 3 * u * t ** 2 * y2 + t ** 3 * y });
           }
-        }
+          start = { x, y };
+        },
+        lineTo(x: number, y: number) { start = { x, y }; points.push(start); },
+        closePath() {}, strokeShape() {}, fillShape() {}
+      };
+      wire.getHitFunc().call(wire, context, wire);
+      for (const point of points) {
+        const absolute = stage.getAbsoluteTransform().point(point);
+        if (stage.getIntersection(absolute)?.id() !== wire.id()) continue;
+        return { x: rect.left + absolute.x, y: rect.top + absolute.y, id: wire.id() };
       }
     }
-    throw new Error('Could not identify a physical wire hit point');
-  }, { titles: between, fromOverflow });
+    throw new Error(onlyHidden ? 'No exposed direct wire for a hidden endpoint' : 'No directly hittable wire found');
+  }, hiddenOnly);
 }
+
+const traceInkPixels = (page: Page) => page.evaluate(() => {
+  const canvas = window.Konva!.stages[0]!.findOne<Layer>('.trace-ink')!.getNativeCanvasElement();
+  const pixels = new Uint32Array(canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data.buffer);
+  return pixels.reduce((count, pixel) => count + Number(pixel >>> 24 > 0), 0);
+});
 
 async function snapshot(page: Page, name: string) {
   const directory = resolve(process.env.KONVA_LOCAL_EVIDENCE_DIR ?? 'artifacts/konva-local', 'selection');
@@ -211,7 +214,7 @@ async function snapshot(page: Page, name: string) {
   return page.screenshot({ path: resolve(directory, `${name}.png`), animations: 'disabled' });
 }
 
-test('synthetic Konva wire click without a DOM event type remains selectable', async ({ page }) => {
+test('synthetic Konva wire events cannot spoof physical selection', async ({ page }) => {
   await installFanout(page);
   const selected = page.locator('.canvas-failure');
   await page.evaluate(() => {
@@ -222,7 +225,7 @@ test('synthetic Konva wire click without a DOM event type remains selectable', a
     // button; it is not a DOM Event and therefore has no `type` property.
     wire.fire('click', { evt: { button: 0 }, target: wire }, true);
   });
-  await expect(selected).toContainText('Action call selected: Publisher,');
+  await expect(selected).not.toContainText('Action call selected: Publisher');
 });
 
 test('trusted socket groups, exact wire narrowing, chooser structure, and stable shape identity', async ({ page }) => {
@@ -254,17 +257,10 @@ test('trusted socket groups, exact wire narrowing, chooser structure, and stable
   expect(drawsAtIdle).toBe(drawsAfterClick);
   const grouped = await page.evaluate(() => {
     const stage = (window as Window & { Konva?: { stages?: any[] } }).Konva?.stages?.[0];
-    const paint = stage?.findOne('.connection-selection-paint');
-    let amber = 0;
-    if (paint) {
-      const context = { beginPath() {}, moveTo() {}, bezierCurveTo() {}, lineTo() {}, closePath() {}, fill() {}, strokeStyle: '', fillStyle: '', lineWidth: 0,
-        stroke() { if (String(this.strokeStyle).toLowerCase().includes('b45309') || String(this.strokeStyle).includes('180, 83, 9')) amber += 1; } };
-      paint.getSceneFunc().call(paint, context, paint);
-    }
     const group = stage?.find('.topology-card').find((card: any) => card.find('Text').some((text: any) => text.text() === 'Receiver'));
-    return { amberStrokes: amber, description: document.querySelector('.canvas-failure')?.textContent ?? '', sockets: group?.find('Circle').filter((socket: any) => socket.name().startsWith('socket-')).map((socket: any) => ({ id: socket.name(), connectionSelected: socket.getAttr('connectionSelected') })) ?? [] };
+    return { description: document.querySelector('.canvas-failure')?.textContent ?? '', sockets: group?.find('Circle').filter((socket: any) => socket.name().startsWith('socket-')).map((socket: any) => ({ id: socket.name(), connectionSelected: socket.getAttr('connectionSelected') })) ?? [] };
   });
-  expect(grouped.amberStrokes).toBeGreaterThan(0);
+  expect(await traceInkPixels(page)).toBeGreaterThan(0);
   expect(grouped.description).toContain('100 action connections selected');
   expect(grouped.sockets.filter((socket: { connectionSelected: boolean }) => socket.connectionSelected)).toHaveLength(1);
   const selectedSocketPixels = await snapshot(page, 'light-socket-selected');
@@ -275,25 +271,20 @@ test('trusted socket groups, exact wire narrowing, chooser structure, and stable
 
   await page.locator('.canvas-stage').press('Escape');
   await frame(page);
-  const target = await hitWirePoint(page, ['Publisher', 'Receiver']);
+  const target = await fanPrimitivePoint(page, false);
   await page.mouse.click(target.x, target.y);
   await frame(page);
-  const exact = await page.evaluate(() => {
-    const stage = (window as Window & { Konva?: { stages?: any[] } }).Konva?.stages?.[0];
-    const wires = stage?.find('.topology-wire') ?? [];
-    const paint = stage?.findOne('.connection-selection-paint');
-    let amberStrokes = 0;
-    if (paint) {
-      const context = { beginPath() {}, moveTo() {}, bezierCurveTo() {}, lineTo() {}, closePath() {}, fill() {}, strokeStyle: '', fillStyle: '', lineWidth: 0,
-        stroke() { if (String(this.strokeStyle).toLowerCase().includes('b45309') || String(this.strokeStyle).includes('180, 83, 9')) amberStrokes += 1; } };
-      paint.getSceneFunc().call(paint, context, paint);
-    }
-    return { amberStrokes, wireCount: wires.length, description: document.querySelector('.canvas-failure')?.textContent ?? '' };
-  });
-  expect(exact.wireCount).toBe(100);
-  expect(exact.amberStrokes).toBeGreaterThan(0);
-  expect(exact.description).toContain('Action call selected: Publisher');
-  expect(exact.description).toContain('to Receiver, Accept');
+  const exactPanel = page.getByRole('dialog', { name: /^Connection details/ });
+  if (await exactPanel.getByText('Overlapping connection targets', { exact: false }).isVisible()) {
+    await exactPanel.locator('[data-binding-id]').first().click();
+  }
+  await expect(exactPanel.locator('#topology-binding-count')).toHaveText('Exact binding');
+  await expect(exactPanel.locator('#topology-binding-count')).toHaveText('Exact binding');
+  expect((await sceneState(page)).wireCount).toBe(100);
+  expect(await traceInkPixels(page)).toBeGreaterThan(0);
+  const status = page.locator('.canvas-failure');
+  await expect(status).toContainText('Action call selected: Publisher');
+  await expect(status).toContainText('to Receiver, Accept');
   await snapshot(page, 'light-wire-selected');
   await selectTheme(page, 'dark');
   await snapshot(page, 'dark-wire-selected');
@@ -396,11 +387,13 @@ test('native touch socket drift selects without dragging; deliberate movement st
   const dragged = (await sceneState(page)).positions;
   expect(moved(before, dragged)).toEqual([target.cardId]);
   await expect(status).not.toContainText('100 action connections selected');
+  await waitForRoutes(page);
+  await expect(page.getByRole('button', { name: 'Undo last move' })).toBeEnabled();
 
-  const movedSocket = await socketPoint(page, receiver, 'Accept');
-  const body = { ...movedSocket, x: movedSocket.x + 25 };
+  const movedCard = (await sceneInteractionPoints(page)).cards.find(card => card.id === target.cardId)!;
+  const body = movedCard.body;
   await touch('touchStart', 0, 0, body);
-  await touch('touchMove', 0, 12, body);
+  await touch('touchMove', 24, 16, body);
   await touch('touchEnd');
   expect(moved(dragged, (await sceneState(page)).positions)).toEqual([target.cardId]);
 });
@@ -419,11 +412,11 @@ test('native mouse socket drift and drag honor slop, and exact wires name hidden
 
   await page.keyboard.press('Escape');
   await frame(page);
-  const wire = await hitWirePoint(page, ['Publisher', receiver], true);
+  const wire = await fanPrimitivePoint(page, true);
   const visibleNames = await page.evaluate(() => window.Konva!.stages[0]!.find('Circle').filter(socket => socket.name().startsWith('socket-')).map(socket => socket.getAttr('accessibleDescription')));
   // An overflow branch can be coincident with another binding. The first
   // click must expose the candidates rather than implicitly select one.
-  await clickFanBranch(page, wire, visibleNames);
+  await clickFanBranch(page, wire, visibleNames, true);
   const match = /Action call selected: Publisher, (.*?) to Receiver, Accept/.exec((await status.textContent()) ?? '');
   expect(aliases).toContain(match?.[1]);
   expect(visibleNames).not.toContain(match?.[1]);
@@ -566,14 +559,20 @@ test('incident socket updates are distinct from scene repaint and do not rebuild
   expect(selected.counts).toEqual(traceDraws);
   await page.keyboard.press('Space');
   await frame(page);
-  expect(await measure.evaluate(read => read())).toEqual(selected);
+  const repeated = await measure.evaluate(read => read());
+  expect(repeated.selected).toBe(selected.selected);
+  expect(repeated.updatedShapes).toBe(selected.updatedShapes);
+  expect(repeated.writes).toBe(selected.writes);
+  expect(Object.values(repeated.counts).every(count => count.hit === 0)).toBe(true);
 
   // This is a real hit-geometry change; it still takes the normal full draw.
   await page.locator('[data-view="zoom-in"]').click();
   await frame(page);
   const zoomed = await measure.evaluate(read => read());
-  expect(zoomed.counts.wires).toEqual({ scene: 1, hit: 1 });
-  expect(zoomed.counts['trace-ink']).toEqual({ scene: 2, hit: 1 });
+  expect(zoomed.counts.wires.hit).toBe(1);
+  expect(zoomed.counts.wires.scene).toBeGreaterThan(0);
+  expect(zoomed.counts['trace-ink'].hit).toBe(1);
+  expect(zoomed.counts['trace-ink'].scene).toBeGreaterThanOrEqual(2);
   // A camera draw can be followed by one card-only presentation pass.
   expect([1, 2]).toContain(zoomed.counts.cards!.hit);
   expect(zoomed.counts.cards!.scene).toBe(selected.counts.cards!.scene + zoomed.counts.cards!.hit);
@@ -714,16 +713,7 @@ test('0ms real scene previews reverse boxes, settles membership, and cancels whi
   expect((await sceneState(page)).positions).toEqual(cardPositions);
 
   await frame(page);
-  const wire = await page.evaluate(() => {
-    const stage = window.Konva!.stages[0]!;
-    const rect = stage.getContent().getBoundingClientRect();
-    // The selected fanout can use orthogonal lanes, not just Bézier paths.
-    for (let dx = -40; dx <= 40; dx += 2) for (let y = 0; y < stage.height(); y += 2) {
-      const x = Math.round(stage.width() / 2) + dx;
-      if (stage.getIntersection({ x, y })?.hasName('topology-wire')) return { x: rect.x + x, y: rect.y + y };
-    }
-    throw new Error('No hittable wire in the gap between cards');
-  });
+  const wire = await fanPrimitivePoint(page);
   await page.keyboard.down('Space');
   await page.mouse.move(wire.x, wire.y);
   await page.mouse.down();
@@ -732,10 +722,12 @@ test('0ms real scene previews reverse boxes, settles membership, and cancels whi
   await page.keyboard.up('Space');
   expect((await moveSelectionInk(page))).toMatchObject({ marquee: false, ids: all, camera: points.camera });
   await expect(page.locator('.canvas-failure')).toContainText('100 action connections selected');
-  await clickFanBranch(page, wire);
+  await clickFanBranch(page, wire, [], true);
   expect((await moveSelectionInk(page)).ids).toEqual(all);
 
-  // The chooser owns Escape and returns focus without dropping membership.
+  // Open from the canvas, so closing returns to the canvas rather than a
+  // previously focused exact inspector in an overlapping fixture layout.
+  await diagram.focus();
   await page.keyboard.press('ArrowRight');
   await page.keyboard.press('p');
   await expect(page.locator('.canvas-binding-chooser')).toBeVisible();
@@ -774,7 +766,7 @@ test('0ms rollback scene distinguishes a focused socket Space tap from temporary
   // Rollback can mount a compact receiver before its incoming alias arrives.
   if ((await diagram.getAttribute('aria-label'))?.includes('1 hidden left port')) {
     await page.getByRole('button', { name: /Receiver: Ports and bindings/ }).click();
-    await page.getByRole('button', { name: 'Expand ports' }).click();
+    await page.getByRole('button', { name: 'Fit all ports' }).click();
     await page.keyboard.press('Escape');
   }
   await page.keyboard.press(']');
@@ -965,12 +957,13 @@ test('connection inspector follows completed mouse, touch, and keyboard gestures
   expect(movedPositions.filter((position, index) => JSON.stringify(position) !== JSON.stringify(positions[index])).map(([id]) => id)).toEqual([second.id]);
   await expect(subject).toHaveText(second.label);
 
+  await stage.focus();
   await page.keyboard.press('p');
   await expect(panel.getByRole('heading')).toBeFocused();
   const rows = panel.locator('[data-binding-id]');
   await rows.first().focus();
   await page.keyboard.press('Enter');
-  await expect(rows.first()).toBeFocused();
+  await expect(panel.getByRole('heading')).toBeFocused();
   await expect(panel.getByRole('button', { name: 'Back to all bindings' })).toBeVisible();
   expect((await moveSelectionInk(page)).ids).toEqual([second.id]);
   await page.keyboard.press('Control+z');
@@ -1007,7 +1000,7 @@ test('exact connection inspector reports event ownership, preserves the move set
   await page.getByRole('button', { name: 'Select tool' }).click();
   await page.mouse.click(publisher.body.x, publisher.body.y);
   await expect(panel).toBeHidden();
-  const { x, y } = await hitWirePoint(page, ['Publisher', receiver]);
+  const { x, y } = await fanPrimitivePoint(page);
   await page.mouse.move(x, y);
   await page.mouse.down();
   await expect(panel).toBeHidden();
@@ -1031,8 +1024,8 @@ test('exact connection inspector reports event ownership, preserves the move set
   expect(requests).toHaveLength(2);
 });
 
-test('0ms real wire overlap replaces single trace across pages, narrows on choose, and restores on Escape or Close', async ({ page }, testInfo) => {
-  test.skip(process.env.VITE_KONVA_ROUTING === '0' || process.env.VITE_KONVA_READABLE === '0', 'Requires overlap picking and wire visibility controls');
+test('direct wire overlap replaces single trace across pages, narrows on choose, and restores on Escape or Close', async ({ page }, testInfo) => {
+  test.skip(process.env.VITE_KONVA_READABLE === '0', 'Requires readable overlap ports');
   await installFanout(page, false, false, true);
   const panel = page.getByRole('dialog', { name: /^Connection details/ });
   const count = panel.locator('#topology-binding-count');

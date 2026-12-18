@@ -21,7 +21,7 @@ function reports(): Parameters<typeof verifyRollout> {
     runs: [
       ...repeats.map(i => ({ run: `warm-node-plus-wire-r${i}`, dataHydration: { atMs: 20_000 }, styleToRedraw: {
         actualStyle: true, wireLayerDrawSceneObserved: true, idleWindowDisjoint: true,
-        before: { ready: true, style: 'routed', revision: 1 }, after: { ready: true, style: 'curved', revision: 2, lastRouteDrawAtMs: 305 },
+         before: { ready: true, style: 'straight', revision: 1 }, after: { ready: true, style: 'curved', revision: 2, lastRouteDrawAtMs: 305 },
         drawAt: 300, styleSelectionStartMs: 200, latencyMs: 100 } })),
       ...['node-only', 'sparse-900', 'dashed-700', 'muted-700'].map(name => ({ run: `warm-${name}-r1`, dataHydration: { atMs: 500 } })),
       ...repeats.flatMap(i => ['on', 'off'].map(mode => ({ run: `cold-live-${mode}-r${i}`, dataHydration: { atMs: 112_000 } })))
@@ -82,4 +82,11 @@ test('requires all five confirmed draws and independently checks actual median l
   const [, slow] = reports();
   for (const run of slow.runs.slice(0, 3)) Object.assign(run.styleToRedraw!, { latencyMs: 101, drawAt: 301 });
   expect(verifyRollout(bounded, slow)).toMatchObject({ rollout: false, styleMedianMs: 101 });
+});
+
+test('does not count a style draw without a newer geometry revision', () => {
+  const [bounded, remembered] = reports();
+  const draw = remembered.runs[0]!.styleToRedraw!;
+  draw.after.revision = draw.before.revision;
+  expect(verifyRollout(bounded, remembered)).toMatchObject({ matched: true, cache: true, style: false, rollout: false });
 });

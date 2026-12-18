@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
-import { LocalLaneReservations } from '../src/experiments/konva-canvas/lane-reservations';
+import { describe, expect, it } from 'vitest';
 import type { FixtureEdge, FixtureNode } from '../src/experiments/konva-canvas/fixture';
 import { clampMovementDelta, incidentMovementEdges, movementRange } from '../src/experiments/konva-canvas/selection-move';
 import { SESSION_LAYOUT_WORLD_LIMIT } from '../src/experiments/konva-canvas/session-layout';
@@ -18,32 +17,9 @@ const node: FixtureNode = { id: 'moving', name: 'Moving', x: 0, y: 0, width: 218
   ports: [{ id: 'out', label: 'out', direction: 'out', side: 'right' }] };
 const peer: FixtureNode = { id: 'peer', name: 'Peer', x: 100, y: 220, width: 218,
   ports: [{ id: 'in', label: 'in', direction: 'in', side: 'left' }] };
-const nodes = new Map([[node.id, node], [peer.id, peer]]);
 const edge: FixtureEdge = { id: 'incident', from: { nodeId: node.id, portId: 'out' }, to: { nodeId: peer.id, portId: 'in' } };
 
-describe('Konva lane lifecycle integration', () => {
-  it('releases at dragstart, does not allocate on dragmove, and restores once after enrichment and return-to-origin', () => {
-    const reservations = new LocalLaneReservations();
-    reservations.seed([edge], nodes);
-    const settle = vi.spyOn(reservations, 'settle');
-
-    // Mirrors Konva's ordered start → move → enrichment → move-back → end sequence.
-    reservations.remove(edge.id);
-    expect(reservations.size).toBe(0);
-    expect(settle).not.toHaveBeenCalled();
-    node.x = 36;
-    expect(settle).not.toHaveBeenCalled();
-
-    // A geometry-changing enrichment for the active endpoint invalidates its old slot;
-    // the active drag records it for release instead of settling against stale geometry.
-    reservations.remove(edge.id);
-    node.x = 0;
-    expect(settle).not.toHaveBeenCalled();
-    reservations.settle([edge], nodes);
-    expect(settle).toHaveBeenCalledTimes(1);
-    expect(reservations.size).toBe(1);
-  });
-
+describe('Konva direct wire lifecycle integration', () => {
   it('shares one movement lifetime between native Pan and Select; camera paths never settle wires', () => {
     const start = handler('dragstart');
     const move = handler('dragmove');
@@ -54,33 +30,15 @@ describe('Konva lane lifecycle integration', () => {
     expect(start).toContain('selected.has(node.id) ? [...selected].filter(id => cardGroups.get(id)?.isVisible()) : [node.id]');
     expect(start).toContain('beginSceneMovement(node.id, memberIds, true)');
     expect(mainSource).toContain('beginSceneMovement(anchorId, memberIds, false)');
-    expect(start).not.toContain('laneReservations.settle');
     expect(move).toContain('movement.update(');
-    expect(move).not.toContain('laneReservations.settle');
     expect(end).toContain('if (event.evt instanceof Event) cancelCanvasInput()');
     const panZoomAndReset = mainSource.slice(mainSource.indexOf('function setZoom'), mainSource.indexOf('function initialize'));
-    expect(panZoomAndReset).not.toContain('settleMovementWires');
+    expect(panZoomAndReset).not.toContain('updateWireGeometry');
   });
 
-  it('defers enrichment reroutes while keeping the original reservations as obstacles', () => {
-    const start = mainSource.indexOf('const eligibleForSettlement');
-    const source = mainSource.slice(start, mainSource.indexOf('if (localFraming.revision', start));
-    expect(source).toContain('sourceDrag?.deferredEdgeIds.add(id)');
-    expect(source).toContain('targetDrag?.deferredEdgeIds.add(id)');
-    expect(source).not.toContain('laneReservations.remove');
-    expect(source).toContain('filter((id) => !deferred.has(id))');
-  });
-
-  it('unions both endpoints, retaining origin reservations until settlement', () => {
+  it('unions incident wires once for both endpoints of a moved group', () => {
     const union = incidentMovementEdges([node.id, peer.id], new Map([[node.id, new Set([edge.id])], [peer.id, new Set([edge.id, 'other'])]]));
     expect([...union]).toEqual([edge.id, 'other']);
-    const reservations = new LocalLaneReservations();
-    reservations.seed([edge], nodes);
-    const settle = vi.spyOn(reservations, 'settle');
-    expect(reservations.size).toBe(1);
-    const begin = mainSource.slice(mainSource.indexOf('function beginSceneMovement'), mainSource.indexOf('const beginSelectionMove:'));
-    expect(begin).not.toMatch(/laneReservations\.(take|remove|restore)/u);
-    expect(settle).not.toHaveBeenCalled();
   });
 
   it('clips the common delta rather than flattening members against the world limits', () => {
@@ -92,9 +50,9 @@ describe('Konva lane lifecycle integration', () => {
     expect(clampMovementDelta({ x: -6, y: 60 }, range)).toEqual({ x: -6, y: 60 });
   });
 
-  it('seeds lane reservations only for the local read-only scene', () => {
-    const install = mainSource.slice(mainSource.indexOf('function installGraph'), mainSource.indexOf('async function loadLocalGraph'));
-    expect(install).toContain('if (localMode) laneReservations.seed(edges, nodeById)');
+  it('uses direct geometry independent of query string router flags', () => {
+    expect(mainSource).toContain('renderedWire(directCurves(edge, nodeById, directStyle))');
+    expect(mainSource).not.toContain("query.get('router')");
   });
 });
 
@@ -105,10 +63,11 @@ describe('Konva layout save integration', () => {
     expect(begin).toContain('setPersistenceGesture(true)');
     expect(begin).not.toContain('sessionLayoutWriter?.schedule()');
     expect(handler('dragmove')).not.toContain('sessionLayoutWriter');
-    expect(begin).toContain('const settled = moved && !transactional');
-    expect(begin).toMatch(/if \(settled\) \{[^]*settleMovedCards\(mounted, after\)/u);
+    expect(begin).toContain('settleMovedCards(mounted, after)');
     const persist = mainSource.slice(mainSource.indexOf('function settleMovedCards'), mainSource.indexOf('function beginSceneMovement'));
-    expect(persist).toContain('rememberedState.operatorPositionsSettled(durable,');
+    expect(persist).toContain('rememberedState.operatorLayoutSettled({ positions: durable },');
+    expect(begin).toContain('state.operatorLayoutSettled(deltaToSave)');
+    expect(begin).toContain('state.commitLayout(deltaToSave, ownsMove)');
     expect(persist).toMatch(/pendingSessionMoveIds\.add\(id\);\s*sessionLayoutWriter\.schedule\(\)/u);
     const gestureWriter = mainSource.slice(mainSource.indexOf('function setPersistenceGesture'), mainSource.indexOf('\n}', mainSource.indexOf('function setPersistenceGesture')));
     expect(gestureWriter).toContain('sessionLayoutWriter?.setGestureActive(active)');

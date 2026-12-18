@@ -275,6 +275,7 @@ describe('live canvas session integration', () => {
     expect(layout().camera).toEqual(before.camera);
     expect(layout().cards).toContainEqual([idFor('First'), cardStart.x, cardStart.y, false]);
     card.fire('dragend', { target: card });
+    await vi.advanceTimersByTimeAsync(32); // allow the release-owned routing cut to settle before the next gesture
     stage.fire('dragstart', { target: stage });
     stage.position({ x: stageStart.x + 100, y: stageStart.y + 60 });
     stage.fire('dragmove', { target: stage });
@@ -300,6 +301,7 @@ describe('live canvas session integration', () => {
     card.fire('dragmove', { target: card });
     expect(complete).not.toHaveBeenCalled();
     card.fire('dragend', { target: card });
+    await vi.advanceTimersByTimeAsync(32);
     expect(complete).toHaveBeenCalledTimes(1);
     const record = complete.mock.calls[0]![0];
     expect(record.before).toEqual([{ id: card.id(), ...start, pinned: false }]);
@@ -330,6 +332,7 @@ describe('live canvas session integration', () => {
     card.fire('dragstart', { target: card });
     card.position(final);
     card.fire('dragend', { target: card });
+    await vi.advanceTimersByTimeAsync(32);
     const record = complete.mock.calls[0]![0];
     expect(canReplayCardMovement(record)).toBe(true);
     advanceGeneration();
@@ -349,6 +352,7 @@ describe('live canvas session integration', () => {
       ] },
       { name: 'Later', readState: 'unread' }
     ] });
+    window.history.replaceState(null, '', '/topology-canvas.html?source=local');
     const { stage, view } = await mount(graph);
     resizeTo(900, 540);
     const content = stage.getContent();
@@ -406,7 +410,7 @@ describe('live canvas session integration', () => {
     expect(status()).toContain('Gate1Output, 3 event connections selected.');
     expect(overlayLayer.getChildren().at(-1)).toBe(overlay);
     expect(overlayLayer.getZIndex()).toBeGreaterThanOrEqual(wireLayer.getZIndex());
-    expect(overlayLayer.getZIndex()).toBeLessThan(gate.getLayer()!.getZIndex());
+    expect(overlayLayer.getZIndex()).toBeGreaterThan(gate.getLayer()!.getZIndex());
     expect(stage.find('.topology-wire').slice(0, beforeWires.length)).toEqual(beforeWires);
 
     const backPageHit = rail.findOne('.overflow-page-hit')!;
@@ -419,7 +423,7 @@ describe('live canvas session integration', () => {
     pointer('pointerdown', 0, 0); // settle the previous simulated control gesture on blank canvas
     pointer('pointerup', 0, 0);
     wireLayer.findOne(`#${switchWire.id}`)!.fire('click', { evt: mouse }, true);
-    expect(status()).toContain('Event delivery selected');
+    expect(status()).toContain('Event delivery selected: Gate, Gate1Output to Frontend, Switch via Switch.');
     expect(stage.find('Circle').filter(shape => shape.getAttr('connectionSelected'))).toHaveLength(2);
     expect(slot.getAttr('connectionSelected')).toBe(true);
 
@@ -442,5 +446,22 @@ describe('live canvas session integration', () => {
     expect(stage.container().getAttribute('aria-label')).toContain('Port: Gate1Output. Space traces this port.');
     expect(key(' ')).toBe(false);
     expect(status()).toContain('Gate1Output, 3 event connections selected.');
+  });
+
+  it('uses individual curved wires below cards and a non-interactive foreground trace by default', async () => {
+    const { stage } = await mount(buildLocalGraph({ locals: [
+      { name: 'Gate', readState: 'read' },
+      { name: 'Frontend', readState: 'read', events: [{ alias: 'Switch', node: 'Gate', endpoint: 'Gate1Output' }] }
+    ] }));
+    resizeTo(900, 540);
+    const { wireRoutingStatus } = await import('../src/experiments/konva-canvas/main');
+    expect(wireRoutingStatus()).toMatchObject({ mounted: 1, pending: 0, style: 'curved' });
+    const wire = stage.findOne('.topology-wire')!.getLayer()!;
+    const cards = stage.findOne('.topology-card')!.getLayer()!;
+    const trace = stage.findOne('.connection-selection-paint')!.getLayer()!;
+    expect(wire.listening()).toBe(true);
+    expect(trace.listening()).toBe(false);
+    expect(wire.zIndex()).toBeLessThan(cards.zIndex());
+    expect(trace.zIndex()).toBeGreaterThan(cards.zIndex());
   });
 });

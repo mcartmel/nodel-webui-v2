@@ -90,6 +90,19 @@
 .canvas-binding-chooser .canvas-binding-owner { flex: 0 0 auto; border: 1px solid currentColor; border-radius: 3px; padding: 0 4px; font-size: 10px; line-height: 1.5; }
 .canvas-binding-chooser .canvas-binding-arrow { padding-inline-start: 1.5em; color: rgb(var(--nodel-muted)); line-height: 1; }
 .canvas-binding-chooser .canvas-binding-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.canvas-binding-chooser .canvas-binding-actions label { display: inline-flex; align-items: center; gap: 4px; }
+.canvas-binding-chooser .canvas-binding-actions label[hidden] { display: none; }
+.canvas-binding-chooser .canvas-binding-actions input[type="number"] {
+  box-sizing: border-box;
+  width: 6.5em;
+  min-height: 34px;
+  border: 1px solid rgb(var(--nodel-border));
+  border-radius: 6px;
+  padding: 5px 7px;
+  color: inherit;
+  background: rgb(var(--nodel-surface));
+  font: inherit;
+}
 .canvas-binding-chooser .canvas-binding-actions[hidden] { display: none; }
 .canvas-binding-chooser button:disabled { opacity: .6; cursor: default; }
 .canvas-ports-control:focus-visible,

@@ -3,7 +3,8 @@ import type { NodelRemoteBindings } from '../src/api/nodel-types';
 import { createEnrichmentLifetime, createLocalSnapshotLifetime, localInspectionDepth } from '../src/experiments/konva-canvas/enrichment-lifetime';
 import { getPageEnrichmentLimiter } from '../src/experiments/konva-canvas/enrichment-limiter';
 import { placeEnrichedPeer } from '../src/experiments/konva-canvas/enrichment-placement';
-import { cardHeight, edgeCurves, NODE_WIDTH, portPoint, type FixtureNode } from '../src/experiments/konva-canvas/fixture';
+import { cardHeight, NODE_WIDTH, portPoint, type FixtureNode } from '../src/experiments/konva-canvas/fixture';
+import { directCurves } from '../src/experiments/konva-canvas/direct-wires';
 import { LocalEnrichmentProjection, restrictLocalGraphProjection, type LocalCardPatch } from '../src/experiments/konva-canvas/local-enrichment-projection';
 import { LocalFraming } from '../src/experiments/konva-canvas/local-framing';
 import { applyRemoteDiscovery, buildLocalGraph, localNodeKey, prepareRemoteOwnerInspection, type LocalGraph } from '../src/experiments/konva-canvas/local-graph';
@@ -315,9 +316,11 @@ describe('Konva enrichment projection', () => {
     expect(footprint.reveal(wire.from.portId).length).toBeGreaterThan(0);
     const after = portPoint(dense, wire.from.portId);
     expect(after.y).toBeLessThan(before.y);
-    expect(edgeCurves(wire, nodes)[0]?.start).toEqual(after);
+    expect(directCurves(wire, nodes, 'curved')[0]?.start).toEqual(after);
     expect(cardHeight(dense)).toBe(height);
-    expect(footprint.resize('expand', [wire.from.portId])?.rows.right).toBe(16);
+    const fitted = footprint.resize('expand', [wire.from.portId]);
+    expect(fitted?.rows.right).toBe(32);
+    expect(fitted?.overflowCount('right')).toBe(0);
     expect(footprint.rows.right).toBe(6);
   });
 
@@ -553,10 +556,9 @@ describe('Konva enrichment projection', () => {
     expect(tooltip.endsWith('…')).toBe(true);
   });
 
-  it('reranks both directed groups without changing the unrelated wire or existing card positions', () => {
+  it('refreshes direct wires without changing unrelated wires or existing card positions', () => {
     const h = harness();
     const alpha = h.node('Alpha');
-    const owner = h.node('Owner');
     alpha.x += 58;
     alpha.y += 107;
     const start = { x: alpha.x, y: alpha.y };
@@ -569,15 +571,11 @@ describe('Konva enrichment projection', () => {
     expect(h.node('Alpha')).toMatchObject(start);
     expect(alpha.ports).not.toBe(oldPorts);
     expect(h.edges.get(oldForward.id)).toBe(oldForward);
-    expect(oldForward).toMatchObject({ reciprocal: true, laneIndex: 0, laneCount: 2, oppositeLaneCount: 2 });
-    const reverse = [...h.edges.values()].filter((wire) => wire.from.nodeId === alpha.id && wire.to.nodeId === owner.id);
-    expect(reverse.map((wire) => wire.laneIndex).sort()).toEqual([0, 1]);
-    expect(reverse.every((wire) => wire.oppositeLaneCount === 2 && wire.reciprocal)).toBe(true);
     expect(dirtied).toContain(oldForward.id);
     expect(dirtied).not.toContain(unrelated.id);
     expect(h.edges.get(unrelated.id)).toBe(unrelated);
 
-    // Incremental lanes and IDs must agree with a full hypothetical projection.
+    // Incremental endpoints and IDs must agree with a full projection.
     const full = projectLocalGraph(h.graph);
     expect([...h.edges.values()].sort((a, b) => a.id.localeCompare(b.id))).toEqual(full.edges);
   });
@@ -655,14 +653,14 @@ describe('local Reset framing', () => {
     const framing = new LocalFraming();
     const nodes = new Map([[owner!.id, owner!]]);
     framing.updateCard(owner!);
-    framing.updateRoute(loop!.id, edgeCurves(loop!, nodes));
+    framing.updateRoute(loop!.id, directCurves(loop!, nodes, 'curved'));
     const before = framing.bounds()!;
     expect(before.left).toBeLessThan(owner!.x);
     expect(before.top).toBeLessThan(owner!.y);
     expect(framing.bounds()).toBe(before);
     Object.assign(owner!, { x: owner!.x + 250, y: owner!.y + 100 });
     framing.updateCard(owner!);
-    framing.updateRoute(loop!.id, edgeCurves(loop!, nodes));
+    framing.updateRoute(loop!.id, directCurves(loop!, nodes, 'curved'));
     const moved = framing.bounds()!;
     expect(moved.left).toBe(before.left + 250);
     expect(moved.right).toBe(before.right + 250);

@@ -166,13 +166,23 @@ test('real topology overflow rails share measured bands, hit targets, and page b
   expect(returned.find(rail => rail.name === 'overflow-rail-right')?.cardHeight).toBe(bottom!.cardHeight);
   expect(returned.find(rail => rail.name === 'overflow-rail-right')?.firstRowY).toBe(bottom!.firstRowY);
   if (readablePortsEnabled) {
+    await page.locator('.canvas-stage').focus();
     await page.keyboard.press('p');
-    await expect(page.getByRole('button', { name: 'Auto ports' })).toBeVisible();
-    await page.getByRole('button', { name: 'Expand ports' }).click();
-    expect((await captureRails(page)).find(rail => rail.name === 'overflow-rail-right')?.cardHeight).toBe(110 + 16 * 26);
-    await expect(page.getByRole('button', { name: 'Auto ports' })).toBeEnabled();
-    await page.getByRole('button', { name: 'Auto ports' }).click();
+    const inspector = page.locator('#topology-binding-chooser');
+    const auto = inspector.getByRole('button', { name: 'Auto', exact: true });
+    const fitAll = inspector.getByRole('button', { name: 'Fit all ports' });
+    await expect(auto).toHaveAttribute('aria-pressed', 'true');
+    await fitAll.press('Enter');
+    // The remembered resize owns the canvas until the save publishes. Do
+    // not attempt a second edit while the first policy is still pending.
+    await expect(fitAll).toHaveAttribute('aria-pressed', 'true');
+    await expect(inspector).toContainText('Requested 244 rows; fitted 244.');
+    await expect.poll(async () => (await captureRails(page)).some(rail => rail.name === 'overflow-rail-right')).toBe(false);
+    await auto.press('Enter');
+    await expect(auto).toHaveAttribute('aria-pressed', 'true');
+    await expect.poll(async () => (await captureRails(page)).find(rail => rail.name === 'overflow-rail-right')?.cardHeight).toBe(bottom!.cardHeight);
     await page.keyboard.press('Escape');
+    await expect(inspector).toBeHidden();
     const lowerRight = async () => (await captureRails(page)).find(rail => rail.name === 'overflow-rail-right')!;
     const anchor = (await lowerRight()).pageTarget;
     await page.getByRole('button', { name: 'View', exact: true }).click();

@@ -1,11 +1,12 @@
-import type { CardFootprint, FootprintMode } from './card-footprint';
+import type { CardFootprint, FootprintMode, FootprintPreference, PortRows } from './card-footprint';
 import { cardHeight, portPoint, type FixtureNode, type Point } from './fixture';
 import type { LocalGraph } from './local-graph';
-import { arrangeDisplayedLocalGraph, indexLocalGraphGeometry, localCardRectanglesOverlap, scoreLocalArrangement, type LocalCardRectangle } from './local-placement';
+import { arrangeDisplayedLocalGraph, indexLocalGraphGeometry, localCardRectanglesOverlap, scoreLocalArrangement,
+  type LocalArrangementScore, type LocalCardRectangle } from './local-placement';
 import type { RememberedCommit } from './remembered-map-store';
 import { RememberedOccupancy } from './remembered-projection';
-import { RouteSpatialIndex } from './route-spatial-index';
-import { isSafeLayoutPoint, type SessionCardPosition } from './session-layout';
+import { SpatialIndex } from './spatial-index';
+import { isSafeLayoutPoint, SESSION_LAYOUT_WORLD_LIMIT, type SessionCardPosition } from './session-layout';
 import { arrangePositionChanged } from './arrange-position';
 
 export type LayoutCommandResult = RememberedCommit | { readonly status: 'temporary' | 'unchanged' };
@@ -14,6 +15,8 @@ export interface ArrangementSnapshot {
   readonly cards: readonly FixtureNode[];
   readonly pinned: ReadonlySet<string>;
   readonly modes: ReadonlyMap<string, FootprintMode>;
+  readonly compactBaselines?: ReadonlyMap<string, PortRows>;
+  readonly preferences?: ReadonlyMap<string, FootprintPreference>;
   readonly inspectedPorts: ReadonlyMap<string, readonly string[]>;
   readonly graph: LocalGraph;
   readonly reservations: readonly LocalCardRectangle[];
@@ -49,6 +52,8 @@ export interface LayoutProposal {
   readonly replay: LayoutReplay;
   readonly positions: ReadonlyMap<string, Point>;
   readonly sizes: ReadonlyMap<string, CardFootprint>;
+  readonly currentQuality?: LocalArrangementScore;
+  readonly proposedQuality?: LocalArrangementScore;
 }
 
 export type LayoutPolicy = 'automatic' | 'directional' | 'balanced';
@@ -56,7 +61,7 @@ export type LayoutPolicy = 'automatic' | 'directional' | 'balanced';
 /** Validate an inverse as a single occupancy change, including newly reserved space. */
 export function layoutRestoreClear(current: readonly LocalCardRectangle[], targets: ReadonlyMap<string, LocalCardRectangle>,
   reservations: Iterable<LocalCardRectangle>): boolean {
-  const occupied = new RouteSpatialIndex<LocalCardRectangle>();
+  const occupied = new SpatialIndex<LocalCardRectangle>();
   const positions = new Map(current.map(box => [box.id, box]));
   for (const box of current) {
     const proposed = targets.get(box.id) ?? box;
@@ -82,7 +87,7 @@ export function layoutRestoreClear(current: readonly LocalCardRectangle[], targe
   return true;
 }
 
-function geometry(card: FixtureNode, pinned: boolean, point: Point, footprint = card.footprint): LayoutReplayCard {
+export function captureLayoutCard(card: FixtureNode, pinned: boolean, point: Point = card, footprint = card.footprint): LayoutReplayCard {
   return { x: point.x, y: point.y, pinned, width: card.width, height: footprint?.height ?? cardHeight(card), ...(footprint ? {
     rows: { ...footprint.rows }, starts: { left: footprint.start('left'), right: footprint.start('right') },
     visible: { left: [...footprint.visible('left')].map(port => port.id), right: [...footprint.visible('right')].map(port => port.id) }
@@ -107,8 +112,8 @@ function createLayoutCandidate(snapshot: ArrangementSnapshot, positions: Readonl
     const moved = arrangePositionChanged(card, point);
     if (before.has(card.id) || !isSafeLayoutPoint(point.x, point.y) || (pinned && moved)) return;
     const size = sizes.get(card.id);
-    before.set(card.id, geometry(card, pinned, card));
-    after.set(card.id, geometry(card, pinned, point, size));
+    before.set(card.id, captureLayoutCard(card, pinned, card));
+    after.set(card.id, captureLayoutCard(card, pinned, point, size));
     if (moved) changedPositions.set(card.id, { x: point.x, y: point.y });
     if (moved || size) affectedIds.push(card.id);
   }
@@ -116,7 +121,7 @@ function createLayoutCandidate(snapshot: ArrangementSnapshot, positions: Readonl
   const candidate = { policy: 'automatic' as const, effectivePolicy: 'directional' as const, generation: snapshot.generation, signature: snapshot.signature, affectedIds,
     moved: changedPositions.size, resized: sizes.size, pinned: snapshot.pinned.size, replay: { before, after }, positions: changedPositions, sizes };
   if (!affectedIds.length) return candidate;
-  const index = new RouteSpatialIndex<LocalCardRectangle>();
+  const index = new SpatialIndex<LocalCardRectangle>();
   const originals = new Map<LocalCardRectangle, LocalCardRectangle>();
   for (const reservation of snapshot.reservations) {
     index.set(reservation, reservation);
@@ -175,17 +180,24 @@ function prepareArrangement(snapshot: ArrangementSnapshot) {
   };
   const ordered = modes.size ? [...cards].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0) : cards;
   const desiredSizes = new Map<string, CardFootprint>();
+  const resize = (card: FixtureNode, limit: number) => {
+    const preference = snapshot.preferences?.get(card.id);
+    const mode = preference?.mode ?? modes.get(card.id);
+    if (!mode || mode === 'custom' && preference?.rows === undefined) return;
+    return card.footprint?.sized(mode, viewportHeight, limit, inspectedPorts.get(card.id), true,
+      preference?.compactRows ?? snapshot.compactBaselines?.get(card.id), preference?.rows);
+  };
   for (const card of ordered) {
-    const mode = modes.get(card.id);
-    const desired = mode && card.footprint?.sized(mode, viewportHeight, Infinity, inspectedPorts.get(card.id));
+    const desired = resize(card, Infinity);
     if (desired) desiredSizes.set(card.id, desired);
   }
   const sizeCard = (card: FixtureNode, occupancy?: RememberedOccupancy) => {
     const desired = desiredSizes.get(card.id);
     if (!desired || !card.footprint) return card.footprint;
-    if (!occupancy || desired.height <= card.footprint.height) return desired;
-    const room = occupancy.growthLimit(card, card.footprint.height, desired.height);
-    return room.blockers.size ? card.footprint.sized(modes.get(card.id)!, viewportHeight, room.height, inspectedPorts.get(card.id)) ?? card.footprint : desired;
+    if (desired.height <= card.footprint.height) return desired;
+    const room = occupancy?.growthLimit(card, card.footprint.height, desired.height);
+    const limit = Math.max(card.footprint.height, Math.min(room?.height ?? Infinity, SESSION_LAYOUT_WORLD_LIMIT - card.y));
+    return limit < desired.height ? resize(card, limit) ?? card.footprint : desired;
   };
   const pinOccupancy = reservedOccupancy();
   for (const card of ordered) if (pinned.has(card.id)) pinOccupancy.update(card);
@@ -230,6 +242,31 @@ export async function proposeSceneArrangementProgressive(
   let geometry: ReturnType<typeof indexLocalGraphGeometry> | undefined;
   const logicalByCardId = new Map([...snapshot.graph.nodes.keys()].map(id => [encodedTopologyId('n', id), id]));
   let propose: ReturnType<typeof prepareArrangement> | undefined;
+  const scoreCards = (cards: ReadonlyMap<string, LayoutReplayCard>, sizes?: LayoutProposal['sizes']): LocalArrangementScore => {
+    geometry ??= { ...indexLocalGraphGeometry(snapshot.graph, snapshot.viewportHeight),
+      socketOffsetsByPort: mountedSocketOffsets(snapshot.graph, snapshot.cards) };
+    const points = new Map([...cards].flatMap(([id, card]) => {
+      const logical = logicalByCardId.get(id);
+      return logical === undefined ? [] : [[logical, card] as const];
+    }));
+    if (!sizes?.size) return scoreLocalArrangement(snapshot.graph, points, geometry);
+    // Growth limits can change after placement. Score the accepted footprint,
+    // not the original rail or a requested size that did not fit.
+    const resized = snapshot.cards.map(card => {
+      const footprint = sizes.get(card.id);
+      return footprint ? { ...card, footprint } : card;
+    });
+    return scoreLocalArrangement(snapshot.graph, points, {
+      ...geometry, socketOffsetsByPort: mountedSocketOffsets(snapshot.graph, resized)
+    });
+  };
+  // The current cut is display evidence, not a candidate. Measuring it in
+  // the search loop makes cache hits depend on the previously applied layout.
+  const finish = (proposal?: LayoutProposal): LayoutProposal | undefined => {
+    if (!proposal?.affectedIds.length || signal.aborted || !isCurrent()) return;
+    return { ...proposal, currentQuality: scoreCards(proposal.replay.before),
+      proposedQuality: proposal.proposedQuality ?? scoreCards(proposal.replay.after, proposal.sizes) };
+  };
   for (let columns = 1; columns <= limit; columns += 1) {
     if (signal.aborted || !isCurrent()) return undefined;
     await new Promise<void>(resolve => setTimeout(resolve, 0));
@@ -241,22 +278,17 @@ export async function proposeSceneArrangementProgressive(
     propose ??= prepareArrangement(snapshot);
     const proposal = propose(policy, policy === 'directional' ? undefined : columns, discoveredLimit);
     if (!proposal) continue;
-    if (policy === 'directional' || limit === 1) return isCurrent() && !signal.aborted && proposal.affectedIds.length ? proposal : undefined;
-    const cards = [...proposal.replay.after.values()];
+    const singleCandidate = policy === 'directional' || limit === 1;
+    if (singleCandidate && !proposal.affectedIds.length) return undefined;
+    if (singleCandidate) return finish(proposal);
+    const scoredProposal = { ...proposal, proposedQuality: scoreCards(proposal.replay.after, proposal.sizes) };
+    const cards = [...scoredProposal.replay.after.values()];
     const width = cards.length ? Math.max(...cards.map(card => card.x + card.width)) - Math.min(...cards.map(card => card.x)) : 0;
     const height = cards.length ? Math.max(...cards.map(card => card.y + card.height)) - Math.min(...cards.map(card => card.y)) : 0;
-    const completePositions = new Map<string, Point>();
-    for (const [id, card] of proposal.replay.after) {
-      const logical = logicalByCardId.get(id);
-      if (logical !== undefined) completePositions.set(logical, card);
-    }
-    geometry ??= indexLocalGraphGeometry(snapshot.graph, snapshot.viewportHeight);
-    const routes = scoreLocalArrangement(snapshot.graph, completePositions, geometry);
     const score = height / Math.max(320, snapshot.viewportHeight) + width / Math.max(320, snapshot.viewportWidth) * .35 +
-      routes.crossings * .05 + routes.span / Math.max(640, snapshot.viewportWidth + snapshot.viewportHeight) * .01 +
-      proposal.moved / Math.max(1, cards.length) * .05 + proposal.resized / Math.max(1, cards.length) * .03;
-    if (!best || score < best.score) best = { proposal, score };
+      scoredProposal.proposedQuality.crossings * .05 + scoredProposal.proposedQuality.span / Math.max(640, snapshot.viewportWidth + snapshot.viewportHeight) * .01 +
+      scoredProposal.moved / Math.max(1, cards.length) * .05 + scoredProposal.resized / Math.max(1, cards.length) * .03;
+    if (!best || score < best.score) best = { proposal: scoredProposal, score };
   }
-  if (signal.aborted || !isCurrent()) return undefined;
-  return best?.proposal.affectedIds.length ? best.proposal : undefined;
+  return finish(best?.proposal);
 }

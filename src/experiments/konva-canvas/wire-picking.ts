@@ -1,12 +1,12 @@
 import type { Point } from './fixture';
-import type { RenderedWire } from './retained-routing';
-import { expandRect, RouteSpatialIndex } from './route-spatial-index';
+import type { RenderedWire } from './rendered-wire';
+import { expandRect, SpatialIndex } from './spatial-index';
 
 /** The same world-space stroke as Konva's hit canvas, but with every matching
  * shape returned instead of the top pixel's one colour key. */
 export const WIRE_HIT_WIDTH = 14;
 
-/** Control hull plus arrow and stroke; cheap enough for provisional paths. */
+/** Control hull plus arrow and stroke. */
 export function wireInkBounds({ curves, arrow }: RenderedWire) {
   let x = Infinity, y = Infinity, right = -Infinity, bottom = -Infinity;
   const include = (point: Point) => {
@@ -19,7 +19,7 @@ export function wireInkBounds({ curves, arrow }: RenderedWire) {
 }
 
 export class WirePicking {
-  private readonly index = new RouteSpatialIndex<string>(384, 384);
+  private readonly index = new SpatialIndex<string>(384, 384);
   private readonly paths = new WeakMap<RenderedWire, { stroke: Path2D; arrow?: Path2D }>();
   private context?: CanvasRenderingContext2D | null;
 
