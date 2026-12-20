@@ -131,27 +131,37 @@ function encodeSnapshot(cards: Iterable<readonly [string, SessionCardPosition]>,
   return { text: `${prefix}${rows.join(',')}${suffix}`, seen };
 }
 
-export function readSessionLayout(getStorage: () => Pick<Storage, 'getItem'>): SessionLayout | undefined {
-  try { return decodeSessionLayout(getStorage().getItem(sessionLayoutStorageKey(window.location.pathname) ?? SESSION_LAYOUT_STORAGE_KEY)); } catch { return undefined; }
+/** Explicit owners keep their original scope; an invalid scope never falls back to another key. */
+function storageKey(pathname?: string): string | undefined {
+  if (pathname !== undefined) return sessionLayoutStorageKey(pathname);
+  try { return sessionLayoutStorageKey(window.location.pathname) ?? SESSION_LAYOUT_STORAGE_KEY; } catch { return SESSION_LAYOUT_STORAGE_KEY; }
+}
+
+export function readSessionLayout(getStorage: () => Pick<Storage, 'getItem'>, pathname?: string): SessionLayout | undefined {
+  const key = storageKey(pathname);
+  if (!key) return;
+  try { return decodeSessionLayout(getStorage().getItem(key)); } catch { return undefined; }
 }
 
 export function writeSessionLayout(
   getStorage: () => Pick<Storage, 'setItem'>,
   cards: Iterable<readonly [string, SessionCardPosition]>,
   camera?: SessionCamera,
-  requiredCards?: ReadonlySet<string>
+  requiredCards?: ReadonlySet<string>,
+  pathname?: string
 ): boolean {
-  return saveSessionLayout(getStorage, cards, camera, requiredCards) === 'saved';
+  return saveSessionLayout(getStorage, cards, camera, requiredCards, pathname) === 'saved';
 }
 
 export function saveSessionLayout(
   getStorage: () => Pick<Storage, 'setItem'>,
   cards: Iterable<readonly [string, SessionCardPosition]>,
   camera?: SessionCamera,
-  requiredCards?: ReadonlySet<string>
+  requiredCards?: ReadonlySet<string>,
+  pathname?: string
 ): 'saved' | 'limit' | 'quota' | 'unavailable' {
-  let key: string;
-  try { key = sessionLayoutStorageKey(window.location.pathname) ?? SESSION_LAYOUT_STORAGE_KEY; } catch { key = SESSION_LAYOUT_STORAGE_KEY; }
+  const key = storageKey(pathname);
+  if (!key) return 'unavailable';
   try {
     const { text, seen } = encodeSnapshot(cards, camera);
     if (requiredCards) for (const id of requiredCards) if (!seen.has(id)) return 'limit';

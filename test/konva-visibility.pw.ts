@@ -20,7 +20,11 @@ const contrast = (a: RGB, b: RGB) => (Math.max(luminance(a), luminance(b)) + .05
 async function appearance(page: Page, options: { theme?: 'light' | 'dark'; detail?: 'full' | 'adaptive'; hideWires?: boolean }) {
   await page.getByRole('button', { name: 'View', exact: true }).click();
   if (options.theme) await page.locator('[data-theme-select]').selectOption(options.theme);
-  if (options.detail) await page.locator(`[data-node-detail-choice][value="${options.detail}"]`).check();
+  if (options.detail) {
+    const detail = page.locator('[data-node-detail-choice]');
+    if (options.detail === 'adaptive') await detail.check();
+    else await detail.uncheck();
+  }
   if (options.hideWires) await page.locator('[data-wire-visibility-choice][value="hidden"]').check();
   await page.keyboard.press('Escape');
 }
@@ -83,7 +87,7 @@ test.describe('composited visibility', () => {
       test.use({ deviceScaleFactor: dpr });
 
       test('actual overview strip and gap survive zoom, Full detail and fractional pan', async ({ page }) => {
-        await page.goto('/topology-canvas.html');
+        await page.goto('/topology-canvas.html?source=synthetic');
         await page.waitForFunction(() => window.Konva?.stages[0]?.find('.topology-card').length === 9);
         const name = 'Schedule';
         for (const theme of ['light', 'dark'] as const) {
@@ -131,7 +135,7 @@ test.describe('composited visibility', () => {
   }
 
   test('neutral edge pixels blend across 30% and refresh at the same zoom after a theme change', async ({ page }) => {
-    await page.goto('/topology-canvas.html');
+    await page.goto('/topology-canvas.html?source=synthetic');
     await page.waitForFunction(() => window.Konva?.stages[0]?.find('.topology-card').length === 9);
     const name = 'Schedule';
     await appearance(page, { theme: 'light' });
@@ -146,7 +150,7 @@ test.describe('composited visibility', () => {
   });
 
   test('ordinary and muted card text meets 4.5:1 through mounting, evidence, theme and row paging', async ({ page }) => {
-    await page.goto('/topology-canvas.html');
+    await page.goto('/topology-canvas.html?source=synthetic');
     await page.waitForFunction(() => window.Konva?.stages[0]?.find('.topology-card').length === 9);
     await setCamera(page, 'Schedule', 1, 0);
     const synthetic = await cardTextInk(page, 'Schedule');
@@ -243,7 +247,7 @@ test.describe('composited visibility', () => {
   });
 
   test('active-only and group accents are visible without growing the subpixel silhouette or changing its hit', async ({ page }) => {
-    await page.goto('/topology-canvas.html');
+    await page.goto('/topology-canvas.html?source=synthetic');
     await page.waitForFunction(() => window.Konva?.stages[0]?.find('.topology-card').length === 9);
     await appearance(page, { detail: 'full', hideWires: true });
     await setCamera(page, 'Schedule', 1, 0);

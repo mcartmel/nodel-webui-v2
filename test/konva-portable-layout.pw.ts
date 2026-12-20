@@ -51,10 +51,16 @@ async function installFixture(page: Page): Promise<void> {
   await page.route('**/topology-canvas.html*', (route) => route.fulfill({
     status: 200,
     contentType: 'text/html',
-    body: '<!doctype html><html><body><main><div class="view-controls"></div></main></body></html>'
+    body: '<!doctype html><html><body><main><div class="view-controls"><button type="button" data-more-tools aria-expanded="false">More</button><section data-more-popover hidden><section data-device-map hidden><div data-backup-slot></div><div data-clear-slot></div></section></section></div></main></body></html>'
   }));
-  await page.goto(`${origin}/topology-canvas.html`);
+  await page.goto(`${origin}/topology-canvas.html?source=synthetic`);
   await page.evaluate(() => {
+    const more = document.querySelector<HTMLButtonElement>('[data-more-tools]')!;
+    const popover = document.querySelector<HTMLElement>('[data-more-popover]')!;
+    more.addEventListener('click', () => {
+      popover.hidden = !popover.hidden;
+      more.setAttribute('aria-expanded', String(!popover.hidden));
+    });
     const nativeFetch = window.fetch.bind(window);
     window.portableDiscoveryCalls = 0;
     window.fetch = (...args: Parameters<typeof window.fetch>) => {
@@ -106,11 +112,17 @@ async function readDownload(download: Download): Promise<Record<string, unknown>
   return JSON.parse(await readFile(await download.path(), 'utf8')) as Record<string, unknown>;
 }
 
+async function openMoreTools(page: Page) {
+  const more = page.locator('[data-more-tools]');
+  if (await more.getAttribute('aria-expanded') !== 'true') await more.click();
+  await expect(page.locator('[data-more-popover]')).toBeVisible();
+}
+
 test('portable backup binding has accessible preview, hidden styling, safe merge, and explicit fallback export', async ({ page }) => {
   await installFixture(page);
   const root = page.locator('[data-topology-layout-backup-root]');
-  await expect(root.locator('summary')).toHaveText('Layout backup');
-  await root.locator('summary').click();
+  await openMoreTools(page);
+  await expect(root.locator('.portable-layout-controls')).toHaveAttribute('aria-label', 'Portable layout backup');
 
   const exportButton = page.getByRole('button', { name: 'Export saved device layout', exact: true });
   const exportPromise = page.waitForEvent('download');
@@ -162,7 +174,7 @@ test('portable backup binding has accessible preview, hidden styling, safe merge
 
 test('Cancel during delayed export-before-apply suppresses stale download but permits a fresh export', async ({ page }) => {
   await installFixture(page);
-  await page.locator('[data-topology-layout-backup-root] > summary').click();
+  await openMoreTools(page);
   const fileInput = page.getByLabel('Import layout file');
   const payload = await page.evaluate(() => window.portableLayoutHarness.payload);
   await fileInput.setInputFiles({ name: 'layout.json', mimeType: 'application/json', buffer: Buffer.from(payload) });
@@ -211,7 +223,7 @@ test('large v2 file preview remains cancellable on 4× throttled Chromium', asyn
   const routes = Array.from({ length: 10_000 }, (_, i) => ({ fingerprint: `sha256:${i.toString(16).padStart(64, '0')}`,
     ownerKey: cards[i % cards.length]!.key, targetKey: cards[(i + 1) % cards.length]!.key, geometry }));
   const buffer = Buffer.from(JSON.stringify({ format: 'nodel-topology-layout', version: 2, cards, routes }));
-  await page.getByText('Layout backup', { exact: true }).click();
+  await openMoreTools(page);
   const start = performance.now();
   await page.getByLabel('Import layout file').setInputFiles({ name: 'large-layout.json', mimeType: 'application/json', buffer });
   const preview = page.getByRole('region', { name: 'Layout merge preview' });

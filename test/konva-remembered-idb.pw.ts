@@ -1,6 +1,8 @@
-import { chromium, expect, test, type Page } from '@playwright/test';
+import { chromium, expect, test, type Locator, type Page } from '@playwright/test';
 import { createServer as createHttpServer, type Server } from 'node:http';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createServer, type ViteDevServer } from 'vite';
 import type * as Adapter from '../src/experiments/konva-canvas/remembered-map-adapter';
 import type * as Journal from '../src/experiments/konva-canvas/remembered-edit-journal';
@@ -15,6 +17,7 @@ import type { RememberedRouteGeometry } from '../src/experiments/konva-canvas/re
 let vite: ViteDevServer;
 let http: Server;
 let origin: string;
+let cacheDir: string;
 async function awaitDirectWires(page: Page, wires: number) {
   const stage = page.locator('.canvas-stage');
   await expect(stage).toHaveAttribute('data-route-ready', 'true');
@@ -123,9 +126,12 @@ async function holdLayoutTransaction(page: Page, afterCommit = false, sizeOnly =
 }
 
 test.beforeAll(async () => {
+  cacheDir = await mkdtemp(join(tmpdir(), 'konva-remembered-vite-'));
   vite = await createServer({
-    configFile: 'vite.konva.config.ts', mode: 'konva-preview-test', server: { middlewareMode: true, hmr: false },
-    optimizeDeps: { noDiscovery: true, include: ['konva'] }, plugins: [{
+    configFile: 'vite.konva.config.ts', cacheDir, mode: 'konva-preview-test', server: { middlewareMode: true, hmr: false },
+    // Scan the real entry and its dynamic imports so Vite prebundles the
+    // toolbar and inspector's CommonJS icon subpaths as well as Konva.
+    optimizeDeps: { entries: ['topology-canvas.html'] }, plugins: [{
       name: 'remembered-storage-only',
       configureServer(server) {
         server.middlewares.use('/remembered-fixture', (_request, response) => {
@@ -143,12 +149,73 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-  await Promise.all([vite.close(), new Promise<void>((resolve) => { http.close(() => resolve()); })]);
+  try {
+    await Promise.all([vite?.close(), http && new Promise<void>((resolve) => { http.close(() => resolve()); })]);
+  } finally {
+    if (cacheDir) await rm(cacheDir, { recursive: true, force: true });
+  }
 });
 
 const TOPOLOGY = '/topology-canvas.html';
 const LEGACY_KEY = `nodel.topology-canvas.layout.v1:${TOPOLOGY}`;
 const OWNER = 'simple:owner', OLD = 'simple:oldpeer', NEW = 'simple:newpeer';
+
+async function openMoreTools(page: Page) {
+  const more = page.locator('[data-more-tools]');
+  await expect(more).toBeEnabled({ timeout: 15_000 });
+  await expect(more).toHaveClass(/nodel-button/u, { timeout: 15_000 });
+  if (await more.getAttribute('aria-expanded') !== 'true') await more.click();
+  await expect(more).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator('[data-more-popover]')).toBeVisible();
+}
+
+async function openPortableLayoutControls(page: Page) {
+  await openMoreTools(page);
+  await expect(page.locator('[data-more-popover] .portable-layout-controls')).toBeVisible();
+}
+
+function bindingList(page: Page, node: string) {
+  return page.getByRole('dialog', { name: `Bindings ${node}`, exact: true });
+}
+
+function bindingDetails(page: Page, node: string) {
+  return page.getByRole('dialog', { name: `Binding details ${node}`, exact: true });
+}
+
+async function openNodeMenu(panel: Locator) {
+  const menu = panel.getByRole('button', { name: 'Node menu', exact: true });
+  if (await menu.getAttribute('aria-expanded') !== 'true') await menu.click();
+  await expect(menu).toHaveAttribute('aria-expanded', 'true');
+}
+
+async function openCardSize(panel: Locator) {
+  await openNodeMenu(panel);
+  const size = panel.getByRole('button', { name: 'Card size', exact: true });
+  if (await size.getAttribute('aria-expanded') !== 'true') await size.click();
+  await expect(size).toHaveAttribute('aria-expanded', 'true');
+}
+
+async function expectCachedPowerDetails(page: Page) {
+  const panel = bindingDetails(page, 'Owner');
+  await expect(panel).toBeVisible();
+  await expect(panel).toContainText('Action · calls');
+  await expect(panel.getByRole('heading', { name: 'Power', exact: true })).toBeVisible();
+  await expect(panel.getByRole('button', { name: /^Locate / })).toHaveCount(0);
+  await expect(panel.getByRole('button', { name: 'Follow Old Peer', exact: true })).toBeVisible();
+  await expect(panel.getByText('Last-known, unconfirmed', { exact: true })).toBeVisible();
+  await expect(panel.getByRole('button', { name: 'Node menu' })).toHaveCount(0);
+}
+
+async function selectSoftStyle(page: Page) {
+  const view = page.getByRole('button', { name: 'View', exact: true });
+  await expect(view).toBeEnabled({ timeout: 15_000 });
+  await view.click();
+  const soft = page.locator('[data-direct-style][value="soft"]');
+  if (!(await soft.isChecked())) {
+    await page.getByRole('button', { name: 'More styles' }).click();
+    await soft.check();
+  }
+}
 
 function rememberedHitPaths(tab: Page) {
   return tab.evaluate(() => {
@@ -215,11 +282,9 @@ test('portable v2 preserves exact, missing and retargeted hints without matching
     else await route.fulfill({ json: pathname.includes('/Subscriber/') ? { events: { Observe: { node: 'Publisher', event: 'Ready' } } }
       : pathname.includes('/Focus/') ? { actions: { Power: { node: 'NewTarget', action: 'Run' } } } : {} });
   });
+  await page.addInitScript(() => localStorage.setItem(`nodel.konva.direct-style.v1:${location.origin}${location.pathname}`, 'soft'));
   await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on&previewMs=0`, { waitUntil: 'domcontentloaded' });
-  await page.getByRole('button', { name: 'View', exact: true }).click();
-  await page.locator('[data-direct-style][value="soft"]').check();
-  await page.keyboard.press('Escape');
-  await page.getByText('Layout backup', { exact: true }).click();
+  await openPortableLayoutControls(page);
   await page.getByLabel('Import layout file').setInputFiles({ name: 'layout.json', mimeType: 'application/json', buffer: Buffer.from(payload.raw) });
   await expect(page.getByRole('region', { name: 'Layout merge preview' })).toContainText('600 manual size overrides');
   await expect(page.getByRole('region', { name: 'Layout merge preview' })).toContainText('Legacy connection hints are kept for backup only (3 route hints, 1 representation hints).');
@@ -274,14 +339,13 @@ test('portable import quota failure leaves renderer, durable preferences and glo
   await navigate(observer);
   (await wireFixture(page, { failInventory: true })).unlock();
   await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on&previewMs=0`);
-  await page.getByRole('button', { name: 'View', exact: true }).click();
-  await page.locator('[data-direct-style][value="soft"]').check();
+  await selectSoftStyle(page);
   await page.keyboard.press('Escape');
   const disk = () => observer.evaluate(async path => {
     const { layout, revision } = await window.rememberedFixture.store(path).read();
     return { revision, cards: [...layout?.cards ?? []], sizes: [...layout?.sizes ?? []], camera: layout?.camera };
   }, TOPOLOGY);
-  await page.getByText('Layout backup', { exact: true }).click();
+  await openPortableLayoutControls(page);
   const baseline = await disk();
   const orphan = JSON.stringify({ format: 'nodel-topology-layout', version: 2, cards: [], sizes: [{ key: OWNER, mode: 'expand' }] });
   await page.getByLabel('Import layout file').setInputFiles({ name: 'orphan.json', mimeType: 'application/json', buffer: Buffer.from(orphan) });
@@ -307,7 +371,11 @@ test('portable import quota failure leaves renderer, durable preferences and glo
   await expect(page.getByRole('region', { name: 'Layout merge preview' })).toContainText('The legacy wire style in this file is ignored.');
   await page.getByRole('button', { name: 'Apply merge' }).click();
   await expect(page.getByRole('region', { name: 'Layout merge preview' })).toBeHidden();
-  await expect(page.getByRole('region', { name: 'Portable layout backup' })).toContainText('Layout merge failed. The previous layout remains intact.');
+  const status = page.locator('.view-controls').getByRole('status').filter({ hasText: 'Layout merge failed.' });
+  await expect(status).toHaveText('Layout merge failed. The previous layout remains intact.');
+  await page.locator('[data-more-tools]').click();
+  await expect(page.locator('[data-more-popover]')).toBeHidden();
+  await expect(status).toBeVisible();
   await expect(page.locator('[data-direct-style][value="soft"]')).toBeChecked();
   expect(await disk()).toEqual(before);
   expect(await scene(page)).toEqual(published);
@@ -428,7 +496,9 @@ test('offline Arrange preserves a dormant imported hint beside its stored counte
   expect(await routeDisk(reader)).toMatchObject({ routes: [[seeded.id, seeded.route]], pending: [[seeded.fingerprint, imported]] });
   const initialPositions = (await routeDisk(reader)).positions;
   await page.getByRole('button', { name: 'Arrange by connections' }).click();
-  await expect(page.locator('[data-arrange-summary]')).toContainText(/Quality — Current: crossings \d+, span \d+\. Proposed: crossings \d+, span \d+\./u);
+  for (const label of ['Crossings', 'Connection span']) {
+    await expect(page.locator(`[data-arrange-summary] dt:text-is("${label}") + dd`)).toHaveText(/^\d+ → \d+$/);
+  }
   await page.getByRole('button', { name: 'Confirm', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Undo last arrangement' })).toBeEnabled();
   const arranged = await routeDisk(reader);
@@ -463,11 +533,13 @@ for (const recovery of ['reload', 'retry', 'position-only reload'] as const) tes
     return raw === null ? null : JSON.parse(raw) as { positions?: Array<[string, { x: number; y: number; pinned: boolean }]>; routes?: unknown[]; sizes?: unknown[] };
   }, journalKey);
   const sizeCount = recovery === 'position-only reload' ? 0 : 1;
+  let savedPeerPosition: { x: number; y: number; pinned: boolean } | undefined;
   if (sizeCount) {
     const peer = await physicalCardPoint(page, 'New Peer');
     await page.mouse.click(peer.x, peer.y);
-    await page.locator('.canvas-stage').press('p');
-    await page.getByRole('dialog', { name: 'Connection details New Peer' }).getByRole('button', { name: 'Compact', exact: true }).click();
+    const details = bindingList(page, 'New Peer');
+    await openCardSize(details);
+    await details.getByRole('button', { name: 'Compact', exact: true }).click();
     const saveRetry = page.getByRole('button', { name: 'Retry', exact: true });
     await expect(saveRetry).toBeVisible();
     expect(await journalContents()).toBeNull();
@@ -476,8 +548,9 @@ for (const recovery of ['reload', 'retry', 'position-only reload'] as const) tes
     await saveRetry.click();
     await expect.poll(() => routeDisk(reader)).toMatchObject({ sizes: [[NEW, expect.objectContaining({ mode: 'compact' })]],
       positions: expect.arrayContaining([[NEW, expect.objectContaining({ pinned: false })]]) });
+    savedPeerPosition = new Map((await routeDisk(reader)).positions).get(NEW);
     await expect(saveRetry).toBeHidden();
-    await page.keyboard.press('Escape');
+    await details.getByRole('button', { name: 'Close', exact: true }).click();
     await page.evaluate(() => { (Reflect.get(window, 'allowSavedLayout') as (allowed: boolean) => void)(false); });
   }
   await awaitDirectWires(page, 1);
@@ -485,10 +558,13 @@ for (const recovery of ['reload', 'retry', 'position-only reload'] as const) tes
   await page.mouse.move(owner.x, owner.y); await page.mouse.down();
   await page.mouse.move(owner.x - 34, owner.y + 14, { steps: 5 }); await page.mouse.up();
   await expect(page.getByRole('button', { name: 'Undo last move' })).toBeEnabled();
+  const movedOwner = (await scene(page)).cards.find(card => card.text[0] === 'Owner')!;
+  const movedPosition = { x: movedOwner.x, y: movedOwner.y, pinned: true };
   const protectedEdits = await journalContents();
   expect(protectedEdits?.routes?.length ?? 0).toBe(0);
-  expect(protectedEdits?.positions?.find(([key]) => key === OWNER)?.[1]).toMatchObject({ pinned: true });
-  if (!sizeCount) expect(protectedEdits?.positions?.find(([key]) => key === NEW)?.[1]).toMatchObject({ pinned: false });
+  // Quota recovery journals operator edits, not discovery-only placements.
+  // New Peer is either already saved by Compact or placed again by discovery.
+  expect(protectedEdits?.positions).toEqual([[OWNER, movedPosition]]);
   expect(protectedEdits?.sizes?.length ?? 0).toBe(0); // save-first Compact is already durable
   if (recovery === 'retry') {
     await expect(retry).toBeVisible();
@@ -500,12 +576,18 @@ for (const recovery of ['reload', 'retry', 'position-only reload'] as const) tes
     await page.reload();
     await expect(page.locator('[data-fixture-summary]')).toContainText('1 live wires');
   }
+  await awaitDirectWires(page, 1);
+  const recoveredCards = (await scene(page)).cards;
+  expect(recoveredCards.find(card => card.text[0] === 'Owner')).toMatchObject({ x: movedPosition.x, y: movedPosition.y });
+  const peer = recoveredCards.find(card => card.text[0] === 'New Peer')!;
+  const peerPosition = { x: peer.x, y: peer.y, pinned: false };
+  if (sizeCount) expect(peerPosition).toEqual(savedPeerPosition);
   await expect.poll(() => routeDisk(reader)).toMatchObject({ routes: [], sizes: sizeCount ? [[NEW, expect.objectContaining({ mode: 'compact' })]] : [],
-    positions: expect.arrayContaining([...protectedEdits!.positions!, [NEW, expect.objectContaining({ pinned: false })]]) });
+    positions: expect.arrayContaining([[OWNER, movedPosition], [NEW, peerPosition]]) });
   const backup = await exportPageLayout(page, 'Export layout');
   expect(backup.routes).toBeUndefined();
   expect(backup.sizes?.length ?? 0).toBe(sizeCount);
-  expect(backup.cards.map(card => card.key)).toEqual(expect.arrayContaining([OWNER, NEW]));
+  expect(backup.cards).toEqual(expect.arrayContaining([{ key: OWNER, ...movedPosition }, { key: NEW, ...peerPosition }]));
 });
 
 async function wireFixture(page: Page, options: { failInventory?: boolean; empty?: boolean; failedOwner?: boolean; mode?: 'retarget' | 'original'; holdOwner?: boolean }) {
@@ -568,6 +650,7 @@ test('a cached Power socket press cannot trace its replacement after live retarg
     fixture.unlock();
     await expect(page.locator('[data-fixture-summary]')).toContainText('1 live wires · 0 last-known wires');
     expect((await scene(page)).wires).toEqual([{ ...cached, historical: false }]);
+    expect((await scene(page)).cards.find(card => card.text.includes('New Peer'))?.text).toContain('Start');
     await page.mouse.up();
     await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
     expect(await hasTraceInk(page)).toBe(false);
@@ -621,17 +704,16 @@ test('connection inspector shows last-known evidence and rejects a cached wire r
   try {
     await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on`);
     await expect(page.locator('[data-fixture-summary]')).toContainText('2 last-known wires');
-    const panel = page.getByRole('dialog', { name: /^Connection details/ });
-    const owner = await physicalCardPoint(page, 'Owner');
     const wire = await cachedPowerWirePoint(page);
     await page.mouse.click(wire.x, wire.y);
-    await expect(panel).toContainText('Exact binding');
-    await expect(panel).toContainText('Last-known, unconfirmed');
+    await expectCachedPowerDetails(page);
     await page.keyboard.press('Escape');
     await page.keyboard.press('Escape');
     await expect.poll(() => hasTraceInk(page)).toBe(false);
 
+    const owner = await physicalCardPoint(page, 'Owner');
     await page.mouse.click(owner.x, owner.y);
+    const panel = bindingList(page, 'Owner');
     await expect(panel.locator('.canvas-binding-node-name')).toHaveText('Owner');
     await expect(panel.locator('[data-binding-id]')).toHaveCount(2);
     await page.mouse.move(wire.x, wire.y);
@@ -641,9 +723,11 @@ test('connection inspector shows last-known evidence and rejects a cached wire r
     await page.mouse.up();
     await expect(panel.locator('.canvas-binding-node-name')).toHaveText('Owner');
     await expect(panel.locator('[data-binding-id]')).toHaveCount(1);
-    await expect(panel).not.toContainText('Exact binding');
-    await expect(panel).not.toContainText('Old Peer');
-    await expect(panel).toContainText('New Peer');
+    await expect(bindingDetails(page, 'Owner')).toBeHidden();
+    const row = panel.locator('[data-binding-id]');
+    await expect(row).not.toContainText('Old Peer');
+    await expect(row).toContainText('New Peer');
+    await expect(row).toHaveAttribute('aria-pressed', 'false');
     expect(await hasTraceInk(page)).toBe(false);
   } finally { fixture.unlock(); }
 });
@@ -656,23 +740,31 @@ for (const mode of ['retarget', 'original'] as const) test(`exact remembered tra
     const summary = page.locator('[data-fixture-summary]');
     await expect(summary).toContainText('2 last-known wires');
     const wire = await cachedPowerWirePoint(page);
-    const panel = page.getByRole('dialog', { name: /^Connection details/ });
     await page.mouse.click(wire.x, wire.y);
-    await expect(panel).toContainText('Last-known, unconfirmed');
+    await expectCachedPowerDetails(page);
     await expect.poll(() => hasTraceInk(page)).toBe(true);
     fixture.unlock();
     await expect(summary).toContainText(`${mode === 'original' ? 2 : 1} live wires · 0 last-known wires`);
     if (mode === 'original') {
-      await expect(panel).toContainText('Alias: Power · Owner: Owner · Current');
+      const panel = bindingDetails(page, 'Owner');
+      await expect(panel.getByRole('heading', { name: 'Power', exact: true })).toBeVisible();
+      await expect(panel.getByRole('button', { name: 'Follow Old Peer', exact: true })).toBeVisible();
+      await expect(panel.locator('.canvas-binding-evidence')).toBeHidden();
       await expect.poll(() => hasTraceInk(page)).toBe(true);
     } else {
-      await expect(panel).toBeHidden();
+      await expect(bindingDetails(page, 'Owner')).toBeHidden();
+      const list = bindingList(page, 'Owner');
+      await expect(list.getByRole('status')).toHaveText('This binding was reassigned.');
+      const row = list.locator('[data-binding-id]');
+      await expect(row).toHaveCount(1);
+      await expect(row).toContainText('New Peer');
+      await expect(row).toHaveAttribute('aria-pressed', 'false');
       await expect.poll(() => hasTraceInk(page)).toBe(false);
     }
   } finally { fixture.unlock(); }
 });
 
-test('clearing the remembered map dismisses its disconnected card inspector', async ({ page }) => {
+test('Clear device map dismisses its disconnected card inspector', async ({ page }) => {
   await navigate(page);
   await page.evaluate(async pathname => {
     const store = window.rememberedFixture.store(pathname);
@@ -685,15 +777,16 @@ test('clearing the remembered map dismisses its disconnected card inspector', as
   await expect(page.locator('[data-fixture-summary]')).toContainText('1 last-known cards');
   const point = await physicalCardPoint(page, 'Isolated');
   await page.mouse.click(point.x, point.y);
-  const inspector = page.getByRole('dialog', { name: 'Connection details Isolated' });
+  const inspector = bindingList(page, 'Isolated');
   await expect(inspector).toBeVisible();
+  await openMoreTools(page);
   await page.getByRole('button', { name: 'Clear device map' }).click();
   await page.getByRole('dialog').filter({ hasText: 'saved cards, wires, layout' }).getByRole('button', { name: 'Clear device map' }).click();
   await expect(page.locator('[data-fixture-summary]')).toContainText('0 last-known cards');
   await expect(inspector).toBeHidden();
 });
 
-test('clearing the remembered map keeps mounted live promotions beyond the eight-card cut', async ({ page }) => {
+test('Clear device map keeps mounted live promotions beyond the eight-card cut', async ({ page }) => {
   await navigate(page);
   const liveNames = Array.from({ length: 10 }, (_, i) => `Current${i}`);
   await page.evaluate(async ({ pathname, names }) => {
@@ -723,6 +816,7 @@ test('clearing the remembered map keeps mounted live promotions beyond the eight
     expect(before).toHaveLength(11);
     release();
     await expect(summary).toContainText('10 live cards · 1 last-known cards');
+    await openMoreTools(page);
     await page.getByRole('button', { name: 'Clear device map' }).click();
     await page.getByRole('dialog').filter({ hasText: 'saved cards, wires, layout' }).getByRole('button', { name: 'Clear device map' }).click();
     await expect(summary).toContainText('10 live cards · 0 last-known cards');
@@ -744,7 +838,7 @@ test('a delayed retarget clears the stale socket trace and restores Selected wir
     await page.keyboard.press('Escape');
     const owner = await physicalCardPoint(page, 'Owner');
     await page.mouse.click(owner.x, owner.y);
-    await page.getByRole('dialog', { name: 'Connection details Owner' }).getByRole('button', { name: 'Close' }).click();
+    await bindingList(page, 'Owner').getByRole('button', { name: 'Close' }).click();
     const socket = await page.evaluate(() => {
       type Drawable = NativeShape & { getAbsolutePosition(): { x: number; y: number }; getContent(): HTMLElement };
       const stage = (window as unknown as { Konva: { stages: Drawable[] } }).Konva.stages[0]!;
@@ -912,11 +1006,10 @@ for (const scenario of ['partial', 'asymmetric', 'compact', 'pending pin'] as co
       throw new Error(`Unexpected fixture request ${route.request().method()} ${pathname}`);
     });
     await page.goto(`${origin}${TOPOLOGY}?source=local&previewMs=0`);
-    const details = page.getByRole('dialog', { name: 'Connection details Hub' });
+    const details = bindingList(page, 'Hub');
     const openDetails = async () => {
       const p = await physicalCardPoint(page, 'Hub');
       await page.mouse.click(p.x, p.y);
-      await page.locator('.canvas-stage').press('p');
       await expect(details).toBeVisible();
     };
     try {
@@ -928,6 +1021,7 @@ for (const scenario of ['partial', 'asymmetric', 'compact', 'pending pin'] as co
       const before = (await cardFootprint(page, 'Hub'))!;
       if (scenario === 'compact') {
         await openDetails();
+        await openCardSize(details);
         await details.getByRole('button', { name: 'Compact', exact: true }).click();
         await expect(details.getByRole('button', { name: 'Compact', exact: true })).toHaveAttribute('aria-pressed', 'true');
         await details.getByRole('button', { name: 'Close' }).click();
@@ -962,8 +1056,11 @@ for (const scenario of ['partial', 'asymmetric', 'compact', 'pending pin'] as co
             y: content.top + stage.y() + (card.y() + rail.y() + socket.y() + socket.height() / 2) * stage.scaleX() };
         });
         await page.mouse.click(target.x, target.y);
-        await expect(details).toContainText('left overflow below · local endpoints');
-        await expect(details).toContainText('8 bindings');
+        const chooser = page.getByRole('dialog', { name: 'Choose binding Hub', exact: true });
+        await expect(chooser).toContainText('Left overflow · 8 bindings · 8 hidden ports');
+        const filter = chooser.getByRole('button', { name: 'Filter', exact: true });
+        await expect(filter).toHaveAttribute('data-hint', 'Filter: left overflow · below · local');
+        await expect(chooser.getByRole('listitem')).toHaveCount(8);
         await page.reload();
         await expect(page.locator('[data-fixture-summary]')).toContainText('16 live wires');
         await expect.poll(() => cardFootprint(page, 'Hub')).toMatchObject({ left: 0, right: 1, height: 136 });
@@ -971,6 +1068,7 @@ for (const scenario of ['partial', 'asymmetric', 'compact', 'pending pin'] as co
         await page.getByRole('dialog', { name: 'Arrange cards?' }).getByRole('button', { name: 'Confirm' }).click();
         await expect.poll(() => cardFootprint(page, 'Hub')).toEqual({ x: 0, y: 0, left: 0, right: 1, height: 136 });
         await openDetails();
+        await openCardSize(details);
         await details.getByRole('button', { name: 'Auto', exact: true }).click();
         await expect.poll(() => cardFootprint(page, 'Hub')).toMatchObject({ left: 8, right: 8, height: 318 });
         await expect(details.getByRole('button', { name: 'Auto', exact: true })).toHaveAttribute('aria-pressed', 'true');
@@ -980,17 +1078,17 @@ for (const scenario of ['partial', 'asymmetric', 'compact', 'pending pin'] as co
         expect(layout.cards).toEqual(expect.arrayContaining([{ key: 'simple:hub', x: 0, y: 0, pinned: true },
           { key: 'simple:blocker', x: 0, y: 164, pinned: true }]));
         await openDetails();
+        await openCardSize(details);
         await details.getByRole('button', { name: 'Fit all ports' }).click();
         await expect(details).toContainText('Growth will retry when there is room below this card.');
-        // The portable-layout header intentionally overlaps this floating
-        // inspector at the current page geometry; dismiss via the keyboard
-        // path rather than clicking through the header overlay.
-        await page.keyboard.press('Escape');
+        await details.getByRole('button', { name: 'Close', exact: true }).click();
         await expect(details).toBeHidden();
+        await openMoreTools(page);
         await page.getByRole('button', { name: 'Clear device map' }).click();
         await page.locator('dialog[data-remembered-confirmation]').getByRole('button', { name: 'Clear device map' }).click();
         await expect.poll(() => cardFootprint(page, 'Hub')).toEqual({ x: 0, y: 0, left: 8, right: 8, height: 318 });
         await openDetails();
+        await openCardSize(details);
         await expect(details.getByRole('button', { name: 'Auto', exact: true })).toHaveAttribute('aria-pressed', 'true');
       }
     } finally { unlock(); }
@@ -1067,8 +1165,9 @@ test('real-mode default reload paints and persists remembered map without an opt
     const owner = initial.cards.find(card => card.text.includes('Owner'))!;
     const power = initial.wires.find(wire => wire.kind === 'action')!;
     expect(initial.wires.every(wire => wire.historical && wire.owner === owner.id)).toBe(true);
-    await selectNative(page, '.topology-wire', power.id);
-    await expect(page.locator('.canvas-failure')).toContainText(/last-known/i);
+    const wire = await cachedPowerWirePoint(page);
+    await page.mouse.click(wire.x, wire.y);
+    await expectCachedPowerDetails(page);
     unlock();
     await expect(page.locator('[data-fixture-summary]')).toContainText('1 live wires · 0 last-known wires');
     const after = await scene(page);
@@ -1086,9 +1185,9 @@ test('real-mode default reload paints and persists remembered map without an opt
     const savedAfterReload = await exportPageLayout(page, 'Export layout');
     expect(savedAfterReload.cards.find(card => card.key === OWNER)).toEqual({ key: OWNER, x: owner.x, y: owner.y, pinned: true });
     await selectNative(page, '.topology-card', old.id);
-    await page.locator('.canvas-stage').press('p');
-    const details = page.getByRole('dialog', { name: 'Connection details Old Peer' });
-    await expect(details).toContainText('Not found in this scan');
+    const details = bindingList(page, 'Old Peer');
+    await openNodeMenu(details);
+    await expect(details.getByText(/Not found in this scan/u)).toBeVisible();
     await details.getByRole('button', { name: 'Remove from saved map' }).press('Enter');
     const confirmation = page.locator('[data-remembered-confirmation]');
     await expect(confirmation).toContainText('does not delete the Nodel node');
@@ -1139,12 +1238,16 @@ test('incomplete discovery keeps history, selected events stay labeled, and clea
     const current = await scene(page);
     expect(current.cards.every(card => card.bins.length === 0 && card.text.includes('Unconfirmed / last seen'))).toBe(true);
     await selectNative(page, '.topology-wire', current.wires.find(wire => wire.kind === 'event')!.id);
-    await expect(page.locator('.canvas-failure')).toContainText(/last-known/i);
+    const details = bindingDetails(page, 'Owner');
+    await expect(details.getByRole('heading', { name: 'Observe', exact: true })).toBeVisible();
+    await expect(details.getByText('Last-known, unconfirmed', { exact: true })).toBeVisible();
+    await openMoreTools(page);
     await page.getByRole('button', { name: 'Clear device map' }).click();
     const confirmation = page.locator('[data-remembered-confirmation]');
     await expect(confirmation).toContainText('Export the layout first');
     await confirmation.getByRole('button', { name: 'Cancel' }).press('Enter');
     expect((await scene(page)).cards).toHaveLength(3);
+    await openMoreTools(page);
     await page.getByRole('button', { name: 'Clear device map' }).click();
     await confirmation.getByRole('button', { name: 'Clear device map' }).press('Enter');
     await expect(page.getByRole('status').filter({ hasText: 'Device map cleared.' })).toBeVisible();
@@ -1441,8 +1544,13 @@ test('a pending pin prevents expanding an already-mounted card into its space', 
   await expect(page.locator('[data-fixture-summary]')).toContainText('16 last-known wires');
   const owner = (await scene(page)).cards.find(card => card.text.includes('Owner'))!;
   await selectNative(page, '.topology-card', owner.id);
+  const chooser = bindingList(page, 'Owner');
+  await expect(chooser).toBeVisible();
+  await chooser.getByRole('button', { name: 'Close' }).click();
+  await page.locator('.canvas-stage').focus();
   await page.locator('.canvas-stage').press('p');
-  const chooser = page.getByRole('dialog', { name: 'Connection details Owner' });
+  await expect(chooser).toBeVisible();
+  await openCardSize(chooser);
   await chooser.getByRole('button', { name: 'Fit all ports' }).click();
   await expect(chooser).toContainText(process.env.VITE_KONVA_READABLE !== '0' ? 'Growth will retry when there is room below this card.' : 'Not enough room to expand');
   expect((await cardFootprint(page, 'Owner'))?.height).toBeLessThanOrEqual(420);
@@ -1571,6 +1679,7 @@ for (const tool of ['Pan', 'Select'] as const) for (const finish of ['release', 
     expect(await path()).toEqual(before);
     await expect(page.getByRole('button', { name: 'Undo last move' })).toBeDisabled();
     await page.getByRole('button', { name: 'View', exact: true }).click();
+    await page.getByRole('button', { name: 'More styles' }).click();
     await page.locator('[data-direct-style][value="soft"]').check();
     await awaitDirectWires(page, 1);
     expect(await path()).not.toEqual(before);
@@ -1658,6 +1767,7 @@ test('physical group drop saves one journal and IDB transaction and updates affe
   expect(await writes()).toEqual(settled);
   await page.evaluate(() => document.querySelector<HTMLButtonElement>('[data-topology-arrange]')!.click());
   await expect(page.locator('[data-topology-arrange-dialog]')).toBeHidden();
+  await openMoreTools(page);
   await page.evaluate(() => [...document.querySelectorAll('button')].find(button => button.textContent === 'Clear device map')?.click());
   await expect(page.locator('[data-remembered-confirmation]')).toBeHidden();
   // The trusted release goes farther than the last pointermove. It must not
@@ -1965,7 +2075,7 @@ for (const action of ['move', 'arrangement'] as const) for (const method of ['bu
     if (action === 'arrangement') {
       await arrange.click();
       const dialog = page.getByRole('dialog', { name: 'Arrange cards?' });
-      await expect(dialog.locator('[data-arrange-summary]')).toContainText('moved');
+      await expect(dialog.locator('[data-arrange-summary]')).toContainText(/Moved/i);
       expect(await scene(page)).toEqual(before);
       expect(await page.evaluate(() => window.layoutDialogAudit)).toEqual(['showModal', 'open attribute changed']);
       await dialog.getByRole('button', { name: 'Confirm', exact: true }).click();
@@ -2390,6 +2500,7 @@ test('Undo ignores editable and modal focus, IME and repeat; canceling a dialog 
   const input = page.getByRole('textbox', { name: 'Undo isolation input' });
   await input.focus(); await page.keyboard.type('text'); await page.keyboard.press('Control+z');
   await expect(input).toHaveValue('');
+  await openMoreTools(page);
   await page.getByRole('button', { name: 'Clear device map' }).click();
   const dialog = page.locator('[data-remembered-confirmation]');
   await expect(dialog).toBeVisible();
@@ -2397,6 +2508,7 @@ test('Undo ignores editable and modal focus, IME and repeat; canceling a dialog 
   expect(await shortcut({})).toBe(true);
   await page.keyboard.press('Escape');
   await expect(dialog).toBeHidden();
+  await openMoreTools(page);
   await page.getByRole('button', { name: 'Clear device map' }).focus();
   await expect(undo).toBeEnabled();
   expect((await scene(page)).cards).toEqual(oldDrop);
@@ -2491,6 +2603,7 @@ for (const mutation of ['arrange', 'import', 'clear', 'forget'] as const) {
       await page.getByRole('button', { name: 'Apply merge' }).click();
       await expect(page.getByRole('status').filter({ hasText: 'Layout merge applied' })).toBeVisible();
     } else if (mutation === 'clear') {
+      await openMoreTools(page);
       await page.getByRole('button', { name: 'Clear device map' }).click();
       await page.locator('[data-remembered-confirmation]').getByRole('button', { name: 'Clear device map' }).click();
     } else {
@@ -2499,8 +2612,9 @@ for (const mutation of ['arrange', 'import', 'clear', 'forget'] as const) {
         await expect.poll(async () => (await scene(page)).cards.find(row => row.text.includes(name))?.bins).toEqual([`Remove ${name} from saved map`]);
         const body = await physicalCardPoint(page, name);
         await page.mouse.click(body.x, body.y);
-        await page.keyboard.press('p');
-        await page.locator('.canvas-binding-chooser').getByRole('button', { name: 'Remove from saved map' }).click();
+        const list = bindingList(page, name);
+        await openNodeMenu(list);
+        await list.getByRole('button', { name: 'Remove from saved map' }).click();
         await page.locator('[data-remembered-confirmation]').getByRole('button', { name: 'Remove from saved map' }).click();
         await expect.poll(async () => (await scene(page)).cards.some(card => card.text.includes(name))).toBe(false);
         if (name === 'Foxtrot') await expect(undo).toBeEnabled();
@@ -2647,7 +2761,7 @@ const savedDevice = 'Export saved device layout';
 const currentView = 'Export current view only';
 async function exportPageLayout(page: Page, name = savedDevice): Promise<DownloadedLayout> {
   const button = page.getByRole('button', { name, exact: true });
-  if (!(await button.isVisible())) await page.getByText('Layout backup', { exact: true }).click();
+  if (!(await button.isVisible())) await openPortableLayoutControls(page);
   const downloaded = page.waitForEvent('download');
   await button.click();
   const result = await downloaded;
@@ -2685,8 +2799,9 @@ test('confirmed retarget leaves dormant representations alone; Forget removes in
     await expect.poll(read).toEqual({ resolved: 1, pending: 1 });
     const old = await physicalCardPoint(page, 'Old Peer');
     await page.mouse.click(old.x, old.y);
-    await page.keyboard.press('p');
-    await page.locator('.canvas-binding-chooser').getByRole('button', { name: 'Remove from saved map' }).click();
+    const list = bindingList(page, 'Old Peer');
+    await openNodeMenu(list);
+    await list.getByRole('button', { name: 'Remove from saved map' }).click();
     await page.locator('dialog[data-remembered-confirmation]').getByRole('button', { name: 'Remove from saved map' }).click();
     await expect.poll(read).toEqual({ resolved: 0, pending: 0 });
   } finally { network.unlock(); }
@@ -2710,10 +2825,10 @@ test('resize transaction publishes after save, exact policy is the latest one-st
   const inspect = async () => {
     const point = await physicalCardPoint(page, 'Owner');
     await page.mouse.click(point.x, point.y);
-    await page.keyboard.press('p');
     await expect(panel).toBeVisible();
   };
   const resize = async (rows: number) => {
+    await openCardSize(panel);
     const input = panel.getByRole('spinbutton', { name: 'Custom physical port rows' });
     await input.fill(String(rows));
     await input.press('Enter');
@@ -2760,6 +2875,7 @@ test('resize transaction publishes after save, exact policy is the latest one-st
   await page.getByRole('button', { name: 'Reset view' }).click();
   // A change of policy without any physical change must still replace Undo.
   await inspect();
+  await openCardSize(panel);
   await panel.getByRole('button', { name: 'Compact', exact: true }).click();
   await expect.poll(async () => (await disk()).size?.mode).toBe('compact');
   const compactHeight = (await owner()).height!;
@@ -2820,11 +2936,11 @@ test('resize onto an overflow rail and Undo preserve dormant route data through 
   const initialInk = await rememberedHitPaths(page);
   const before = await exportPageLayout(page, 'Export layout');
   expect(before.routes).toHaveLength(1);
-  await page.getByText('Layout backup', { exact: true }).click();
+  await openPortableLayoutControls(page);
   const owner = await physicalCardPoint(page, 'Owner');
   await page.mouse.click(owner.x, owner.y);
-  await page.keyboard.press('p');
-  const panel = page.locator('#topology-binding-chooser');
+  const panel = bindingList(page, 'Owner');
+  await openCardSize(panel);
   const rows = panel.getByRole('spinbutton', { name: 'Custom physical port rows' });
   await rows.fill('1');
   await rows.press('Enter');
@@ -2869,8 +2985,8 @@ test('resize waits for delayed IDB pin, reservation and exact prior size before 
   const baseline = await cardFootprint(page, 'Owner');
   const point = await physicalCardPoint(page, 'Owner');
   await page.mouse.click(point.x, point.y);
-  await page.locator('.canvas-stage').press('p');
-  const panel = page.locator('#topology-binding-chooser');
+  const panel = bindingList(page, 'Owner');
+  await openCardSize(panel);
   const input = panel.getByRole('spinbutton', { name: 'Custom physical port rows' });
   await input.fill('16'); await input.press('Enter');
   expect(await cardFootprint(page, 'Owner')).toEqual(baseline);
@@ -2899,7 +3015,7 @@ test('mounted Custom refits around imported blocker and Undo reverses dependent 
   await page.goto(`${origin}${TOPOLOGY}?source=local&previewMs=0`);
   await awaitDirectWires(page, 1);
   await expect.poll(() => cardFootprint(page, 'Owner')).toMatchObject({ x: 0, y: 0, height: 734 });
-  await page.getByText('Layout backup', { exact: true }).click();
+  await openPortableLayoutControls(page);
   await page.getByLabel('Import layout file').setInputFiles({ name: 'blocker.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({
     format: 'nodel-topology-layout', version: 2, cards: [{ key: blocker, x: 0, y: 242, pinned: true }]
   })) });
@@ -3043,7 +3159,7 @@ test('custom size v2 roundtrip into a fresh profile before discovery: pin, block
     });
     try {
       await recipient.goto(url);
-      await recipient.getByText('Layout backup', { exact: true }).click();
+      await openPortableLayoutControls(recipient);
       const input = recipient.getByLabel('Import layout file');
       const file = { name: 'sizes.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(exported)) };
       await input.setInputFiles({ ...file, buffer: Buffer.from(JSON.stringify({ ...exported, sizes: [{ key: OWNER, mode: 'custom', rows: 1.5 }] })) });
@@ -3180,7 +3296,7 @@ for (const withoutEnumeration of [false, true]) {
     await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=off`);
     const actualDatabases = () => page.evaluate(() => window.listActualRollbackDatabases());
     expect(await actualDatabases()).toEqual([]);
-    await page.getByText('Layout backup', { exact: true }).click();
+    await openPortableLayoutControls(page);
     await page.getByRole('button', { name: savedDevice, exact: true }).click();
     await expect(page.getByText(/No saved device layout for this page/)).toBeVisible();
     expect(await exportPageLayout(page, currentView)).toMatchObject({ cards: [{ key: 'simple:legacy', x: 125, y: -48, pinned: true }], camera: { cx: 7, cy: 5, scale: 0.9 } });
@@ -3221,7 +3337,7 @@ test('rollback offers v1 separately when an existing database has no layout in t
   const failed = await wireFixture(page, { failInventory: true });
   failed.unlock();
   await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=off`);
-  await page.getByText('Layout backup', { exact: true }).click();
+  await openPortableLayoutControls(page);
   await page.getByRole('button', { name: savedDevice, exact: true }).click();
   await expect(page.getByText(/No saved device layout for this page/)).toBeVisible();
   expect(await exportPageLayout(page, currentView)).toMatchObject({ cards: [{ key: 'simple:thispage', x: 825, y: 900, pinned: true }] });
@@ -3406,6 +3522,8 @@ for (const recovery of ['Retry', 'Apply without saving']) test(`P5 large Arrange
   await page.getByRole('button', { name: recovery, exact: true }).click();
   const saved = recovery === 'Retry';
   await expect(page.locator('[data-topology-layout-status]')).toContainText(saved ? 'Layout saved.' : 'Temporary layout');
+  await expect(page.locator('[data-area-tool]')).toBeVisible();
+  await expect(page.locator('[data-area-tool]')).toBeEnabled();
   const newScene = await scene();
   newScene.camera.forEach((value, i) => expect(value).toBeCloseTo(oldScene.camera[i]!, 8));
   expect(newScene.cards?.filter((row, i) => JSON.stringify(row) !== JSON.stringify(oldScene.cards?.[i])).length).toBeGreaterThan(400);
@@ -3416,12 +3534,12 @@ for (const recovery of ['Retry', 'Apply without saving']) test(`P5 large Arrange
     expect(newDisk.camera).toEqual(oldDisk.camera);
   } else {
     expect(newDisk).toEqual(oldDisk);
-    await page.getByText('Layout backup', { exact: true }).click();
+    await openPortableLayoutControls(page);
     const download = page.waitForEvent('download');
     await page.getByRole('button', { name: 'Export layout', exact: true }).click();
     const exported = JSON.parse(await readFile((await (await download).path())!, 'utf8')) as { cards: unknown[] };
     expect(exported.cards).toHaveLength(count);
-    await page.getByText('Layout backup', { exact: true }).click();
+    await openPortableLayoutControls(page);
   }
   if (saved) await page.evaluate(() => {
     const put = IDBObjectStore.prototype.put;
@@ -3495,7 +3613,8 @@ for (const [cards, wires] of [[6, 8], [1128, 1754]] as const) test(`4× throttle
   const confirm = dialog.getByRole('button', { name: 'Confirm', exact: true });
   await arrange.click();
   if (cards === 6) {
-    await expect(page.locator('[data-topology-layout-status]')).toHaveText('No safe layout change proposed.');
+    await expect(page.locator('[data-topology-layout-status]')).toHaveText('Arrange: no changes to preview.');
+    await expect(page.locator('[data-topology-layout-status]')).toHaveText('');
     await expect(dialog).toBeHidden();
     await expect(dialog.locator('[data-topology-arrange-status]')).toHaveText('');
     expect(await positions()).toEqual(before);
@@ -3536,10 +3655,10 @@ test('P6 preview policy, Escape, keyboard Undo and a newer move share one slot',
   const dialog = page.locator('[data-topology-arrange-dialog]');
   const before = await scene(page);
   await arrange.click();
-  await expect(dialog.locator('[data-arrange-summary]')).toContainText('moved');
+  await expect(dialog.locator('[data-arrange-summary]')).toContainText(/Moved/i);
   await expect(dialog.locator('canvas')).toHaveCount(2);
   await dialog.getByLabel('Layout policy').selectOption('directional');
-  await expect(dialog.locator('[data-arrange-summary]')).toContainText('Directional');
+  await expect(dialog.locator('[data-arrange-review-policy]')).toHaveValue('directional');
   await page.keyboard.press('Escape');
   await expect(dialog).toBeHidden();
   await expect(arrange).toBeFocused();
@@ -3659,7 +3778,7 @@ for (const [remembered, recovery] of undoQuotaCases) test(`P6 ordinary Move Undo
     const picker = review.getByLabel('Layout policy');
     await expect(picker).toBeEnabled();
     await picker.selectOption('directional');
-    await expect(review.locator('[data-arrange-summary]')).toContainText('Directional');
+    await expect(review.locator('[data-arrange-review-policy]')).toHaveValue('directional');
     await review.getByRole('button', { name: 'Cancel', exact: true }).click();
   }
   await observer?.close();

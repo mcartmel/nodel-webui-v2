@@ -237,7 +237,7 @@ async function gestureSample(browser, browserCdp, nodeCount, repetition, sizePos
   const cdp = await context.newCDPSession(page);
   await cdp.send('Performance.enable');
   await cdp.send('HeapProfiler.enable');
-  const url = new URL(`/topology-canvas.html?nodes=${nodeCount}&bench=${repetition}-cold`, origin).href;
+  const url = new URL(`/topology-canvas.html?source=synthetic&nodes=${nodeCount}&bench=${repetition}-cold`, origin).href;
   const renderReadyMs = await waitPainted(page, nodeCount, url);
   const box = await page.locator('.canvas-stage').boundingBox();
   if (!box) throw new Error('Canvas stage has no visible bounds.');

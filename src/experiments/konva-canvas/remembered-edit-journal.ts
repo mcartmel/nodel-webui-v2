@@ -1,7 +1,7 @@
 import {
   decodeRememberedCamera, decodeRememberedPosition, isRecord, isRememberedKey, isRememberedReceipt,
   rememberedBytes, rememberedExtraDecoders, rememberedExtraKeys, rememberedExtraTables, rememberedLayoutDelta, sameRememberedRow,
-  type RememberedLayout, type RememberedLayoutDelta
+  REMEMBERED_MAP_LIMITS, type RememberedLayout, type RememberedLayoutDelta
 } from './remembered-map-model';
 import type { RememberedWriteFlight } from './remembered-map-writer';
 
@@ -14,15 +14,18 @@ const tables = ['positions', ...rememberedExtraTables] as const;
 const validRevision = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 const keys = { positions: isRememberedKey, ...rememberedExtraKeys };
 const decoders = { positions: (_id: string, value: unknown) => decodeRememberedPosition(value), ...rememberedExtraDecoders };
+const areaPatchLimit = REMEMBERED_MAP_LIMITS.areas * 2; // Replacing all rows may include 256 deletes plus 256 inserts.
 
 function encode(revision: number, edits: RememberedLayoutDelta, flight?: RememberedWriteFlight): string | undefined {
   if (!validRevision(revision) || (edits.positions?.size ?? 0) > ROW_LIMIT ||
+    (edits.areas?.size ?? 0) > areaPatchLimit ||
     tables.some(table => (edits[table]?.size ?? 0) > BYTE_LIMIT / 8)) return;
   const skip: Record<string, number[] | boolean> = {};
   const payload: Record<string, unknown> = { revision, time: Date.now() };
   for (const table of tables) {
     const rows = [...(edits[table] ?? [])];
     if (!rows.length) continue;
+    if (table === 'areas' && rows.filter(([, row]) => row !== null).length > REMEMBERED_MAP_LIMITS.areas) return;
     payload[table] = rows;
     const consumed = flight?.consumed[table];
     if (consumed) {
@@ -76,7 +79,8 @@ function decode(raw: string, current: number, receipt?: string): RememberedLayou
     const value = envelope[table];
     const omit = skip?.[table];
     if (value === undefined && omit === undefined) return;
-    if (!Array.isArray(value) || (table === 'positions' && value.length > ROW_LIMIT)) throw new Error('Invalid journal rows');
+    if (!Array.isArray(value) || (table === 'positions' && value.length > ROW_LIMIT) ||
+      (table === 'areas' && value.length > areaPatchLimit)) throw new Error('Invalid journal rows');
     const omitted = new Set<number>();
     if (omit !== undefined) {
       if (!Array.isArray(omit)) throw new Error('Invalid journal handoff');
@@ -87,6 +91,7 @@ function decode(raw: string, current: number, receipt?: string): RememberedLayou
     }
     const result = new Map<string, T | null>();
     const seen = new Set<string>();
+    let areaUpserts = 0;
     for (const [index, row] of (value as unknown[]).entries()) {
       if (!Array.isArray(row) || row.length !== 2) throw new Error('Invalid journal row');
       const [id, value] = row as unknown[];
@@ -94,6 +99,7 @@ function decode(raw: string, current: number, receipt?: string): RememberedLayou
       seen.add(id);
       const decoded = value === null ? null : rowDecoder(id, value);
       if (decoded === undefined) throw new Error('Invalid journal value');
+      if (table === 'areas' && decoded !== null && ++areaUpserts > REMEMBERED_MAP_LIMITS.areas) throw new Error('Too many journal areas');
       if (!successor || !omitted.has(index)) result.set(id, decoded);
     }
     return result;
@@ -102,11 +108,13 @@ function decode(raw: string, current: number, receipt?: string): RememberedLayou
   const pendingRoutes = readRows('pendingRoutes', decoders.pendingRoutes), sizes = readRows('sizes', decoders.sizes);
   const representations = readRows('representations', decoders.representations);
   const pendingRepresentations = readRows('pendingRepresentations', decoders.pendingRepresentations);
+  const areas = readRows('areas', decoders.areas);
   const rawCamera = envelope.camera;
   const camera = rawCamera === null ? null : decodeRememberedCamera(rawCamera);
   if ((rawCamera !== undefined && camera === undefined) || (skip?.camera !== undefined && (skip.camera !== true || camera === undefined))) return;
   return { ...(positions ? { positions } : {}), ...(routes ? { routes } : {}), ...(pendingRoutes ? { pendingRoutes } : {}),
     ...(sizes ? { sizes } : {}), ...(representations ? { representations } : {}), ...(pendingRepresentations ? { pendingRepresentations } : {}),
+    ...(areas ? { areas } : {}),
     ...(camera === undefined || (successor && skip?.camera) ? {} : { camera }) };
 }
 

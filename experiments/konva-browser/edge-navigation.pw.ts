@@ -98,7 +98,7 @@ async function physicallyDropOffscreenAndCheck(page: Page, title: string): Promi
 }
 
 test('synthetic card dragend refreshes edge navigation after dragmove has already synchronized the node', async ({ page }) => {
-  await page.goto('/topology-canvas.html?nodes=9');
+  await page.goto('/topology-canvas.html?source=synthetic&nodes=9');
   await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
   await physicallyDropOffscreenAndCheck(page, 'Schedule');
 });

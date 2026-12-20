@@ -1,4 +1,5 @@
 import type { LayoutProposal, LayoutReplayCard } from './layout-proposal';
+import './arrange-preview.css';
 
 function bounds(cards: ReadonlyMap<string, LayoutReplayCard>) {
   let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
@@ -19,8 +20,6 @@ export function renderArrangePreview(review: HTMLElement, proposal: LayoutPropos
     const canvas = canvases[index]!;
     const context = canvas.getContext('2d');
     const { left, top, width, height } = sizes[index]!;
-    const measure = review.querySelector(index ? '[data-arrange-after-size]' : '[data-arrange-before-size]');
-    if (measure) measure.textContent = `${Math.round(width)} × ${Math.round(height)} layout units`;
     if (!context) continue;
     const x = (canvas.width - width * scale) / 2, y = (canvas.height - height * scale) / 2;
     context.clearRect(0, 0, canvas.width, canvas.height);
@@ -35,14 +34,36 @@ export function renderArrangePreview(review: HTMLElement, proposal: LayoutPropos
       context.strokeRect(px - 2, py - 2, 5, 5);
     }
   }
-  const summary = review.querySelector('[data-arrange-summary]');
-  const label = (policy: string) => policy[0]!.toUpperCase() + policy.slice(1);
-  const effective = proposal.effectivePolicy === proposal.policy ? '' : ` (${label(proposal.effectivePolicy)} result)`;
-  const quality = (value: LayoutProposal['currentQuality']) => value && `crossings ${value.crossings}, span ${Math.round(value.span)}`;
-  const comparison = proposal.currentQuality && proposal.proposedQuality
-    ? ` Quality — Current: ${quality(proposal.currentQuality)}. Proposed: ${quality(proposal.proposedQuality)}.` : '';
-  if (summary) summary.textContent = `${label(proposal.policy)} layout${effective}: ${proposal.moved} moved, ${proposal.resized} resized, ${proposal.pinned} pinned.` +
-    `${comparison} Outlined markers indicate pins.`;
+  const summary = review.querySelector<HTMLElement>('[data-arrange-summary]');
+  if (summary) {
+    summary.replaceChildren();
+    const doc = review.ownerDocument;
+    const stat = (name: string, value: string, comparison = false) => {
+      const term = doc.createElement('dt');
+      const detail = doc.createElement('dd');
+      term.textContent = name;
+      detail.textContent = value;
+      if (comparison) {
+        term.className = 'arrange-comparison-label';
+        detail.className = 'arrange-comparison-value';
+      } else {
+        term.className = 'arrange-count-label';
+        detail.className = 'arrange-count-value';
+      }
+      summary.append(term, detail);
+    };
+    stat('Moved', String(proposal.moved));
+    stat('Resized', String(proposal.resized));
+    stat('Pinned', String(proposal.pinned));
+    const proposedLabel = review.querySelector<HTMLElement>('[data-arrange-proposed-label]');
+    if (proposedLabel) proposedLabel.textContent = proposal.effectivePolicy === proposal.policy
+      ? 'Proposed' : `Proposed · ${proposal.effectivePolicy}`;
+    stat('Footprint', `${Math.round(sizes[0]!.width)} × ${Math.round(sizes[0]!.height)} → ${Math.round(sizes[1]!.width)} × ${Math.round(sizes[1]!.height)}`, true);
+    if (proposal.currentQuality && proposal.proposedQuality) {
+      stat('Crossings', `${proposal.currentQuality.crossings} → ${proposal.proposedQuality.crossings}`, true);
+      stat('Connection span', `${Math.round(proposal.currentQuality.span)} → ${Math.round(proposal.proposedQuality.span)}`, true);
+    }
+  }
   const miniatures = review.querySelector<HTMLElement>('[data-arrange-miniatures]');
   if (miniatures) miniatures.hidden = false;
 }

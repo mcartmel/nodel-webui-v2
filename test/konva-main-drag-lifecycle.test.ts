@@ -57,6 +57,14 @@ describe('Konva direct wire lifecycle integration', () => {
 });
 
 describe('Konva layout save integration', () => {
+  it('validates temporary area edits and publishes before touching Undo or reporting success', () => {
+    const areaEdit = mainSource.slice(mainSource.indexOf('function changeArea('), mainSource.indexOf('function installCanvasInput('));
+    expect(areaEdit).toMatch(/unsaved \? state\.validateTemporaryLayout\(delta\) : state\.commitLayout/u);
+    expect(areaEdit).toMatch(/if \(publication\.status !== 'published'\) \{ publicationFailure = publication; return; \}[\s\S]*invalidateCardMovement\(\)[\s\S]*layoutUndo = /u);
+    expect(areaEdit).toContain('const outcome = publicationFailure ?? result;');
+    expect(areaEdit).toContain('Area limit reached. No area change was applied.');
+  });
+
   it('schedules for settled interactions only; the resize observer never schedules a write', () => {
     expect(mainSource).toContain('localMode ? new SessionLayoutWriter(persistSessionLayout) : undefined');
     const begin = mainSource.slice(mainSource.indexOf('function beginSceneMovement'), mainSource.indexOf('const beginSelectionMove:'));
@@ -92,22 +100,30 @@ describe('Konva layout save integration', () => {
     expect(mainSource).toContain('if (node) rememberedOccupancy?.update(origin ? { ...node, ...origin } : node)');
   });
 
+  it('publishes ordinary remembered moves and Undo before any durable confirmation', () => {
+    const begin = mainSource.slice(mainSource.indexOf('function beginSceneMovement'), mainSource.indexOf('const beginSelectionMove:'));
+    const ordinary = begin.slice(begin.indexOf('if (!state.needsLayoutTransaction(deltaToSave))'), begin.indexOf('await state.waitForRead()'));
+    expect(ordinary).toMatch(/operatorLayoutSettled\(deltaToSave\)[\s\S]*publish\(previous, pendingPins\);\s*return \{ status: 'staged' \}/u);
+    expect(ordinary).not.toMatch(/\bawait\b|status: 'committed'/u);
+    expect(begin).toContain('recordSettledMove(mounted, previous, after, pendingPins)');
+  });
+
   it('flushes before the BFCache branch, retains the frozen stage, and does not restore it again on pageshow', () => {
-    const hide = mainSource.indexOf('const onPageHide = (event: PageTransitionEvent)');
-    const flush = mainSource.indexOf('sessionLayoutWriter?.flush()', hide);
-    const cacheReturn = mainSource.indexOf('if (event.persisted) return', hide);
-    const destroy = mainSource.indexOf('stage?.destroy()', hide);
-    expect(flush).toBeGreaterThan(hide);
-    expect(cacheReturn).toBeGreaterThan(flush);
-    expect(destroy).toBeGreaterThan(cacheReturn);
-    const restore = mainSource.indexOf('const saved = localMode ? readSessionLayout(getSessionStorage) : undefined;');
-    const backupSnapshot = mainSource.indexOf('const unmountedLayout = stage ? undefined : readSessionLayout(getSessionStorage);');
-    const pageshow = mainSource.indexOf('const onPageShow = (event: PageTransitionEvent)');
+    const hide = mainSource.indexOf('function onPageHide(');
+    expect(mainSource.slice(hide, mainSource.indexOf('\n}', hide))).toMatch(/if \(event.persisted\) suspend\(\);\s*else dispose\(\)/u);
+    expect(mainSource).toMatch(/function suspend\(\).*syncFrozen\(\)/u);
+    const freeze = mainSource.slice(mainSource.indexOf('function syncFrozen('), mainSource.indexOf('function suspend('));
+    expect(freeze).toContain('quiesceInput();');
+    expect(freeze).not.toContain('destroyStage');
+    expect(mainSource.slice(mainSource.indexOf('function quiesceInput()'), mainSource.indexOf('function syncFrozen()'))).toContain('sessionLayoutWriter?.flush()');
+    const restore = mainSource.indexOf('const saved = localMode ? readSessionLayout(getSessionStorage, storagePathname) : undefined;');
+    const backupSnapshot = mainSource.indexOf('const unmountedLayout = stage ? undefined : readSessionLayout(getSessionStorage, storagePathname);');
+    const pageshow = mainSource.indexOf('function onPageShow(');
     expect(restore).toBeGreaterThan(0);
     expect(mainSource.slice(backupSnapshot, mainSource.indexOf('const progress:', backupSnapshot)))
-      .toContain('stage ? undefined : readSessionLayout(getSessionStorage)');
+      .toContain('stage ? undefined : readSessionLayout(getSessionStorage, storagePathname)');
     const mount = mainSource.slice(mainSource.indexOf('mount(graph, drawn)'), mainSource.indexOf('const visibleGraph', mainSource.indexOf('mount(graph, drawn)')));
-    expect(mount.match(/readSessionLayout\(getSessionStorage\)/g)).toHaveLength(1);
+    expect(mount.match(/readSessionLayout\(getSessionStorage, storagePathname\)/g)).toHaveLength(1);
     expect(mainSource.slice(pageshow, hide)).not.toContain('readSessionLayout');
   });
 

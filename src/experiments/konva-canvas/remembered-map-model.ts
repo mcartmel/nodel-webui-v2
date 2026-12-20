@@ -7,6 +7,7 @@ import { MAX_PHYSICAL_PORT_ROWS, MAX_PORT_ROWS, type FootprintPreference } from 
 import type { PreviewObservations } from './preview-coordinator';
 import { decodeRememberedRouteGeometry, type RememberedRouteGeometry } from './remembered-route-geometry';
 import { sha256HexSync } from './sha256';
+import { decodeLayoutArea, isLayoutAreaId, type LayoutArea } from './layout-area';
 import {
   isSafeLayoutPoint, SESSION_LAYOUT_MIN_SCALE,
   type SessionCamera, type SessionCardPosition
@@ -50,6 +51,7 @@ export type RememberedSize = Readonly<Omit<FootprintPreference, 'compactRows'>> 
 export interface RememberedLayout {
   readonly cards: ReadonlyMap<string, SessionCardPosition>;
   readonly camera?: SessionCamera;
+  readonly areas?: ReadonlyMap<string, LayoutArea>;
   /** Legacy hints are stored and exported, not activated by discovery or rendering. */
   readonly routes?: ReadonlyMap<string, RememberedRoutePreference>;
   readonly pendingRoutes?: ReadonlyMap<string, PendingRoutePreference>;
@@ -60,6 +62,7 @@ export interface RememberedLayout {
 export interface RememberedLayoutDelta {
   readonly positions?: ReadonlyMap<string, SessionCardPosition | null>;
   readonly camera?: SessionCamera | null;
+  readonly areas?: ReadonlyMap<string, LayoutArea | null>;
   readonly routes?: ReadonlyMap<string, RememberedRoutePreference | null>;
   readonly pendingRoutes?: ReadonlyMap<string, PendingRoutePreference | null>;
   readonly sizes?: ReadonlyMap<string, RememberedSize | null>;
@@ -244,14 +247,19 @@ export function decodeRememberedSize(id: string, value: unknown): RememberedSize
   return undefined;
 }
 
-export const rememberedExtraDecoders = { routes: decodeRememberedRoute, pendingRoutes: decodePendingRoute, sizes: decodeRememberedSize,
-  representations: decodeRememberedRepresentation, pendingRepresentations: decodePendingRepresentation };
-export const rememberedExtraKeys = { routes: decodeRouteAssignmentKey, pendingRoutes: isRouteFingerprint, sizes: isRememberedKey,
-  representations: decodeRepresentationKey, pendingRepresentations: isRouteFingerprint };
+export function decodeRememberedArea(id: string, value: unknown): LayoutArea | undefined {
+  const area = decodeLayoutArea(value);
+  return area?.id === id ? area : undefined;
+}
 
-export function rememberedLayoutDelta({ cards, camera, routes, pendingRoutes, sizes, representations, pendingRepresentations }: RememberedLayout): RememberedLayoutDelta {
+export const rememberedExtraDecoders = { routes: decodeRememberedRoute, pendingRoutes: decodePendingRoute, sizes: decodeRememberedSize,
+  representations: decodeRememberedRepresentation, pendingRepresentations: decodePendingRepresentation, areas: decodeRememberedArea };
+export const rememberedExtraKeys = { routes: decodeRouteAssignmentKey, pendingRoutes: isRouteFingerprint, sizes: isRememberedKey,
+  representations: decodeRepresentationKey, pendingRepresentations: isRouteFingerprint, areas: isLayoutAreaId };
+
+export function rememberedLayoutDelta({ cards, camera, routes, pendingRoutes, sizes, representations, pendingRepresentations, areas }: RememberedLayout): RememberedLayoutDelta {
   return { positions: cards, ...(camera === undefined ? {} : { camera }), ...(routes ? { routes } : {}),
-    ...(pendingRoutes ? { pendingRoutes } : {}), ...(sizes ? { sizes } : {}),
+    ...(pendingRoutes ? { pendingRoutes } : {}), ...(sizes ? { sizes } : {}), ...(areas ? { areas } : {}),
     ...(representations ? { representations } : {}), ...(pendingRepresentations ? { pendingRepresentations } : {}) };
 }
 

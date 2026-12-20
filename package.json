@@ -39,7 +39,7 @@
     "verify:dependencies": "node scripts/verify-dependencies.mjs",
     "verify:public-release": "node scripts/verify-public-release.mjs",
     "build:preview": "npm run generate:icons:free && vite build --mode public",
-    "dev:experiment:konva": "vite --config vite.konva.config.ts --open /topology-canvas.html",
+    "dev:experiment:konva": "vite --config vite.konva.config.ts --open /topology-canvas.html?source=synthetic",
     "build:experiment:konva": "vite build --config vite.konva.config.ts",
     "preview:experiment:konva": "vite preview --config vite.konva.config.ts --host 0.0.0.0",
     "build:pro:preview": "node ./scripts/pro-local-build.mjs",

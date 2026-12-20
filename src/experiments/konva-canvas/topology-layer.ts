@@ -5,6 +5,7 @@ export class TopologyLayer extends Konva.Layer {
   private sceneFrame: number | undefined;
   private fullFrame: number | undefined;
   private editingSceneOnly = false;
+  private frozen = false;
 
   constructor(name: string, private readonly ownedBatch = false) {
     super({ name });
@@ -26,6 +27,7 @@ export class TopologyLayer extends Konva.Layer {
   }
 
   batchDrawScene(): void {
+    if (this.frozen) return;
     this.sceneFrame ??= window.requestAnimationFrame(() => {
       this.sceneFrame = undefined;
       if (this.getStage()) this.drawScene();
@@ -46,7 +48,7 @@ export class TopologyLayer extends Konva.Layer {
   }
 
   override batchDraw(): this {
-    if (this.editingSceneOnly) return this;
+    if (this.frozen || this.editingSceneOnly) return this;
     this.cancelSceneFrame();
     if (this.ownedBatch) {
       this.fullFrame ??= window.requestAnimationFrame(() => { if (this.getStage()) this.draw(); else this.cancelFullFrame(); });
@@ -57,7 +59,24 @@ export class TopologyLayer extends Konva.Layer {
 
   override draw(): this {
     this.cancelFullFrame();
-    return super.draw();
+    return this.frozen ? this : super.draw();
+  }
+
+  override drawScene(...args: Parameters<Konva.Layer['drawScene']>): this {
+    return this.frozen ? this : super.drawScene(...args);
+  }
+
+  override drawHit(...args: Parameters<Konva.Layer['drawHit']>): this {
+    return this.frozen ? this : super.drawHit(...args);
+  }
+
+  setFrozen(frozen: boolean): void {
+    if (this.frozen === frozen) return;
+    this.frozen = frozen;
+    if (frozen) {
+      this.cancelSceneFrame();
+      this.cancelFullFrame();
+    } else this.batchDraw();
   }
 
   get drawPending(): boolean { return this.fullFrame !== undefined; }

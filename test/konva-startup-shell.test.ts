@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { createTopologyStartupShell, previewWaitMs } from '../src/experiments/konva-canvas/startup-shell';
-import type { LayoutCommandResult } from '../src/experiments/konva-canvas/layout-proposal';
+import type { LayoutCommandResult, LayoutProposal } from '../src/experiments/konva-canvas/layout-proposal';
+import { renderArrangePreview } from '../src/experiments/konva-canvas/arrange-preview';
 import { startRememberedLocalPreview, type PreviewCache } from '../src/experiments/konva-canvas/preview-coordinator';
 import { createEnrichmentLimiter, type RemoteEnrichmentTiming } from '../src/experiments/konva-canvas/remote-enrichment';
 
@@ -38,6 +39,7 @@ const timing: RemoteEnrichmentTiming = {
   cancelFrame: (id) => window.clearTimeout(id)
 };
 const flushArrangePreflight = async () => { await Promise.resolve(); await Promise.resolve(); };
+const pointerEvent = (type: string, init: MouseEventInit) => new MouseEvent(type, init);
 
 async function rememberedShell(waitMs: number) {
   const html = await readFile(resolve(process.cwd(), 'topology-canvas.html'), 'utf8');
@@ -135,7 +137,7 @@ describe('topology startup shell', () => {
     shell.update({ discovered: 12, shown: 5, inspected: 4, pending: 7, unsuccessful: 1, noRoute: 2, coverage: 'HTTP advertisements only' });
     const activity = doc.querySelector<HTMLElement>('[data-topology-activity]')!;
     expect(activity.hidden).toBe(false);
-    expect(doc.querySelector('[data-topology-short-summary]')!.textContent).toBe('12 discovered · 5 shown');
+    expect(doc.querySelector('[data-topology-short-summary]')!.textContent).toBe('12 nodes');
     expect(activity.title).toBe('');
     expect(activity.getAttribute('aria-label')).toContain('2 without an advertised route');
     const tooltip = doc.querySelector<HTMLElement>('[data-topology-activity-tooltip]')!;
@@ -152,7 +154,7 @@ describe('topology startup shell', () => {
     expect(doc.activeElement).toBe(activity);
     expect(tooltip.hidden).toBe(false);
     shell.settled({ incomplete: true });
-    expect(doc.querySelector('[data-topology-short-summary]')!.textContent).toBe('12 discovered · 5 shown · Coverage limited');
+    expect(doc.querySelector('[data-topology-short-summary]')!.textContent).toBe('12 nodes');
     expect(activity.hidden).toBe(true);
   });
 
@@ -175,8 +177,8 @@ describe('topology startup shell', () => {
     shell.painted(shell.generation, 'cache');
     shell.settled({ liveOutcome: 'unavailable' });
     const compact = doc.querySelector<HTMLElement>('[data-topology-short-summary]')!;
-    expect(compact.textContent).toBe('Last-known map — Live discovery unavailable');
-    expect(compact.title).toBe(details);
+    expect(compact.textContent).toBe('Live discovery unavailable · Showing saved map');
+    expect(compact.title).toBe('');
     expect(doc.querySelector('[data-topology-accessible-summary]')!.textContent).toContain(details);
   });
 
@@ -185,7 +187,7 @@ describe('topology startup shell', () => {
     shell.painted(shell.generation, 'cache');
     shell.settled({});
     expect(doc.querySelector<HTMLElement>('[data-topology-scrim]')!.hidden).toBe(true);
-    expect(doc.querySelector('[data-topology-short-summary]')!.textContent).toBe('Last-known map — Live check finished');
+    expect(doc.querySelector('[data-topology-short-summary]')!.textContent).toBe('0 nodes');
   });
 
   it.each([
@@ -213,7 +215,7 @@ describe('topology startup shell', () => {
     expect(test.scrim.contains(test.liveRegion)).toBe(false);
     test.paint();
     expect(test.scrim.hidden).toBe(true);
-    expect(test.summary.textContent).toBe('Last-known map — Checking');
+    expect(test.summary.textContent).toBe('Checking saved nodes…');
     expect(test.liveRegion.textContent).toBe(test.summary.textContent);
     expect(test.activity.getAttribute('aria-label')).toContain('0 discovered live');
     expect(test.activity.getAttribute('aria-label')).not.toContain('0 shown');
@@ -222,7 +224,7 @@ describe('topology startup shell', () => {
     await vi.advanceTimersByTimeAsync(100);
     expect(test.settled).toHaveBeenCalledTimes(1);
     expect(test.scrim.hidden).toBe(true);
-    expect(test.summary.textContent).toBe(`Last-known map — ${outcome}`);
+    expect(test.summary.textContent).toBe(outcome === 'Live coverage incomplete' ? outcome : `${outcome} · Showing saved map`);
     expect(test.liveRegion.textContent).toBe(test.summary.textContent);
   });
 
@@ -239,7 +241,7 @@ describe('topology startup shell', () => {
     expect(test.scrim.hidden).toBe(false);
     test.paint();
     expect(test.scrim.hidden).toBe(true);
-    expect(test.liveRegion.textContent).toBe('Last-known map — No current nodes found in this scan');
+    expect(test.liveRegion.textContent).toBe('No current nodes found in this scan · Showing saved map');
     expect(test.settled).toHaveBeenCalledTimes(1);
   });
 
@@ -269,7 +271,7 @@ describe('topology startup shell', () => {
     return { finish, commit: vi.fn(() => result) };
   }
 
-  it.each([false, true])('runs a quiet layout attempt immediately with timed nonmodal feedback (slow: %s)', async slow => {
+  it.each([false, true])('announces a durably confirmed layout with timed nonmodal feedback (slow: %s)', async slow => {
     const { doc, shell } = shellFor();
     const dialog = doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]')!;
     const modal = vi.spyOn(dialog, 'showModal');
@@ -291,11 +293,90 @@ describe('topology startup shell', () => {
       expect(status.dataset.slow).toBe('true');
     }
     attempt.finish({ status: 'committed', revision: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(doc.querySelector<HTMLElement>('[data-topology-layout-status]')!.textContent).toBe('Layout saved.');
     await vi.advanceTimersByTimeAsync(2100);
     expect(status.textContent).toBe('');
     expect(status.dataset.slow).toBeUndefined();
     expect(modal).not.toHaveBeenCalled();
     expect(doc.activeElement).toBe(arrange);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['', 'Layout not saved (quota).'])('keeps staged moves quiet and nonblocking (prior status: %j)', async priorStatus => {
+    const { doc, shell } = shellFor();
+    const status = doc.querySelector<HTMLElement>('[data-topology-layout-status]')!;
+    const saving = doc.querySelector<HTMLElement>('[data-topology-layout-saving]')!;
+    const dialog = doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]')!;
+    const staged = vi.fn(async () => ({ status: 'staged' }) as const);
+    status.textContent = priorStatus;
+
+    expect(shell.saveGroupLayout(staged, 'move')).toBe(true);
+    expect(staged).toHaveBeenCalledExactlyOnceWith(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(status.textContent).toBe(priorStatus);
+    expect(saving.textContent).toBe('');
+    expect(dialog.open).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // No writer acknowledgement has arrived, but another move can settle.
+    expect(shell.saveGroupLayout(staged, 'move')).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(staged).toHaveBeenCalledTimes(2);
+    expect(status.textContent).toBe(priorStatus);
+  });
+
+  it.each([
+    [{ status: 'temporary' } as const, 'Temporary layout — not saved. Export the current view before reloading.'],
+    [{ status: 'failed', warning: { section: 'storage', code: 'quota' } } as const, '']
+  ])('never announces an uncommitted layout as saved (%j)', async (result, expected) => {
+    const { doc, shell } = shellFor();
+    const status = doc.querySelector<HTMLElement>('[data-topology-layout-status]')!;
+    const attempt = layoutAttempt();
+    shell.saveGroupLayout(attempt.commit);
+    attempt.finish(result);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(status.textContent).toBe(expected);
+    expect(status.textContent).not.toBe('Layout saved.');
+  });
+
+  it('clears success feedback when superseded, hidden by freeze, or invalidated by teardown generation', async () => {
+    const { doc, shell } = shellFor();
+    const status = doc.querySelector<HTMLElement>('[data-topology-layout-status]')!;
+    const first = layoutAttempt();
+    shell.saveGroupLayout(first.commit);
+    first.finish({ status: 'committed', revision: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(status.textContent).toBe('Layout saved.');
+
+    const next = layoutAttempt();
+    shell.saveGroupLayout(next.commit);
+    expect(status.textContent).toBe('');
+    next.finish({ status: 'committed', revision: 2 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(status.textContent).toBe('Layout saved.');
+    shell.setLayoutFrozen(true);
+    expect(status.textContent).toBe('');
+
+    shell.setLayoutFrozen(false);
+    const last = layoutAttempt();
+    shell.saveGroupLayout(last.commit);
+    last.finish({ status: 'committed', revision: 3 });
+    await vi.advanceTimersByTimeAsync(0);
+    shell.setGeneration();
+    expect(status.textContent).toBe('');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('briefly reports unchanged without turning it into a saved status', async () => {
+    const { doc, shell } = shellFor();
+    const status = doc.querySelector<HTMLElement>('[data-topology-layout-status]')!;
+    const unchanged = vi.fn(async () => ({ status: 'unchanged' }) as const);
+    shell.saveGroupLayout(unchanged);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(status.textContent).toBe('Layout unchanged.');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(status.textContent).toBe('');
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -343,6 +424,64 @@ describe('topology startup shell', () => {
     expect(doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]')!.open).toBe(false);
     expect(status.dataset.slow).toBeUndefined();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps a running write locked across shell suspension and resume', async () => {
+    const { doc, shell } = shellFor();
+    const pending = layoutAttempt();
+    const next = layoutAttempt();
+    const arrange = doc.querySelector<HTMLButtonElement>('[data-topology-arrange]')!;
+    const dialog = doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]')!;
+    const status = doc.querySelector('[data-topology-layout-saving]')!;
+    expect(shell.saveGroupLayout(pending.commit)).toBe(true);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(status.textContent).toBe('Saving layout…');
+
+    shell.suspend();
+    shell.resume();
+    expect(status.textContent).toBe('');
+    expect(shell.saveGroupLayout(next.commit)).toBe(false);
+    expect(next.commit).not.toHaveBeenCalled();
+    arrange.click();
+    expect(dialog.open).toBe(false);
+
+    pending.finish({ status: 'failed', warning: { code: 'unavailable', section: 'storage' } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dialog.open).toBe(false);
+    expect(shell.saveGroupLayout(next.commit)).toBe(true);
+    next.finish({ status: 'committed', revision: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  it('closes a writing dialog on suspension without releasing its lock, and retires it on disposal', async () => {
+    const { doc, shell } = shellFor();
+    const pending = layoutAttempt();
+    const applied = vi.fn();
+    shell.setArrangeCommit(pending.commit);
+    shell.onArrangeApplied(applied);
+    const arrange = doc.querySelector<HTMLButtonElement>('[data-topology-arrange]')!;
+    const dialog = doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]')!;
+    const status = doc.querySelector('[data-topology-layout-status]')!;
+    arrange.click();
+    await flushArrangePreflight();
+    dialog.querySelector<HTMLButtonElement>('[data-topology-arrange-confirm]')!.click();
+    expect(pending.commit).toHaveBeenCalledExactlyOnceWith(false);
+
+    shell.suspend();
+    expect(dialog.open).toBe(false);
+    shell.resume();
+    expect(shell.saveGroupLayout(pending.commit)).toBe(false);
+    arrange.click();
+    expect(dialog.open).toBe(false);
+
+    shell.dispose();
+    shell.resume();
+    expect(vi.getTimerCount()).toBe(0);
+    pending.finish({ status: 'committed', revision: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(applied).not.toHaveBeenCalled();
+    expect(status.textContent).toBe('');
+    expect(dialog.open).toBe(false);
   });
 
   it.each(['Cancel', 'successful Retry', 'failed Retry across freeze/resume'])('enables the next Arrange policy after %s', async recovery => {
@@ -422,7 +561,9 @@ describe('topology startup shell', () => {
     const dialog = doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]')!;
     button.click();
     expect(dialog.open).toBe(true);
+    expect(dialog.hasAttribute('data-arrange-pending')).toBe(true);
     await flushArrangePreflight();
+    expect(dialog.hasAttribute('data-arrange-pending')).toBe(false);
     expect(reveal).toHaveBeenCalledOnce();
     expect(arrange).not.toHaveBeenCalled();
     const form = doc.querySelector<HTMLFormElement>('[data-topology-arrange-form]')!;
@@ -440,6 +581,29 @@ describe('topology startup shell', () => {
     expect(dialog.open).toBe(false);
   });
 
+  it('renders compact Arrange counts and a single current-to-proposed footprint row', () => {
+    const review = document.createElement('div');
+    review.innerHTML = '<div data-arrange-miniatures><figure><figcaption>Current</figcaption><canvas width="224" height="144"></canvas></figure>' +
+      '<figure><figcaption data-arrange-proposed-label>Proposed</figcaption><canvas width="224" height="144"></canvas></figure></div>' +
+      '<dl data-arrange-summary></dl>';
+    const context = { clearRect: vi.fn(), fillRect: vi.fn(), strokeRect: vi.fn(), fillStyle: '', strokeStyle: '', globalAlpha: 1 };
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context as unknown as CanvasRenderingContext2D);
+    const card = { x: 0, y: 0, width: 100, height: 50, pinned: false };
+    const proposal = {
+      policy: 'automatic', effectivePolicy: 'directional', generation: 1, signature: 'graph', affectedIds: ['card'], moved: 1,
+      resized: 0, pinned: 0, replay: { before: new Map([['card', card]]), after: new Map([['card', { ...card, x: 40 }]]) },
+      positions: new Map(), sizes: new Map(), currentQuality: { crossings: 2, span: 18 }, proposedQuality: { crossings: 1, span: 12 }
+    } as unknown as LayoutProposal;
+
+    renderArrangePreview(review, proposal);
+
+    expect([...review.querySelectorAll('dt')].map(term => term.textContent)).toEqual(['Moved', 'Resized', 'Pinned', 'Footprint', 'Crossings', 'Connection span']);
+    expect([...review.querySelectorAll('.arrange-count-value')].map(value => value.textContent)).toEqual(['1', '0', '0']);
+    expect(review.querySelector('.arrange-comparison-value')?.textContent).toBe('100 × 50 → 100 × 50');
+    expect(review.querySelector('[data-arrange-proposed-label]')?.textContent).toBe('Proposed · directional');
+    expect(review.querySelector('[data-arrange-before-size]')).toBeNull();
+  });
+
   it('Escape cancellation restores focus without arranging', () => {
     const { doc, shell } = shellFor();
     shell.update({ discovered: 1, shown: 1, inspected: 1 });
@@ -452,6 +616,67 @@ describe('topology startup shell', () => {
     dialog.close();
     expect(doc.activeElement).toBe(button);
     expect(arrange).not.toHaveBeenCalled();
+  });
+
+  it('dismisses Arrange preview on outside pointerup through Cancel without arranging', async () => {
+    const { doc, shell } = shellFor();
+    shell.update({ discovered: 1, shown: 1, inspected: 1 });
+    const dialog = doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]')!;
+    const button = doc.querySelector<HTMLButtonElement>('[data-topology-arrange]')!;
+    const arrange = vi.fn();
+    shell.on('arrange-by-connections', arrange);
+    vi.spyOn(dialog, 'getBoundingClientRect').mockReturnValue({ left: 100, top: 100, right: 400, bottom: 300 } as DOMRect);
+    button.click();
+    await flushArrangePreflight();
+    doc.dispatchEvent(pointerEvent('pointerdown', { bubbles: true, clientX: 150, clientY: 150 }));
+    doc.querySelector('[data-topology-scrim]')!.dispatchEvent(pointerEvent('pointerup', { bubbles: true, clientX: 450, clientY: 200 }));
+    expect(dialog.open).toBe(true); // Padding outside the dialog rectangle is not a backdrop click.
+    doc.dispatchEvent(pointerEvent('pointerdown', { bubbles: true, clientX: 450, clientY: 200 }));
+    doc.querySelector('[data-topology-scrim]')!.dispatchEvent(pointerEvent('pointerup', { bubbles: true, clientX: 450, clientY: 200 }));
+    expect(dialog.open).toBe(false);
+    expect(doc.activeElement).toBe(button);
+    expect(arrange).not.toHaveBeenCalled();
+  });
+
+  it('dismisses when native dialog backdrop pointer events target the dialog outside its bounds', async () => {
+    const { doc, shell } = shellFor();
+    shell.update({ discovered: 1, shown: 1, inspected: 1 });
+    const dialog = doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]')!;
+    const button = doc.querySelector<HTMLButtonElement>('[data-topology-arrange]')!;
+    vi.spyOn(dialog, 'getBoundingClientRect').mockReturnValue({ left: 100, top: 100, right: 400, bottom: 300 } as DOMRect);
+    button.click();
+    await flushArrangePreflight();
+
+    dialog.dispatchEvent(pointerEvent('pointerdown', { bubbles: true, clientX: 3, clientY: 3 }));
+    dialog.dispatchEvent(pointerEvent('pointerup', { bubbles: true, clientX: 3, clientY: 3 }));
+
+    expect(dialog.open).toBe(false);
+    expect(doc.activeElement).toBe(button);
+  });
+
+  it('does not dismiss when a pointer starts inside, or dismiss unrelated recovery', async () => {
+    const { doc, shell } = shellFor();
+    shell.update({ discovered: 1, shown: 1, inspected: 1 });
+    const dialog = doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]')!;
+    const button = doc.querySelector<HTMLButtonElement>('[data-topology-arrange]')!;
+    vi.spyOn(dialog, 'getBoundingClientRect').mockReturnValue({ left: 100, top: 100, right: 400, bottom: 300 } as DOMRect);
+    button.click();
+    await flushArrangePreflight();
+    doc.dispatchEvent(pointerEvent('pointerdown', { bubbles: true, clientX: 150, clientY: 150 }));
+    doc.querySelector('[data-topology-scrim]')!.dispatchEvent(pointerEvent('pointerup', { bubbles: true, clientX: 450, clientY: 200 }));
+    expect(dialog.open).toBe(true);
+    doc.dispatchEvent(pointerEvent('pointerdown', { bubbles: true, clientX: 450, clientY: 200 }));
+    doc.dispatchEvent(pointerEvent('pointerup', { bubbles: true, clientX: 450, clientY: 200 }));
+    expect(dialog.open).toBe(false);
+
+    const failed = vi.fn(async () => ({ status: 'failed', warning: { code: 'quota', section: 'storage' } }) as const);
+    shell.saveGroupLayout(failed, 'move');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dialog.open).toBe(true);
+    doc.dispatchEvent(pointerEvent('pointerdown', { bubbles: true, clientX: 450, clientY: 200 }));
+    doc.dispatchEvent(pointerEvent('pointerup', { bubbles: true, clientX: 450, clientY: 200 }));
+    expect(dialog.open).toBe(true);
+    dialog.querySelector<HTMLButtonElement>('[data-topology-arrange-cancel]')!.click();
   });
 
   it('allows Cancel submission while preflight is still pending', async () => {
@@ -482,8 +707,12 @@ describe('topology startup shell', () => {
     button.click();
     await flushArrangePreflight();
     expect(dialog.open).toBe(false);
+    expect(dialog.hasAttribute('data-arrange-pending')).toBe(false);
     expect(doc.querySelector('[data-topology-arrange-status]')?.textContent).toBe('');
-    expect(doc.querySelector('[data-topology-layout-status]')?.textContent).toBe('No safe layout change proposed.');
+    const layoutStatus = doc.querySelector<HTMLElement>('[data-topology-layout-status]')!;
+    expect(layoutStatus.textContent).toBe('Arrange: no changes to preview.');
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(layoutStatus.textContent).toBe('');
     shell.setArrangePreflight(() => true);
     button.click();
     expect(dialog.open).toBe(true);
@@ -504,6 +733,16 @@ describe('topology startup shell', () => {
       new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: confirm }));
     expect(dialog.open).toBe(false);
     expect(arrange).not.toHaveBeenCalled();
+  });
+
+  it('does not replace an actionable layout warning with no-op feedback', async () => {
+    const { doc, shell } = shellFor();
+    const status = doc.querySelector<HTMLElement>('[data-topology-layout-status]')!;
+    status.textContent = 'Layout not saved (quota).';
+    shell.setArrangePreflight(() => false);
+    doc.querySelector<HTMLButtonElement>('[data-topology-arrange]')!.click();
+    await flushArrangePreflight();
+    expect(status.textContent).toBe('Layout not saved (quota).');
   });
 
   it.each(['local', 'remembered'] as const)('rejects a changed graph in the %s renderer without replacing its preflight', async rendererMode => {

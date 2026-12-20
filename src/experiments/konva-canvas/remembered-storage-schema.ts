@@ -1,7 +1,7 @@
 // Keep the physical read independent of the graph, geometry and decoder chunks.
 import { isWellFormedUtf16 } from '../../utils/node-name';
 
-export const rememberedExtraTables = ['routes', 'pendingRoutes', 'sizes', 'representations', 'pendingRepresentations'] as const;
+export const rememberedExtraTables = ['routes', 'pendingRoutes', 'sizes', 'representations', 'pendingRepresentations', 'areas'] as const;
 
 // Initial experiment limits, not a retention/eviction policy. Reject oversized changes atomically.
 export const REMEMBERED_MAP_LIMITS = {
@@ -10,6 +10,7 @@ export const REMEMBERED_MAP_LIMITS = {
   routes: 24_000, routeBytes: 8 * 1024 * 1024,
   representations: 24_000, representationBytes: 8 * 1024 * 1024,
   sizes: 4096, sizeBytes: 1024 * 1024,
+  areas: 256, areaBytes: 128 * 1024,
   observationCards: 4096, assignments: 24_000, observationBytes: 8 * 1024 * 1024,
   rowBytes: 16 * 1024
 } as const;

@@ -351,7 +351,7 @@ test('real-mode session layout is opt-in, scoped, lifecycle-safe and data-minima
 
   // The storage gate is specific to real/local mode; synthetic rendering never reads/writes it.
   const pageStorageBefore = await storage(page);
-  await page.goto(`${origin}${candidatePath}?nodes=9`);
+  await page.goto(`${origin}${candidatePath}?source=synthetic&nodes=9`);
   await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
   expect(await storage(page)).toBe(pageStorageBefore);
 

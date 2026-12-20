@@ -10,7 +10,7 @@ import {
   type Point
 } from '../../src/experiments/konva-canvas/fixture';
 
-const experimentPath = process.env.KONVA_EXPERIMENT_PATH ?? '/topology-canvas.html';
+const experimentPath = process.env.KONVA_EXPERIMENT_PATH ?? '/topology-canvas.html?source=synthetic';
 const nodesById = new Map(fixtureNodes.map((node) => [node.id, node]));
 
 type NativeShapeIdentity = { id: string; nativeId: number; className: string };
@@ -217,8 +217,8 @@ test('default nine-card direct wires join their sockets and keep a foreground tr
   const original = await nativeSceneIdentity(page);
   const base = await canvasPixelHashes(page);
   await page.mouse.click(point.x, point.y);
-  const panel = page.getByRole('dialog', { name: /^Connection details/ });
-  await expect(panel.locator('#topology-binding-count')).toHaveText('Exact binding');
+  const panel = page.getByRole('dialog', { name: /^Binding details/ });
+  await expect(panel.locator('#topology-binding-heading')).toHaveText('Binding details');
   await expect.poll(async () => (await canvasPixelHashes(page))['trace-ink']).not.toBe(base['trace-ink']);
   const selected = await canvasPixelHashes(page);
   expect(selected.wires).toBe(base.wires);
@@ -228,7 +228,7 @@ test('default nine-card direct wires join their sockets and keep a foreground tr
   await page.mouse.move(drag.x, drag.y + 35, { steps: 4 });
   await page.mouse.up();
   await expect.poll(async () => (await canvasPixelHashes(page))['trace-ink']).not.toBe(selected['trace-ink']);
-  await expect(panel.locator('#topology-binding-count')).toHaveText('Exact binding');
+  await expect(panel.locator('#topology-binding-heading')).toHaveText('Binding details');
   expect(await nativeSceneIdentity(page)).toEqual(original);
   await expect.poll(async () => (await nativeSceneState(page)).nodes.find(card => card.id === node.id)?.y).toBeGreaterThan(node.y);
   const moved = (await nativeSceneState(page)).nodes.find(card => card.id === node.id)!;
@@ -238,22 +238,25 @@ test('default nine-card direct wires join their sockets and keep a foreground tr
   expect(requests).toEqual([]);
 });
 
-test('size selector navigates between complete deterministic fixtures', async ({ page }) => {
+test('explicit source URLs navigate between complete deterministic fixtures', async ({ page }) => {
   const url = new URL(experimentPath, process.env.KONVA_EXPERIMENT_URL);
   url.searchParams.set('nodes', '9');
   await page.goto(url.href, { waitUntil: 'networkidle' });
+  await expect(page.getByRole('combobox', { name: 'Graph source' })).toHaveCount(0);
   await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
   await expect(page.locator('[data-fixture-summary]')).toHaveText('9 nodes · 14 edges');
   expect((await nativeSceneIdentity(page)).cards).toHaveLength(9);
   expect((await nativeSceneIdentity(page)).wires).toHaveLength(14);
 
-  await page.getByLabel('Graph source').selectOption('50');
+  url.searchParams.set('nodes', '50');
+  await page.goto(url.href);
   await expect(page).toHaveURL(/(?:\?|&)nodes=50(?:&|$)/);
   await expect(page.locator('[data-fixture-summary]')).toHaveText('50 nodes · 77 edges');
   expect((await nativeSceneIdentity(page)).cards).toHaveLength(50);
   expect((await nativeSceneIdentity(page)).wires).toHaveLength(77);
 
-  await page.getByLabel('Graph source').selectOption('9');
+  url.searchParams.set('nodes', '9');
+  await page.goto(url.href);
   await expect(page).toHaveURL(/(?:\?|&)nodes=9(?:&|$)/);
   await expect(page.locator('[data-fixture-summary]')).toHaveText('9 nodes · 14 edges');
   expect((await nativeSceneIdentity(page)).cards).toHaveLength(9);
@@ -326,7 +329,7 @@ test('View direct styles change wire geometry and persist without remounting the
   const openView = async () => { if (await viewButton.getAttribute('aria-expanded') !== 'true') await viewButton.click(); };
   await openView();
   const style = (value: string) => page.locator(`input[data-direct-style][value="${value}"]`);
-  await expect(page.locator('input[data-direct-style]:visible')).toHaveCount(3);
+  await expect(page.locator('input[data-direct-style]:visible')).toHaveCount(2);
   await expect(style('curved')).toBeChecked();
   const wireId = 'controller-projector-a';
   const curved = (await nativeWireArtwork(page))[wireId]!.curves;
@@ -335,6 +338,7 @@ test('View direct styles change wire geometry and persist without remounting the
   expect(straight).not.toEqual(curved);
   expect(straight[0]!.start).toEqual(curved[0]!.start);
   expect(straight.at(-1)!.end).toEqual(curved.at(-1)!.end);
+  await page.getByRole('button', { name: 'More styles' }).click();
   await style('soft').check();
   const soft = (await nativeWireArtwork(page))[wireId]!.curves;
   expect(soft).not.toEqual(curved);
@@ -392,7 +396,10 @@ test('View dismisses accessibly and wire choice falls back when storage is block
 });
 
 test('View focus preserves keyboard port inspection and Tab exit closes without canvas Escape', async ({ page }) => {
-  await page.goto(new URL(`${experimentPath}?nodes=9`, process.env.KONVA_EXPERIMENT_URL).href);
+  const url = new URL(experimentPath, process.env.KONVA_EXPERIMENT_URL);
+  url.searchParams.set('source', 'synthetic');
+  url.searchParams.set('nodes', '9');
+  await page.goto(url.href);
   const stage = page.locator('.canvas-stage');
   await expect(stage.locator('canvas')).toHaveCount(sceneCanvasCount);
   const select = page.getByRole('button', { name: 'Select tool' });
@@ -427,7 +434,9 @@ test('View remains disabled until wired and the popover stays in a 600px viewpor
     await new Promise(resolve => setTimeout(resolve, 250));
     await route.continue();
   });
-  const url = new URL(`${experimentPath}?nodes=9`, process.env.KONVA_EXPERIMENT_URL);
+  const url = new URL(experimentPath, process.env.KONVA_EXPERIMENT_URL);
+  url.searchParams.set('source', 'synthetic');
+  url.searchParams.set('nodes', '9');
   await page.goto(url.href, { waitUntil: 'domcontentloaded' });
   const trigger = page.getByRole('button', { name: 'View', exact: true });
   await expect(trigger).toBeDisabled();

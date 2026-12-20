@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { describe, expect, it, vi } from 'vitest';
+import type { LayoutArea } from '../src/experiments/konva-canvas/layout-area';
 import { localNodeKey } from '../src/experiments/konva-canvas/local-graph';
 import { createMemoryRememberedAdapter, rememberedRowBytes } from '../src/experiments/konva-canvas/remembered-map-adapter';
 import { decodePortableLayout, encodePortableLayout, encodePortableLayoutAsync, PORTABLE_LAYOUT_MAX_BYTES } from '../src/experiments/konva-canvas/portable-layout-codec';
@@ -15,6 +16,10 @@ const key = (name: string) => localNodeKey(name);
 const layout = () => ({ cards: new Map([[key('Alpha'), { x: 12.25, y: -8, pinned: true }], [key('beta'), { x: 4, y: 5, pinned: false }]]),
   camera: { cx: 100, cy: -50, scale: 0.8 } });
 const doc = (cards: unknown[] = []) => JSON.stringify({ format: 'nodel-topology-layout', version: 2, cards });
+const area = (id: string, changes: Partial<Omit<LayoutArea, 'id'>> = {}): LayoutArea => ({
+  id, label: 'Gallery', colour: 'teal', x: -80, y: -48, width: 80, height: 48, ...changes
+});
+const areaDoc = (areas: unknown) => JSON.stringify({ format: 'nodel-topology-layout', version: 3, cards: [], areas });
 const legacyGeometry = { version: 1, family: 'corridor', elbow: 'spline',
   source: { side: 'right', point: { x: 0, y: 0 } }, target: { side: 'left', point: { x: 100, y: 0 } },
   sourceLead: { x: 8, y: 0 }, targetLead: { x: 92, y: 0 }, bends: [] } as const;
@@ -37,6 +42,62 @@ describe('portable layout codec', () => {
     const card = { key: key('Alpha'), x: 0, y: 0, pinned: false };
     expect(decodePortableLayout(doc([card, card]))).toMatchObject({ ok: false, error: 'duplicate-identity' });
     expect(decodePortableLayout(doc([{ ...card, key: 'node:ALPHA' }]))).toMatchObject({ ok: false, error: 'invalid-identity' });
+  });
+
+  it('leaves area-free v2 export unchanged and requires areas only in v3', () => {
+    const empty = { cards: new Map() };
+    expect(encodePortableLayout({ ...empty, areas: new Map() })).toBe(`${doc()}\n`);
+    expect(decodePortableLayout(doc())).toEqual({ ok: true, layout: empty });
+    expect(decodePortableLayout(areaDoc([]).replace('"version":3', '"version":2'))).toEqual({ ok: false, error: 'malformed' });
+    expect(decodePortableLayout(doc().replace('"version":2', '"version":3'))).toEqual({ ok: false, error: 'malformed' });
+    expect(decodePortableLayout(areaDoc([]))).toEqual({ ok: true, version: 3, layout: empty });
+    expect(decodePortableLayout(areaDoc({}))).toEqual({ ok: false, error: 'invalid-area' });
+    expect(decodePortableLayout(areaDoc([]).replace('"areas":[]', '"areas":[],"unexpected":0'))).toEqual({ ok: false, error: 'malformed' });
+  });
+
+  it('round-trips v3 in stable area ID order with every existing file section', async () => {
+    const ownerKey = key('Alpha'), targetKey = key('beta');
+    const fingerprint = `sha256:${'d'.repeat(64)}`;
+    const areas = new Map([['z', area('z')], ['A', area('A', { colour: 'amber' })]]);
+    const value: RememberedLayout = { ...layout(), areas,
+      sizes: new Map([[ownerKey, { mode: 'custom', rows: 24 }]]),
+      pendingRoutes: new Map([[fingerprint, { ownerKey, targetKey, geometry: legacyGeometry }]]),
+      pendingRepresentations: new Map([[fingerprint, { ownerKey, targetKey, representation: 'flag' }]]) };
+    const raw = await encodePortableLayoutAsync(value, '/topology-canvas.html', 'routed');
+    expect(raw).toBe(encodePortableLayout({ ...value, areas: new Map([...areas].reverse()) }, '/topology-canvas.html', 'routed'));
+    expect(decodePortableLayout(raw)).toEqual({ ok: true, version: 3, layout: value, sourcePage: '/topology-canvas.html', wireStyle: 'routed' });
+    const parsed = JSON.parse(raw) as { areas: LayoutArea[] };
+    expect(parsed.areas.map(row => row.id)).toEqual(['A', 'z']);
+    expect(decodePortableLayout(raw.replace('"routed"', '"direct"'))).toEqual({ ok: false, error: 'invalid-preference' });
+    expect(decodePortableLayout(JSON.stringify({ ...parsed, cards: [] }))).toEqual({ ok: false, error: 'invalid-preference' });
+  });
+
+  it('rejects duplicate area IDs, escaped duplicate properties, and invalid rows atomically', () => {
+    const valid = area('valid');
+    expect(decodePortableLayout(areaDoc([valid, { ...valid, label: 'Other' }]))).toEqual({ ok: false, error: 'duplicate-area-id' });
+    expect(decodePortableLayout(areaDoc([valid]).replace('"label":', '"l\\u0061bel":"Other","label":')))
+      .toEqual({ ok: false, error: 'malformed' });
+    for (const changes of [{ id: '' }, { label: ' ' }, { label: ' padded ' }, { label: 'a'.repeat(129) }, { label: '\ud800' },
+      { label: 'unsafe\u202e' }, { label: 'line\nwrap' }, { colour: 'orange' }, { width: 79 }, { height: 47 },
+      { width: Infinity }, { x: 1_000_000 }, { y: 1_000_000 }, { extra: 'unknown' }]) {
+      expect(decodePortableLayout(areaDoc([valid, { ...area('invalid'), ...changes }]))).toEqual({ ok: false, error: 'invalid-area' });
+    }
+    expect(() => encodePortableLayout({ cards: new Map(), areas: new Map([['different', valid]]) })).toThrow('Invalid layout area');
+  });
+
+  it('enforces the durable area row and UTF-8 byte limits independently', () => {
+    const { areas: max, areaBytes } = REMEMBERED_MAP_LIMITS;
+    const rows = Array.from({ length: max }, (_, i) => area(`area_${i}`));
+    expect(decodePortableLayout(areaDoc(rows))).toMatchObject({ ok: true });
+    const extraRows = [...rows, area('overflow')];
+    expect(decodePortableLayout(areaDoc(extraRows))).toEqual({ ok: false, error: 'too-many-areas' });
+    expect(() => encodePortableLayout({ cards: new Map(), areas: new Map(extraRows.map(row => [row.id, row])) })).toThrow('Too many areas');
+
+    const wide = rows.map(({ id }) => area(id.padEnd(64, '_'), { label: '界'.repeat(128) }));
+    const bytes = wide.reduce((sum, row) => sum + rememberedRowBytes(row.id, JSON.stringify(row)), 0);
+    expect(bytes).toBeGreaterThan(areaBytes);
+    expect(decodePortableLayout(areaDoc(wide))).toEqual({ ok: false, error: 'area-byte-limit-exceeded' });
+    expect(() => encodePortableLayout({ cards: new Map(), areas: new Map(wide.map(row => [row.id, row])) })).toThrow('Areas exceed size limit');
   });
 
   it('rejects duplicate JSON properties at every depth, including escaped spellings', () => {
@@ -294,7 +355,9 @@ describe('portable layout codec', () => {
       expect(view.snapshot()).toEqual(withDifferent);
       expect((await store.read()).layout).toEqual(withDifferent);
 
-      expect(await view.apply(view.version, backup.layout)).toMatchObject({ status: 'committed' });
+      const beforeRemoval = view.version;
+      expect(await view.apply(beforeRemoval, backup.layout)).toMatchObject({ status: 'committed' });
+      expect(view.version).toBe(beforeRemoval + 1);
       expect(view.snapshot()).toEqual(legacy);
       expect((await store.read()).layout).toEqual(legacy);
       expect(await encodePortableLayoutAsync(view.snapshot())).toBe(exported);
@@ -322,6 +385,86 @@ describe('portable layout codec', () => {
     expect(encodePortableLayout(decoded.layout)).toBe(raw);
     expect(decodePortableLayout(raw.replace('"flag"', '"inherit"'))).toMatchObject({ ok: false, error: 'invalid-preference' });
     expect(decodePortableLayout(raw.replace(`"${row.fingerprint}":`, `"${row.fingerprint}":{},"${row.fingerprint}":`))).toMatchObject({ ok: false, error: 'malformed' });
+  });
+});
+
+describe('portable area transactions', () => {
+  const makeStore = () => new RememberedMapStore(rememberedMapScope(window.location.pathname), createMemoryRememberedAdapter());
+  const fromFile = (raw: string) => {
+    const decoded = decodePortableLayout(raw);
+    if (!decoded.ok) throw new Error(decoded.error);
+    return decoded.layout;
+  };
+
+  it('merges by ID without touching unmentioned areas or making observations; identical and empty reimports do not advance durable revision', async () => {
+    const store = makeStore();
+    const initial = await store.read();
+    const keep = area('retain');
+    const existing = area('change');
+    const imported = area('change', { x: 100 });
+    const added = area('new');
+    expect(initial.revision).toBe(0);
+    expect(await store.mergeLayout(0, fromFile(areaDoc([keep, existing])))).toEqual({ status: 'committed', revision: 1 });
+    const incoming = fromFile(areaDoc([imported, added]));
+    expect(await store.mergeLayout(1, incoming)).toEqual({ status: 'committed', revision: 2 });
+    const saved = await store.read();
+    expect(saved.observations).toEqual(initial.observations);
+    expect(saved.layout).toEqual({ cards: new Map(), areas: new Map([keep, imported, added].map(row => [row.id, row])) });
+    expect(await store.mergeLayout(2, incoming)).toEqual({ status: 'committed', revision: 2 });
+    expect(await store.mergeLayout(2, fromFile(areaDoc([])))).toEqual({ status: 'committed', revision: 2 });
+    expect(await store.mergeLayout(2, fromFile(doc()))).toEqual({ status: 'committed', revision: 2 });
+    expect(await store.read()).toEqual(saved);
+    expect(fromFile(await encodePortableLayoutAsync(saved.layout!))).toEqual(saved.layout);
+  });
+
+  it('keeps the view revision on an identical v3 reimport with coalesced legacy hints', async () => {
+    const adapter = createMemoryRememberedAdapter();
+    const store = new RememberedMapStore(rememberedMapScope(window.location.pathname), adapter);
+    const identity = canonicalRouteIdentity({ ownerKey: key('Alpha'), targetKey: key('Beta'), kind: 'action', alias: 'Power', endpoint: 'On' })!;
+    const representation = rememberRepresentation(identity, 'flag');
+    const saved: RememberedLayout = { ...layout(), areas: new Map([['keep', area('keep')]]),
+      routes: new Map([[routeAssignmentKey(identity), { ...identity, geometry: legacyGeometry }]]),
+      representations: new Map([[routeFingerprintInput(identity), representation]]) };
+    await store.read();
+    expect(await store.mergeLayout(0, saved)).toEqual({ status: 'committed', revision: 1 });
+    const view = new RememberedViewState();
+    try {
+      await view.read(new AbortController().signal, adapter);
+      const file = await encodePortableLayoutAsync(view.snapshot());
+      expect(decodePortableLayout(file)).toMatchObject({ ok: true, version: 3 });
+      const before = view.version;
+      const omitted = new Map([[representation.fingerprint, null]]);
+      expect(await view.apply(before, fromFile(file))).toEqual({ status: 'committed', revision: 1,
+        coalescedHints: { pendingRoutes: omitted, pendingRepresentations: omitted } });
+      expect(view.version).toBe(before);
+      expect(view.snapshot()).toEqual(saved);
+    } finally { view.dispose(); }
+  });
+
+  it('rejects stale revisions and merged area overflow without saving other sections', async () => {
+    const store = makeStore();
+    await store.read();
+    const full = Array.from({ length: REMEMBERED_MAP_LIMITS.areas }, (_, i) => area(`area_${i}`));
+    expect(await store.mergeLayout(0, fromFile(areaDoc(full)))).toEqual({ status: 'committed', revision: 1 });
+    const before = await store.read();
+    const incoming = fromFile(encodePortableLayout({ ...layout(), areas: new Map([['overflow', area('overflow')]]) }));
+    expect(await store.mergeLayout(0, incoming)).toEqual({ status: 'conflict' });
+    expect(await store.mergeLayout(1, incoming)).toEqual({ status: 'failed', warning: { section: 'areas', code: 'limit' } });
+    expect(await store.read()).toEqual(before);
+  });
+
+  it('keeps confirmed area-only layouts in the current snapshot and in a fresh view', async () => {
+    const adapter = createMemoryRememberedAdapter();
+    const view = new RememberedViewState(), reloaded = new RememberedViewState();
+    const signal = new AbortController().signal;
+    const incoming = fromFile(areaDoc([area('keep')]));
+    try {
+      await view.read(signal, adapter);
+      expect(await view.apply(view.version, incoming)).toMatchObject({ status: 'committed' });
+      expect(view.snapshot()).toEqual(incoming);
+      await reloaded.read(signal, adapter);
+      expect(fromFile(await encodePortableLayoutAsync(reloaded.snapshot()))).toEqual(incoming);
+    } finally { view.dispose(); reloaded.dispose(); }
   });
 });
 
@@ -367,6 +510,41 @@ describe('portable layout controls', () => {
     await vi.waitFor(() => expect(target.apply).toHaveBeenCalledTimes(1));
     expect(target.apply).toHaveBeenCalledWith(7, imported());
     expect(document.querySelector('[role=status]')?.textContent).toContain('merge applied');
+  });
+
+  it('warns about area privacy and compatibility, lists ID conflicts as text, and only applies after confirmation', async () => {
+    document.body.innerHTML = '<div id="root"></div>';
+    const unsafeMarkup = '<img src=x>'; // Valid plain text, never rendered as markup.
+    const previous = area('change', { label: 'Before' });
+    const changed = area('change', { label: unsafeMarkup, colour: 'blue', y: 10, width: 100 });
+    const same = area('same');
+    const added = area('add');
+    const retained = area('retain');
+    const current = { cards: new Map(), areas: new Map([previous, same, retained].map(row => [row.id, row])) };
+    const incoming = { cards: new Map(), areas: new Map([added, changed, same].map(row => [row.id, row])) };
+    const target = host({ snapshot: () => ({ revision: 7, durable: true, graphRevision: 12, layout: current }) });
+    const root = document.querySelector<HTMLElement>('#root')!;
+    createPortableLayoutControls(root, target);
+    expect(root.textContent).toContain('Area labels may contain site information');
+    expect(root.textContent).toContain('version 3, which older clients cannot open');
+    const input = root.querySelector<HTMLInputElement>('input[type=file]')!;
+    const preview = root.querySelector<HTMLElement>('[aria-label="Layout merge preview"]')!;
+    const conflicts = preview.querySelector<HTMLElement>('[aria-label="Area conflicts"]')!;
+    await fileSelect(input, incoming);
+    expect(preview.textContent).toContain('Version 3 backup');
+    expect(preview.textContent).toContain('Areas: 1 to add; 1 to update; 1 unchanged');
+    expect(preview.textContent).toContain('Existing areas not listed in the file will stay');
+    expect(conflicts.hidden).toBe(false);
+    expect(conflicts.children).toHaveLength(1);
+    expect(conflicts.textContent).toContain(`Before → ${unsafeMarkup} (ID change; label, colour, position, size)`);
+    expect(conflicts.querySelector('img')).toBeNull();
+    expect(target.apply).not.toHaveBeenCalled();
+    [...preview.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'Cancel import')!.click();
+    expect(conflicts.children).toHaveLength(0);
+    expect(target.apply).not.toHaveBeenCalled();
+    await fileSelect(input, incoming);
+    [...preview.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'Apply merge')!.click();
+    await vi.waitFor(() => expect(target.apply).toHaveBeenCalledExactlyOnceWith(7, incoming, 12));
   });
 
   it('cancel never mutates layout and a revision conflict never reports success', async () => {
@@ -482,6 +660,40 @@ describe('portable layout controls', () => {
       click.mockRestore();
       Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: create });
       Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: revoke });
+    }
+  });
+
+  it('labels a partial saved-device recovery in the download and status without changing the portable schema', async () => {
+    document.body.innerHTML = '<div id="root"></div>';
+    const keptArea = area('recovered');
+    const recovered = { ...layout(), areas: new Map([[keptArea.id, keptArea]]) };
+    const target = host({ exportLayout: vi.fn(async () => ({ ...recovered, partialRecovery: 'invalid-areas' as const })) });
+    const oldCreate = URL.createObjectURL, oldRevoke = URL.revokeObjectURL;
+    const create = vi.fn((_blob: Blob) => 'blob:partial-recovery');
+    const filenames: string[] = [];
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      filenames.push(this.download);
+    });
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: create });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
+    const controls = createPortableLayoutControls(document.querySelector<HTMLElement>('#root')!, target);
+    try {
+      document.querySelector<HTMLButtonElement>('button')!.click();
+      await vi.waitFor(() => expect(filenames).toEqual(['topology-layout-partial-recovery.json']));
+      expect(document.querySelector('[role=status]')?.textContent).toBe('Partial recovery layout downloaded. Unreadable saved area data was omitted. Saved data was not changed.');
+      const raw = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(reader.error);
+        reader.readAsText(create.mock.calls[0]![0]);
+      });
+      expect(decodePortableLayout(raw)).toEqual({ ok: true, version: 3, sourcePage: target.sourcePage, layout: recovered });
+      expect(target.apply).not.toHaveBeenCalled();
+    } finally {
+      controls.dispose();
+      click.mockRestore();
+      Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: oldCreate });
+      Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: oldRevoke });
     }
   });
 

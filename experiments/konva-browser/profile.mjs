@@ -101,7 +101,7 @@ async function launchCase(browser, size, mode, theme, repeat, screenshot = false
   await cdp.send('Profiler.enable');
   await cdp.send('Profiler.setSamplingInterval', { interval: 1000 });
   await cdp.send('Profiler.start');
-  const url = `http://127.0.0.1:${server.config.server.port}/topology-canvas.html?nodes=${size}&profileMode=${mode}`;
+  const url = `http://127.0.0.1:${server.config.server.port}/topology-canvas.html?source=synthetic&nodes=${size}&profileMode=${mode}`;
   const navigationStart = performance.now();
   await page.goto(url, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction((expected) => {

@@ -27,15 +27,17 @@ async function projectorWirePoint(page: Page) {
 }
 
 test('adaptive wire compositing, selected-only hit ownership, zoom bands and device preferences', async ({ page }) => {
-  await page.goto('/topology-canvas.html');
+  await page.goto('/topology-canvas.html?source=synthetic');
   const budget = await page.evaluate(() => window.topologyStartupShell!.previewDeadline - performance.timeOrigin);
   expect([0, 3000]).toContain(budget);
   await page.waitForFunction(() => (window.Konva?.stages[0]?.find('.topology-wire').length ?? 0) > 0);
   const wireMode = (value: string) => page.locator(`[data-wire-visibility-choice][value="${value}"]`);
-  const detailMode = (value: string) => page.locator(`[data-node-detail-choice][value="${value}"]`);
+  const simplify = page.locator('[data-node-detail-choice]');
+  const fade = page.locator('[data-wire-fade]');
   await page.getByRole('button', { name: 'View', exact: true }).click();
-  await expect(wireMode('adaptive')).toBeVisible();
-  await expect(wireMode('adaptive')).toBeChecked();
+  await expect(wireMode('all')).toBeVisible();
+  await expect(wireMode('all')).toBeChecked();
+  await expect(fade).toBeChecked();
   const initial = await page.evaluate(() => {
     const stage = window.Konva!.stages[0]!;
     const wires = stage.findOne<Layer>('.wires');
@@ -62,17 +64,17 @@ test('adaptive wire compositing, selected-only hit ownership, zoom bands and dev
   await wireMode('selected').check();
   await page.keyboard.press('Escape');
   await page.mouse.click(point.x, point.y);
-  await expect(page.getByRole('dialog', { name: /^Connection details/ })).toBeHidden();
+  await expect(page.locator('#topology-binding-chooser')).toBeHidden();
   const noneSelected = await page.evaluate(() => window.Konva!.stages[0]!.find('.topology-wire').filter(wire => wire.listening()).length);
   expect(noneSelected).toBe(0);
   await expect.poll(() => page.evaluate(() => window.Konva!.stages[0]!.find('.topology-wire').filter(wire => wire.listening()).length)).toBe(0);
-  const graphSource = page.getByRole('combobox', { name: 'Graph source' });
-  await graphSource.selectOption('50');
+  await expect(page.getByRole('combobox', { name: 'Graph source' })).toHaveCount(0);
+  await page.goto('/topology-canvas.html?source=synthetic&nodes=50');
   await page.waitForURL(url => url.searchParams.get('nodes') === '50');
   await page.waitForFunction(() => window.Konva?.stages?.[0]?.find('.topology-card').length === 50);
   await page.waitForFunction(() => (window.Konva?.stages?.[0]?.find('.topology-wire').length ?? 0) > 0);
   expect(await page.evaluate(() => window.Konva!.stages[0]!.find('.topology-wire').filter(wire => wire.listening()).length)).toBe(0);
-  await graphSource.selectOption('9');
+  await page.goto('/topology-canvas.html?source=synthetic&nodes=9');
   await page.waitForURL(url => url.searchParams.get('nodes') === '9');
   await page.waitForFunction(() => window.Konva?.stages?.[0]?.find('.topology-card').length === 9);
   await page.getByRole('button', { name: 'Select tool' }).click();
@@ -104,8 +106,9 @@ test('adaptive wire compositing, selected-only hit ownership, zoom bands and dev
   await expect.poll(() => page.evaluate(() => window.Konva!.stages[0]!.position())).not.toEqual(beforePan);
 
   await page.getByRole('button', { name: 'View', exact: true }).click();
-  await wireMode('adaptive').check();
-  await detailMode('adaptive').check();
+  await wireMode('all').check();
+  await fade.check();
+  await simplify.check();
   await page.getByRole('button', { name: 'View', exact: true }).press('Escape');
   const zoomIn = page.getByRole('button', { name: 'Zoom in' });
   for (let i = 0; i < 28; i += 1) await zoomIn.click();
@@ -127,21 +130,22 @@ test('adaptive wire compositing, selected-only hit ownership, zoom bands and dev
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   expect(Number(await page.evaluate(() => window.Konva!.stages[0]!.getLayers().find(layer => layer.name() === 'wires')?.getNativeCanvasElement().style.opacity))).toBeGreaterThan(.5);
   await page.getByRole('button', { name: 'View', exact: true }).click();
-  await wireMode('full').check();
-  await detailMode('full').check();
+  await fade.uncheck();
+  await simplify.uncheck();
   await page.reload();
   await page.getByRole('button', { name: 'View', exact: true }).click();
-  await expect(wireMode('full')).toBeChecked();
-  await expect(detailMode('full')).toBeChecked();
+  await expect(wireMode('all')).toBeChecked();
+  await expect(fade).not.toBeChecked();
+  await expect(simplify).not.toBeChecked();
   const prefKey = await page.evaluate(() => Object.keys(localStorage).find(key => key.startsWith('nodel.konva.view.v1:')));
   expect(prefKey).toBeTruthy();
 });
 
 test('trace canvas follows an actual card drag', async ({ page }) => {
-  await page.goto('/topology-canvas.html');
+  await page.goto('/topology-canvas.html?source=synthetic');
   const wirePoint = await projectorWirePoint(page);
   await page.mouse.click(wirePoint.x, wirePoint.y);
-  await expect(page.locator('#topology-binding-count')).toHaveText('Exact binding');
+  await expect(page.locator('#topology-binding-heading')).toHaveText('Binding details');
   await expect(page.locator('.canvas-binding-detail')).toContainText('Projector A');
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   const traceCanvasHash = () => page.evaluate(() => {
@@ -184,17 +188,19 @@ test('trace canvas follows an actual card drag', async ({ page }) => {
 });
 
 test('adaptive label ink crosses text, bar and omission bands without changing targets', async ({ page }) => {
-  await page.goto('/topology-canvas.html');
+  await page.goto('/topology-canvas.html?source=synthetic');
   await page.waitForFunction(() => (window.Konva?.stages[0]?.find('.topology-card').length ?? 0) > 0);
   await page.getByRole('button', { name: 'View', exact: true }).click();
-  await page.locator('[data-node-detail-choice][value="adaptive"]').check();
+  await page.locator('[data-node-detail-choice]').check();
   await page.keyboard.press('Escape');
   const setScale = async (target: number) => {
     const inButton = page.getByRole('button', { name: 'Zoom in' });
     const outButton = page.getByRole('button', { name: 'Zoom out' });
-    for (let i = 0; i < 100; i += 1) {
+    // Fit depends on available canvas height. The discrete zoom levels can
+    // straddle a target, so sample inside its band rather than oscillating.
+    for (let i = 0; i < 40; i += 1) {
       const scale = await page.evaluate(() => window.Konva!.stages[0]!.scaleX());
-      if (Math.abs(scale - target) < .035) return;
+      if (Math.abs(scale - target) < Math.max(.035, target * .09)) return;
       await (scale < target ? inButton : outButton).click();
     }
     throw new Error(`Could not reach zoom ${target}`);
@@ -257,14 +263,14 @@ test('adaptive label ink crosses text, bar and omission bands without changing t
   expect(tiny.titleVisible).toBe(false);
   expect(tiny.cardWidth).toBe(medium.cardWidth);
   await page.getByRole('button', { name: 'View', exact: true }).click();
-  await page.locator('[data-node-detail-choice][value="full"]').check();
+  await page.locator('[data-node-detail-choice]').uncheck();
   const full = await sample();
   expect(full.titleVisible).toBe(true);
   expect(full.rowVisible).toBe(true);
 });
 
 test('base wire ink survives tracing, zooming, and Escape without a base redraw', async ({ page }) => {
-  await page.goto('/topology-canvas.html');
+  await page.goto('/topology-canvas.html?source=synthetic');
   const surface = page.locator('.canvas-stage');
   await expect(page.getByRole('button', { name: 'Zoom in' })).toBeEnabled();
   await surface.focus();
@@ -275,7 +281,7 @@ test('base wire ink survives tracing, zooming, and Escape without a base redraw'
   await page.getByRole('button', { name: 'Zoom out' }).click();
   const wire = await projectorWirePoint(page);
   await page.mouse.click(wire.x, wire.y);
-  await expect(page.locator('#topology-binding-count')).toHaveText('Exact binding');
+  await expect(page.locator('#topology-binding-heading')).toHaveText('Binding details');
   await expect(page.locator('.canvas-binding-detail')).toContainText('Projector A');
   await expect.poll(() => page.evaluate(({ x, y }) => {
     const stage = window.Konva!.stages[0]!;

@@ -4,8 +4,10 @@ import { renderArrangePreview } from './arrange-preview';
 
 export type StartupShellAction = 'show-now' | 'preview-release' | 'show-all-discovered' | 'arrange-by-connections';
 export type PreviewReleaseReason = PreviewRelease;
-type LayoutCommit = (temporary: boolean) => Promise<LayoutCommandResult>;
-type GroupLayoutKind = 'group' | 'move' | 'arrange' | 'resize' | 'undo-resize';
+// The scene move and Undo are published, but the background writer has not confirmed durability.
+export type StagedLayoutResult = { readonly status: 'staged' };
+type LayoutCommit = (temporary: boolean) => Promise<LayoutCommandResult | StagedLayoutResult>;
+type GroupLayoutKind = 'group' | 'move' | 'arrange' | 'resize' | 'undo-resize' | 'area';
 type GroupLayoutCommand = { commit: LayoutCommit; kind: GroupLayoutKind };
 
 export interface StartupShellCounts {
@@ -47,6 +49,9 @@ export interface TopologyStartupShell {
   onArrangeApplied(callback: (policy: LayoutPolicy) => void): void;
   saveGroupLayout(callback: LayoutCommit, kind?: GroupLayoutKind): boolean;
   setLayoutFrozen(frozen: boolean): void;
+  suspend(): void;
+  resume(): void;
+  dispose(): void;
   setRendererError(): void;
   retain(): void;
   setGeneration(): number;
@@ -66,37 +71,41 @@ export function previewWaitMs(mode: string, value: unknown): number {
   return 0;
 }
 
-export function createTopologyStartupShell(doc: Document, win: Window, navigationStartedAt = Date.now(), waitMs = 0): TopologyStartupShell {
-  const root = doc.documentElement;
-  const realMode = root.dataset.topologyRealMode === 'true' || new URLSearchParams(win.location.search).get('source') === 'local';
-  const scrim = doc.querySelector<HTMLElement>('[data-topology-scrim]');
-  const status = doc.querySelector<HTMLElement>('[data-topology-status]');
-  const activity = doc.querySelector<HTMLElement>('[data-topology-activity]');
-  const showNow = doc.querySelector<HTMLButtonElement>('[data-topology-show-now]');
-  const showAll = doc.querySelector<HTMLButtonElement>('[data-topology-show-all]');
-  const arrange = doc.querySelector<HTMLButtonElement>('[data-topology-arrange]');
-  const arrangeSplit = doc.querySelector<HTMLElement>('[data-arrange-split]');
-  const arrangePolicyPicker = doc.querySelector<HTMLSelectElement>('[data-arrange-policy]');
-  const arrangeReview = doc.querySelector<HTMLElement>('[data-arrange-review]');
-  const reviewPolicy = doc.querySelector<HTMLSelectElement>('[data-arrange-review-policy]');
-  const arrangeDialog = doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]');
-  const arrangeForm = doc.querySelector<HTMLFormElement>('[data-topology-arrange-form]');
-  const arrangeStatus = doc.querySelector<HTMLElement>('[data-topology-arrange-status]');
-  const layoutStatus = doc.querySelector<HTMLElement>('[data-topology-layout-status]');
-  const savingStatus = doc.querySelector<HTMLElement>('[data-topology-layout-saving]');
-  const arrangeConfirm = doc.querySelector<HTMLButtonElement>('[data-topology-arrange-confirm]');
-  const arrangeCancel = doc.querySelector<HTMLButtonElement>('[data-topology-arrange-cancel]');
-  const arrangeTemporary = doc.querySelector<HTMLButtonElement>('[data-topology-arrange-temporary]');
-  const arrangeTitle = doc.getElementById('topology-arrange-title');
-  const arrangeDescription = doc.getElementById('topology-arrange-description');
+export function createTopologyStartupShell(root: Document | HTMLElement, win: Window, navigationStartedAt = Date.now(), waitMs = 0,
+  options: { localMode?: boolean; standalone?: boolean; suspended?: boolean } = {}): TopologyStartupShell {
+  const doc = root.ownerDocument ?? root;
+  const standalone = options.standalone ?? root === doc;
+  const realMode = options.localMode ?? (doc.documentElement.dataset.topologyRealMode === 'true' || new URLSearchParams(win.location.search).get('source') === 'local');
+  const scrim = root.querySelector<HTMLElement>('[data-topology-scrim]');
+  const status = root.querySelector<HTMLElement>('[data-topology-status]');
+  const activity = root.querySelector<HTMLElement>('[data-topology-activity]');
+  const showNow = root.querySelector<HTMLButtonElement>('[data-topology-show-now]');
+  const showAll = root.querySelector<HTMLButtonElement>('[data-topology-show-all]');
+  const arrange = root.querySelector<HTMLButtonElement>('[data-topology-arrange]');
+  const arrangeSplit = root.querySelector<HTMLElement>('[data-arrange-split]');
+  const arrangePolicyPicker = root.querySelector<HTMLSelectElement>('[data-arrange-policy]');
+  const arrangeReview = root.querySelector<HTMLElement>('[data-arrange-review]');
+  const reviewPolicy = root.querySelector<HTMLSelectElement>('[data-arrange-review-policy]');
+  const arrangeDialog = root.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]');
+  const arrangeForm = root.querySelector<HTMLFormElement>('[data-topology-arrange-form]');
+  const arrangeStatus = root.querySelector<HTMLElement>('[data-topology-arrange-status]');
+  const layoutStatus = root.querySelector<HTMLElement>('[data-topology-layout-status]');
+  const savingStatus = root.querySelector<HTMLElement>('[data-topology-layout-saving]');
+  const arrangeConfirm = root.querySelector<HTMLButtonElement>('[data-topology-arrange-confirm]');
+  const arrangeCancel = root.querySelector<HTMLButtonElement>('[data-topology-arrange-cancel]');
+  const arrangeTemporary = root.querySelector<HTMLButtonElement>('[data-topology-arrange-temporary]');
+  const arrangeTitle = root.querySelector<HTMLElement>('#topology-arrange-title');
+  const arrangeDescription = root.querySelector<HTMLElement>('#topology-arrange-description');
   const defaultTitle = arrangeTitle?.textContent ?? '';
-  const fixtureSummary = doc.querySelector<HTMLElement>('[data-fixture-summary]');
-  const shortSummary = doc.querySelector<HTMLElement>('[data-topology-short-summary]');
-  const accessibleSummary = doc.querySelector<HTMLElement>('[data-topology-accessible-summary]');
-  const mapStatus = doc.querySelector<HTMLElement>('[data-topology-map-status]');
-  const countsText = doc.querySelector<HTMLElement>('[data-topology-counts]');
-  const activityTooltip = doc.querySelector<HTMLElement>('[data-topology-activity-tooltip]');
-  const progressBar = doc.querySelector<HTMLElement>('.topology-startup-bar');
+  const fixtureSummary = root.querySelector<HTMLElement>('[data-fixture-summary]');
+  const shortSummary = root.querySelector<HTMLElement>('[data-topology-short-summary]');
+  const accessibleSummary = root.querySelector<HTMLElement>('[data-topology-accessible-summary]');
+  const mapStatus = root.querySelector<HTMLElement>('[data-topology-map-status]');
+  const countsText = root.querySelector<HTMLElement>('[data-topology-counts]');
+  const activityTooltip = root.querySelector<HTMLElement>('[data-topology-activity-tooltip]');
+  const progressBar = root.querySelector<HTMLElement>('.topology-startup-bar');
+  const lifetime = new AbortController();
+  const listenerOptions = { signal: lifetime.signal };
   const previewDeadline = navigationStartedAt + waitMs;
   const listeners = new Map<StartupShellAction, Set<() => void>>();
   const releaseListeners = new Set<() => void>();
@@ -108,8 +117,8 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
   let terminalOutcome: PreviewDiscoveryOutcome | 'renderer-unavailable' | undefined;
   let deadlineTimer: number | undefined;
   let lastCounts: StartupShellCounts = { discovered: 0, shown: 0, inspected: 0, state: 'discovering' };
-  let terminalQualifier = '';
-  let showRequested = Boolean(win.__topologyShowNowRequested);
+  let showRequested = standalone && Boolean(win.__topologyShowNowRequested);
+  let suspended = options.suspended === true;
   let arrangePreflight: Parameters<TopologyStartupShell['setArrangePreflight']>[0] | undefined;
   let canOpenArrange: (() => boolean) | undefined;
   let arrangeValidation: (() => boolean) | undefined;
@@ -124,6 +133,7 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
   let layoutFrozen = false;
   let savingTimer: number | undefined;
   let slowTimer: number | undefined;
+  let layoutStatusTimer: number | undefined;
   let preparingArrange = false;
   let preflightSerial = 0;
   let preflightController: AbortController | undefined;
@@ -136,19 +146,37 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
     savingTimer = slowTimer = undefined;
     if (savingStatus) { savingStatus.textContent = ''; delete savingStatus.dataset.slow; }
   };
+  const clearTimedLayoutStatus = () => {
+    win.clearTimeout(layoutStatusTimer);
+    layoutStatusTimer = undefined;
+    if (layoutStatus && ['Layout saved.', 'Layout unchanged.', 'Arrange: no changes to preview.'].includes(layoutStatus.textContent ?? '')) {
+      layoutStatus.textContent = '';
+    }
+  };
+  const showTimedLayoutStatus = (message: 'Layout saved.' | 'Layout unchanged.' | 'Arrange: no changes to preview.') => {
+    clearTimedLayoutStatus();
+    if (!layoutStatus || layoutStatus.textContent) return;
+    layoutStatus.textContent = message;
+    layoutStatusTimer = win.setTimeout(() => {
+      if (layoutStatus.textContent === message) layoutStatus.textContent = '';
+      layoutStatusTimer = undefined;
+    }, 2000);
+  };
 
   const emit = (action: StartupShellAction) => {
     for (const callback of listeners.get(action) ?? []) callback();
   };
-  const dispatch = (action: StartupShellAction) => win.dispatchEvent(new CustomEvent(`topology-${action}`));
+  const dispatch = (action: StartupShellAction) => {
+    if (standalone) win.dispatchEvent(new CustomEvent(`topology-${action}`));
+  };
   const historicalStatus = () => {
     if (painted !== 'cache' || terminalOutcome === 'renderer-unavailable') return '';
     switch (terminalOutcome) {
-      case 'confirmed-empty': return 'Last-known map — No current nodes found in this scan';
-      case 'unavailable': return 'Last-known map — Live discovery unavailable';
-      case 'incomplete': return 'Last-known map — Live coverage incomplete';
-      case 'settled': return 'Last-known map — Live check finished';
-      default: return 'Last-known map — Checking';
+      case 'confirmed-empty': return 'No current nodes found in this scan · Showing saved map';
+      case 'unavailable': return 'Live discovery unavailable · Showing saved map';
+      case 'incomplete': return 'Live coverage incomplete';
+      case 'settled': return '';
+      default: return 'Checking saved nodes…';
     }
   };
   const updateShortSummary = () => {
@@ -156,19 +184,14 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
     if (mapStatus && mapStatus.textContent !== historical) mapStatus.textContent = historical;
     if (!shortSummary) return;
     const source = fixtureSummary?.textContent?.trim() ?? '';
-    shortSummary.title = source;
+    // Detailed diagnostics are available in the breakdown, not a second
+    // native tooltip competing with the accessible summary on its button.
     const countMatch = source.match(/^([\d,]+) discovered · ([\d,]+) shown/);
     const discovered = countMatch?.[1] ? Number(countMatch[1].replaceAll(',', '')) : lastCounts.discovered;
-    const shown = countMatch?.[2] ? Number(countMatch[2].replaceAll(',', '')) : lastCounts.shown;
-    if (historical) {
-      shortSummary.textContent = discovered ? `${historical} · ${discovered} discovered live` : historical;
-      return;
-    }
-    const sourceQualifier = source.includes('HTTP inventory failed') ? 'Inventory unavailable'
-      : source.includes('scheduler settled') ? (source.includes('coverage limited') ? 'Coverage limited' : 'Settled')
-        : '';
-    const qualifier = terminalQualifier || sourceQualifier;
-    shortSummary.textContent = `${discovered} discovered · ${shown} shown${qualifier ? ` · ${qualifier}` : ''}`;
+    // Never include cache-only cards in the scan count. Keep the fallback
+    // explicit when the saved map is the only data available.
+    const label = !discovered && historical ? historical : `${discovered} ${discovered === 1 ? 'node' : 'nodes'}`;
+    if (shortSummary.textContent !== label) shortSummary.textContent = label;
   };
   const updateActivity = () => {
     if (!realMode || !activity) return;
@@ -194,37 +217,43 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
     activityTooltip.hidden = !visible;
     if (activity) activity.dataset.hover = String(visible);
   };
-  activity?.addEventListener('focus', () => showActivityTooltip(true));
-  activity?.addEventListener('blur', () => showActivityTooltip(false));
-  doc.addEventListener('pointermove', (event) => {
-    if (!activity || activity.hidden) return;
+  activity?.addEventListener('focus', () => { if (!suspended && !activity.hidden) showActivityTooltip(true); }, listenerOptions);
+  activity?.addEventListener('blur', () => showActivityTooltip(false), listenerOptions);
+  (root as HTMLElement).addEventListener('pointermove', (event) => {
+    if (!activity || activity.hidden || suspended) return;
     const inside = (element: HTMLElement, x: number, y: number) => {
       const rect = element.getBoundingClientRect();
       return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
     };
     showActivityTooltip(inside(activity, event.clientX, event.clientY) ||
       Boolean(activityTooltip && !activityTooltip.hidden && inside(activityTooltip, event.clientX, event.clientY)));
-  });
+  }, listenerOptions);
+  if (root !== doc) (root as HTMLElement).addEventListener('pointerleave', () => showActivityTooltip(false), listenerOptions);
   const summaryObserver = realMode && fixtureSummary
     ? new MutationObserver(() => { updateShortSummary(); updateActivity(); })
     : undefined;
-  if (fixtureSummary && summaryObserver) summaryObserver.observe(fixtureSummary, { childList: true, characterData: true, subtree: true });
+  const observeSummary = () => {
+    if (fixtureSummary) summaryObserver?.observe(fixtureSummary, { childList: true, characterData: true, subtree: true });
+  };
 
   const onShowNow = () => {
+    if (suspended) return;
     showRequested = true;
-    win.__topologyShowNowRequested = true;
+    if (standalone) win.__topologyShowNowRequested = true;
     shell.release('show-now');
   };
-  win.addEventListener('topology-show-now', onShowNow);
-  showNow?.addEventListener('click', onShowNow);
-  showAll?.addEventListener('click', () => { emit('show-all-discovered'); dispatch('show-all-discovered'); });
+  if (standalone) win.addEventListener('topology-show-now', onShowNow, listenerOptions);
+  showNow?.addEventListener('click', onShowNow, listenerOptions);
+  showAll?.addEventListener('click', () => {
+    if (!suspended) { emit('show-all-discovered'); dispatch('show-all-discovered'); }
+  }, listenerOptions);
   arrangePolicyPicker?.addEventListener('change', () => {
     if (operation || layoutFrozen) { arrangePolicyPicker.value = arrangePolicy; return; }
     const value = arrangePolicyPicker.value;
     if (value !== 'automatic' && value !== 'directional' && value !== 'balanced') return;
     arrangePolicy = value;
     onArrangePolicy(value);
-  });
+  }, listenerOptions);
   const startLayoutDialog = (group?: GroupLayoutCommand) => {
     if (!arrangeDialog) return;
     arrangeDialogGeneration = generation;
@@ -235,18 +264,17 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
     if (arrangeConfirm) { arrangeConfirm.hidden = false; arrangeConfirm.textContent = 'Confirm'; }
     if (arrangeTemporary) arrangeTemporary.hidden = true;
     if (arrangeStatus) arrangeStatus.textContent = '';
+    if (!group) arrangeDialog.setAttribute('data-arrange-pending', '');
+    else arrangeDialog.removeAttribute('data-arrange-pending');
     if (arrangeTitle) arrangeTitle.textContent = !group ? defaultTitle : group.kind === 'group' ? 'Save group layout'
-      : group.kind === 'move' ? 'Undo move' : group.kind === 'resize' ? 'Save card size' : group.kind === 'undo-resize' ? 'Undo resize' : 'Undo Arrange';
+      : group.kind === 'area' ? 'Save area edit' : group.kind === 'move' ? 'Undo move' : group.kind === 'resize' ? 'Save card size' : group.kind === 'undo-resize' ? 'Undo resize' : 'Undo Arrange';
     if (arrangeDescription) {
       if (group) arrangeDescription.textContent = group.kind === 'group' ? 'This move is too large for temporary reload protection. Save all positions together.'
+        : group.kind === 'area' ? 'Save this visual annotation with the layout. Nodes and connections will not change.'
         : group.kind === 'resize' ? 'Save the requested card size and its layout dependencies together.'
           : 'Restore the previous layout together, without changing the camera or connections.';
       else {
-        arrangeDescription.textContent = 'Reposition automatically placed cards using ';
-        const policyLabel = doc.createElement('span');
-        policyLabel.dataset.arrangePolicyLabel = '';
-        policyLabel.textContent = arrangePolicy[0]!.toUpperCase() + arrangePolicy.slice(1);
-        arrangeDescription.append(policyLabel, '. Manually pinned cards will stay where they are.');
+        arrangeDescription.textContent = 'Pinned cards stay in place.';
       }
     }
     arrangeDialog.showModal();
@@ -272,39 +300,65 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
       if (ready) {
         if (arrangeStatus) arrangeStatus.textContent = '';
         if (typeof ready !== 'boolean' && arrangeReview) renderArrangePreview(arrangeReview, ready);
+        arrangeDialog.removeAttribute('data-arrange-pending');
       }
       else {
-        if (layoutStatus) layoutStatus.textContent = 'No safe layout change proposed.';
+        showTimedLayoutStatus('Arrange: no changes to preview.');
         closeArrange();
       }
     }).catch(() => {
       if (serial !== preflightSerial || !arrangeDialog.open) return;
       preparingArrange = false;
+      arrangeDialog.removeAttribute('data-arrange-pending');
       if (arrangeStatus) arrangeStatus.textContent = 'Layout proposal unavailable. Cancel and try again.';
       if (arrangeConfirm) arrangeConfirm.disabled = true;
       arrangeCancel?.focus();
     });
   };
   arrange?.addEventListener('click', () => {
-    if (!realMode || !arrangeDialog || doc.querySelector('dialog[open]') || operation || layoutFrozen || !arrangePreflight || canOpenArrange?.() === false) return;
+    if (!realMode || !arrangeDialog || root.querySelector('dialog[open]') || operation || layoutFrozen || !arrangePreflight || canOpenArrange?.() === false) return;
     reviewOpenedWith = arrangePolicy;
     startLayoutDialog();
     prepareArrange();
-  });
+  }, listenerOptions);
   reviewPolicy?.addEventListener('change', () => {
     const value = reviewPolicy.value;
     if (!arrangeDialog?.open || recovery || operation || (value !== 'automatic' && value !== 'directional' && value !== 'balanced')) return;
     arrangePolicy = value;
     if (arrangePolicyPicker) arrangePolicyPicker.value = value;
     onArrangePolicy(value);
-    const label = arrangeDescription?.querySelector('[data-arrange-policy-label]');
-    if (label) label.textContent = reviewPolicy.selectedOptions[0]?.textContent ?? value;
     prepareArrange();
-  });
+  }, listenerOptions);
   const setDialogBusy = (busy: boolean) => {
     for (const button of [arrangeConfirm, arrangeCancel, arrangeTemporary]) if (button) button.disabled = busy;
     if (reviewPolicy) reviewPolicy.disabled = busy || recovery;
   };
+  const isInsideArrangeDialog = (event: Event) => {
+    if (!(event instanceof MouseEvent)) return false;
+    const rect = arrangeDialog!.getBoundingClientRect();
+    return event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom;
+  };
+  const canDismissArrange = () => arrangeDialog?.open === true && arrangeDialogGeneration === generation &&
+    !operation && !layoutFrozen && !recovery && !groupRecovery;
+  let arrangePointerStartedInside = false;
+  let arrangePointerId: number | undefined;
+  doc.addEventListener('pointerdown', event => {
+    arrangePointerId = event.pointerId;
+    arrangePointerStartedInside = !!arrangeDialog?.open && isInsideArrangeDialog(event);
+  }, listenerOptions);
+  doc.addEventListener('pointerup', event => {
+    if (arrangePointerId !== event.pointerId) return;
+    const startedInside = arrangePointerStartedInside;
+    arrangePointerId = undefined;
+    arrangePointerStartedInside = false;
+    if (!startedInside && arrangeDialog && !isInsideArrangeDialog(event) && canDismissArrange()) {
+      event.preventDefault();
+      closeArrange();
+    }
+  }, listenerOptions);
+  doc.addEventListener('pointercancel', event => {
+    if (arrangePointerId === event.pointerId) { arrangePointerId = undefined; arrangePointerStartedInside = false; }
+  }, listenerOptions);
   const closeArrange = (applied = false, restoreFocus = true) => {
     preflightSerial += 1;
     preflightController?.abort(); preflightController = undefined; preparingArrange = false;
@@ -313,6 +367,7 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
     groupRecovery = undefined;
     recoverable = recovery = false;
     setDialogBusy(false);
+    arrangeDialog?.removeAttribute('data-arrange-pending');
     if (!group && !applied && arrangePolicy !== reviewOpenedWith) {
       arrangePolicy = reviewOpenedWith;
       if (arrangePolicyPicker) arrangePolicyPicker.value = arrangePolicy;
@@ -325,13 +380,15 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
   const invalidateLayoutUI = () => {
     operation = undefined;
     clearSavingStatus();
+    clearTimedLayoutStatus();
     if (arrangeDialogGeneration !== undefined) closeArrange(false, false);
     else setDialogBusy(false);
   };
-  arrangeDialog?.addEventListener('cancel', event => { event.preventDefault(); if (!operation) closeArrange(); });
+  arrangeDialog?.addEventListener('cancel', event => { event.preventDefault(); if (!layoutFrozen && !operation) closeArrange(); }, listenerOptions);
   const runLayout = async (commit: LayoutCommit, temporary: boolean, group?: GroupLayoutCommand, fromDialog = false) => {
     const token = operation = { generation, interrupted: false };
     clearSavingStatus();
+    clearTimedLayoutStatus();
     if (fromDialog) {
       if (arrangeStatus) {
         arrangeStatus.textContent = temporary ? 'Applying temporary layout…' : 'Saving layout…';
@@ -346,18 +403,30 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
         if (operation === token && !layoutFrozen) savingStatus.dataset.slow = 'true';
       }, 2000);
     }
-    let result: LayoutCommandResult;
+    let result: LayoutCommandResult | StagedLayoutResult;
     try { result = await commit(temporary); }
-    catch { result = { status: 'failed', warning: { section: 'storage', code: 'unavailable' } }; }
+    catch (error) {
+      if (operation === token) {
+        operation = undefined;
+        clearSavingStatus();
+        setDialogBusy(false);
+      }
+      throw error;
+    }
     if (operation !== token || token.generation !== generation) return;
     operation = undefined;
     clearSavingStatus();
+    if (result.status === 'staged') {
+      if (fromDialog) closeArrange(true, !token.interrupted);
+      return;
+    }
     if (result.status === 'committed' || result.status === 'temporary' || result.status === 'unchanged') {
       const applied = result.status !== 'unchanged';
       if (!group && applied) onArrangeApplied(arrangePolicy);
       if (layoutStatus) {
         if (result.status === 'temporary') layoutStatus.textContent = 'Temporary layout — not saved. Export the current view before reloading.';
-        else if (!group || group.kind === 'group' || group.kind === 'resize' || !applied) layoutStatus.textContent = applied ? 'Layout saved.' : 'Layout unchanged.';
+        else if (result.status === 'committed' && applied && !token.interrupted && !layoutFrozen) showTimedLayoutStatus('Layout saved.');
+        else if (result.status === 'unchanged' && !token.interrupted && !layoutFrozen) showTimedLayoutStatus('Layout unchanged.');
         else if (layoutStatus.textContent === 'Layout saved.') layoutStatus.textContent = '';
       }
       if (fromDialog) closeArrange(applied, !token.interrupted);
@@ -373,7 +442,7 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
       : result.status === 'failed' ? `Layout not saved (${result.warning.code === 'limit' ? 'durable limit reached' : result.warning.code}).`
       : 'The layout changed before it could be saved. Try the operation again.';
     if (!fromDialog) {
-      if (result.status === 'obsolete' || !arrangeDialog || doc.querySelector('dialog[open]')) {
+      if (result.status === 'obsolete' || !arrangeDialog || root.querySelector('dialog[open]')) {
         if (layoutStatus) layoutStatus.textContent = message;
         return;
       }
@@ -405,12 +474,21 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
       emit('arrange-by-connections');
       dispatch('arrange-by-connections');
     }
-  });
+  }, listenerOptions);
 
   const hideStartup = () => {
     if (scrim) scrim.hidden = true;
     if (activity) activity.hidden = true;
     showActivityTooltip(false);
+  };
+  const activateStartup = () => {
+    if (!realMode || suspended || released || lifetime.signal.aborted) return;
+    if (showRequested) shell.release('show-now');
+    else {
+      const remaining = Math.max(0, previewDeadline - Date.now());
+      if (remaining === 0) shell.release('deadline');
+      else deadlineTimer = win.setTimeout(() => shell.release('deadline'), remaining);
+    }
   };
 
   const shell: TopologyStartupShell = {
@@ -421,7 +499,7 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
     get releaseReason() { return releaseReason; },
     get generation() { return generation; },
     release(reason = 'local-connected') {
-      if (!realMode || released) return;
+      if (!realMode || released || suspended || lifetime.signal.aborted) return;
       released = true;
       releaseReason = reason;
       const at = win.performance.now(); // Listeners may synchronously perform the first layout.
@@ -436,10 +514,10 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
       if (reason === 'show-now') emit('show-now');
       emit('preview-release');
       for (const callback of releaseListeners) callback();
-      win.dispatchEvent(new CustomEvent('topology-preview-release', { detail: { reason, generation, at } }));
+      if (standalone) win.dispatchEvent(new CustomEvent('topology-preview-release', { detail: { reason, generation, at } }));
     },
     painted(expectedGeneration = generation, source = 'live') {
-      if (!realMode || expectedGeneration !== generation || painted) return false;
+      if (!realMode || suspended || lifetime.signal.aborted || expectedGeneration !== generation || painted) return false;
       painted = source;
       if (!released) shell.release(source === 'cache' ? 'cache-ready' : 'local-connected');
       hideStartup();
@@ -449,7 +527,7 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
       return true;
     },
     update(next) {
-      if (!realMode) return;
+      if (!realMode || suspended || lifetime.signal.aborted) return;
       lastCounts = { ...next };
       updateActivity();
       updateShortSummary();
@@ -459,7 +537,7 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
       if (next.discovered > 0) shell.setControls({ showAll: next.shown < next.discovered, arrange: next.shown > 0 });
     },
     settled(result = {}) {
-      if (!realMode) return;
+      if (!realMode || suspended || lifetime.signal.aborted) return;
       terminal = true;
       released = true;
       terminalOutcome = result.liveOutcome ?? (result.failed ? 'unavailable' : result.incomplete ? 'incomplete'
@@ -468,21 +546,16 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
       // A first draw, not the number of live discoveries, proves the canvas is usable.
       if (!painted && lastCounts.discovered === 0) {
         if (result.failed) {
-          terminalQualifier = 'Unavailable';
           if (status) status.textContent = 'Discovery unavailable';
         } else if (result.incomplete) {
-          terminalQualifier = 'Coverage limited';
           if (status) status.textContent = 'No nodes found · coverage incomplete';
         } else if (result.emptyConfirmed) {
-          terminalQualifier = 'No nodes found';
           if (status) status.textContent = 'No nodes found';
         } else {
-          terminalQualifier = 'Settled';
           if (status) status.textContent = 'No usable node data';
         }
         if (scrim) scrim.hidden = false;
       } else {
-        terminalQualifier = result.failed ? 'Inventory unavailable' : result.incomplete ? 'Coverage limited' : 'Settled';
         hideStartup();
       }
       if (activity) activity.hidden = true;
@@ -503,7 +576,7 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
     onArrangePolicy(callback) { onArrangePolicy = callback; },
     onArrangeApplied(callback) { onArrangeApplied = callback; },
     saveGroupLayout(commit, kind = 'group') {
-      if (!realMode || operation || layoutFrozen || doc.querySelector('dialog[open]')) return false;
+      if (!realMode || operation || layoutFrozen || lifetime.signal.aborted || root.querySelector('dialog[open]')) return false;
       void runLayout(commit, false, { commit, kind });
       return true;
     },
@@ -511,8 +584,39 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
       layoutFrozen = frozen;
       if (!frozen) return;
       clearSavingStatus();
+      clearTimedLayoutStatus();
       if (operation) operation.interrupted = true;
       else if (arrangeDialogGeneration !== undefined) closeArrange(false, false);
+    },
+    suspend() {
+      if (suspended || lifetime.signal.aborted) return;
+      suspended = true;
+      win.clearTimeout(deadlineTimer);
+      deadlineTimer = undefined;
+      summaryObserver?.disconnect();
+      showActivityTooltip(false);
+      shell.setLayoutFrozen(true);
+      // An interrupted write still owns the lock until it settles. Remove the
+      // modal from the top layer but leave its review state with that write.
+      if (operation && arrangeDialog?.open) arrangeDialog.close();
+    },
+    resume() {
+      if (!suspended || lifetime.signal.aborted) return;
+      suspended = false;
+      shell.setLayoutFrozen(false);
+      observeSummary();
+      activateStartup();
+    },
+    dispose() {
+      if (lifetime.signal.aborted) return;
+      shell.suspend();
+      lifetime.abort();
+      generation += 1;
+      invalidateLayoutUI();
+      listeners.clear();
+      releaseListeners.clear();
+      arrangePreflight = arrangeValidation = canOpenArrange = arrangeCommit = undefined;
+      onArrangePolicy = onArrangeApplied = () => {};
     },
     setRendererError() {
       if (!realMode) return;
@@ -522,7 +626,6 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
       invalidateLayoutUI();
       hideStartup();
       if (status) status.textContent = 'Canvas rendering is unavailable.';
-      terminalQualifier = 'Renderer unavailable';
       updateShortSummary();
     },
     retain() {
@@ -552,24 +655,21 @@ export function createTopologyStartupShell(doc: Document, win: Window, navigatio
     }
   };
   if (realMode) {
+    if (scrim) scrim.hidden = false;
+    if (status) status.textContent = 'Discovering nodes…';
+    if (progressBar) progressBar.hidden = false;
+    if (showNow) showNow.hidden = false;
+    if (activity) activity.hidden = true;
+    shell.setControls({});
     updateActivity();
     updateShortSummary();
   }
-  if (!realMode || root.dataset.topologyShellHidden === 'true') hideStartup();
+  if (!realMode) hideStartup();
   else {
-    root.dataset.topologyShellVisible = 'true';
-    if (showRequested) shell.release('show-now');
-    else {
-      const remaining = Math.max(0, previewDeadline - Date.now());
-      if (remaining === 0) shell.release('deadline');
-      else deadlineTimer = win.setTimeout(() => shell.release('deadline'), remaining);
-    }
+    if (standalone) doc.documentElement.dataset.topologyShellVisible = 'true';
+    if (suspended) shell.setLayoutFrozen(true);
+    else observeSummary();
+    activateStartup();
   }
   return shell;
-}
-
-if (typeof window !== 'undefined' && typeof document !== 'undefined') {
-  const env = (import.meta as ImportMeta & { env: { MODE: string; VITE_KONVA_PREVIEW_MS?: string } }).env;
-  window.topologyStartupShell ??= createTopologyStartupShell(document, window,
-    Number(document.documentElement.dataset.topologyNavigationStarted) || window.performance.timeOrigin, previewWaitMs(env.MODE, env.VITE_KONVA_PREVIEW_MS));
 }

@@ -4,7 +4,7 @@ export type WireVisibility = 'adaptive' | 'full' | 'selected' | 'hidden';
 export type NodeDetail = 'adaptive' | 'full';
 export type DetailBand = 'detailed' | 'intermediate' | 'overview' | 'network';
 export type LabelTreatment = 'text' | 'bar' | 'omit';
-export interface ViewPreferences { wireVisibility: WireVisibility; nodeDetail: NodeDetail }
+export interface ViewPreferences { wireVisibility: WireVisibility; nodeDetail: NodeDetail; fade?: boolean; snapToGuides?: boolean }
 
 const key = () => `nodel.konva.view.v1:${location.origin}${location.pathname}`;
 const validWire = (value: unknown): value is WireVisibility => value === 'adaptive' || value === 'full' || value === 'selected' || value === 'hidden';
@@ -17,7 +17,9 @@ export function readViewPreferences(storage: Pick<Storage, 'getItem'> | undefine
     const raw = storage?.getItem(key());
     if (!raw || raw.length > 512) return defaults();
     const value = JSON.parse(raw) as Record<string, unknown>;
-    return { wireVisibility: validWire(value.wireVisibility) ? value.wireVisibility : 'adaptive', nodeDetail: validDetail(value.nodeDetail) ? value.nodeDetail : 'adaptive' };
+    return { wireVisibility: validWire(value.wireVisibility) ? value.wireVisibility : 'adaptive', nodeDetail: validDetail(value.nodeDetail) ? value.nodeDetail : 'adaptive',
+      ...(typeof value.fade === 'boolean' ? { fade: value.fade } : {}),
+      ...(typeof value.snapToGuides === 'boolean' ? { snapToGuides: value.snapToGuides } : {}) };
   } catch { return defaults(); }
 }
 

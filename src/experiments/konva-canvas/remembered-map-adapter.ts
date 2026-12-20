@@ -40,9 +40,9 @@ interface ExistingLayoutReader {
 const counts: Record<RememberedTable, number> = {
   layout: limits.layoutCards + 1, cards: limits.observationCards, assignments: limits.assignments,
   routes: limits.routes, pendingRoutes: limits.routes, sizes: limits.sizes,
-  representations: limits.representations, pendingRepresentations: limits.representations
+  representations: limits.representations, pendingRepresentations: limits.representations, areas: limits.areas
 };
-const byteLimit = (table: RememberedTable) => table === 'layout' ? limits.layoutBytes : table === 'sizes' ? limits.sizeBytes :
+const byteLimit = (table: RememberedTable) => table === 'layout' ? limits.layoutBytes : table === 'sizes' ? limits.sizeBytes : table === 'areas' ? limits.areaBytes :
   table === 'routes' || table === 'pendingRoutes' ? limits.routeBytes :
     table === 'representations' || table === 'pendingRepresentations' ? limits.representationBytes : limits.observationBytes;
 const key = (scope: string, table: string, id = '') => [scope, table, id];

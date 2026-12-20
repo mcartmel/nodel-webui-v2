@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type Konva from 'konva';
 import { cardHeight, NODE_WIDTH, type FixtureNode } from '../src/experiments/konva-canvas/fixture';
 import { buildLocalGraph, prepareRemoteOwnerInspection } from '../src/experiments/konva-canvas/local-graph';
@@ -137,16 +137,258 @@ describe('live canvas session integration', () => {
     vi.unstubAllGlobals();
   });
 
+  const startupShell = () => ({ generation: 1, releaseReason: 'deadline', on: () => () => {}, update: () => {}, setControls: () => {},
+      setArrangePreflight: () => {}, setArrangeCommit: () => {}, setArrangePolicy: () => {},
+      onArrangePolicy: () => {}, onArrangeApplied: () => {} } as unknown as TopologyStartupShell);
+
   async function mount(graph: LocalGraph) {
     const { createLocalRenderer } = await import('../src/experiments/konva-canvas/main');
     const Konva = (await import('konva')).default;
-    const shell = { generation: 1, releaseReason: 'deadline', on: () => () => {}, update: () => {}, setControls: () => {},
-      setArrangePreflight: () => {}, setArrangeCommit: () => {}, setArrangePolicy: () => {},
-      onArrangePolicy: () => {}, onArrangeApplied: () => {} } as unknown as TopologyStartupShell;
+    const shell = startupShell();
     const view = await createLocalRenderer(shell);
     expect(view.renderer.mount(graph, () => {})).toBe(true);
     return { view, stage: Konva.stages.at(-1)!, advanceGeneration: () => { Object.assign(shell, { generation: shell.generation + 1 }); } };
   }
+
+  it('flushes pending edits to their original pathname when disposed after navigation', async () => {
+    const previous = key();
+    const destination = '/different-topology.html';
+    const next = sessionLayoutStorageKey(destination)!;
+    const sentinel = JSON.stringify({ version: 1, cards: [], camera: { cx: 70, cy: 80, scale: 0.4 } });
+    window.sessionStorage.setItem(next, sentinel);
+    writeLayout({ camera: { cx: 250, cy: 75, scale: 0.8 }, cards: [[idFor('First'), 40, 40, true]] });
+    const { view } = await mount(graphFor('First'));
+    resizeTo(900, 700);
+    click('zoom-in');
+    expect(layout().camera.scale).toBe(0.8);
+
+    window.history.replaceState(null, '', destination);
+    view.dispose();
+
+    expect(window.sessionStorage.getItem(next)).toBe(sentinel);
+    const saved = JSON.parse(window.sessionStorage.getItem(previous)!) as Layout;
+    expect(saved.camera.scale).toBeCloseTo(0.92);
+    expect(saved.cards).toContainEqual([idFor('First'), 40, 40, true]);
+  });
+
+  it('does not read a replacement pathname at first mount or write view preferences there', async () => {
+    const { createCanvasRenderer } = await import('../src/experiments/konva-canvas/main');
+    const root = document.querySelector<HTMLElement>('#diagram')!;
+    root.insertAdjacentHTML('beforeend', `<fieldset data-wire-visibility>
+      <input type="radio" name="vis" data-wire-visibility-choice value="all">
+      <input type="radio" name="vis" data-wire-visibility-choice value="hidden">
+    </fieldset>`);
+    const renderer = createCanvasRenderer(root, { localMode: true });
+    writeLayout({ camera: { cx: 250, cy: 75, scale: 0.8 }, cards: [[idFor('First'), 40, 40, true]] });
+    const destination = '/different-topology.html';
+    const preferenceKey = `nodel.konva.view.v1:${window.location.origin}${destination}`;
+    const sentinel = '{"wireVisibility":"selected","nodeDetail":"full"}';
+    try {
+      window.history.replaceState(null, '', destination);
+      window.localStorage.setItem(preferenceKey, sentinel);
+      writeLayout({ camera: { cx: -500, cy: 400, scale: 1.1 }, cards: [[idFor('First'), -2, -3, true]] });
+      const view = await renderer.createLocalRenderer(startupShell());
+      expect(view.backup.snapshot().layout.camera?.scale).toBe(0.8);
+      expect(view.renderer.mount(graphFor('First'), () => {})).toBe(true);
+      resizeTo(900, 700);
+      expect(view.backup.snapshot().layout.camera?.scale).toBe(0.8);
+      const all = root.querySelector<HTMLInputElement>('[value="all"]')!;
+      const hidden = root.querySelector<HTMLInputElement>('[value="hidden"]')!;
+      expect(all.checked).toBe(true);
+      hidden.checked = true;
+      hidden.dispatchEvent(new Event('change', { bubbles: true }));
+      expect(window.localStorage.getItem(preferenceKey)).toBe(sentinel);
+    } finally {
+      renderer.dispose();
+      window.localStorage.removeItem(preferenceKey);
+    }
+  });
+
+  it('mounts and removes only its own saved-map controls across remount', async () => {
+    const [{ createCanvasRenderer }, { RememberedViewState }, { RememberedScanEvidence }] = await Promise.all([
+      import('../src/experiments/konva-canvas/main'), import('../src/experiments/konva-canvas/remembered-view-state'),
+      import('../src/experiments/konva-canvas/remembered-map-evidence')
+    ]);
+    document.body.innerHTML = `<header class="experiment-header" id="unrelated"></header>
+      <main><header class="experiment-header"></header><div id="diagram"></div>
+      <section data-topology-info></section><section data-device-map hidden><div data-clear-slot></div></section></main>`;
+    const root = document.querySelector('main')!;
+    for (let mount = 0; mount < 2; mount++) {
+      const renderer = createCanvasRenderer(root, { localMode: true });
+      try {
+        renderer.createRememberedLocalRenderer(startupShell(), new RememberedViewState(), new RememberedScanEvidence(), () => []);
+        expect(root.querySelectorAll('.experiment-header .canvas-saved-map-controls')).toHaveLength(1);
+        expect(document.querySelector('#unrelated')!.childElementCount).toBe(0);
+        expect(root.querySelector('[data-topology-info]')!.childElementCount).toBe(2);
+        expect(root.querySelector('[data-clear-slot]')!.childElementCount).toBe(1);
+        expect(root.querySelector('[data-device-map]')!.hasAttribute('hidden')).toBe(false);
+      } finally { renderer.dispose(); }
+      expect(root.querySelector('.canvas-saved-map-controls, [data-remembered-confirmation]')).toBeNull();
+      expect(root.querySelector('[data-topology-info]')!.childElementCount).toBe(0);
+      expect(root.querySelector('[data-clear-slot]')!.childElementCount).toBe(0);
+      expect(root.querySelector('[data-device-map]')!.hasAttribute('hidden')).toBe(true);
+    }
+  });
+
+  async function mountBeforeRead(hosted: boolean) {
+    const [{ createCanvasRenderer }, { RememberedViewState }, { RememberedScanEvidence }, { createMemoryRememberedAdapter }] = await Promise.all([
+      import('../src/experiments/konva-canvas/main'), import('../src/experiments/konva-canvas/remembered-view-state'),
+      import('../src/experiments/konva-canvas/remembered-map-evidence'), import('../src/experiments/konva-canvas/remembered-map-adapter')
+    ]);
+    const Konva = (await import('konva')).default;
+    const adapter = createMemoryRememberedAdapter();
+    const read = adapter.read;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    vi.spyOn(adapter, 'read').mockImplementationOnce(async (...args) => { await gate; return read(...args); });
+    const write = vi.spyOn(adapter, 'write');
+    const state = new RememberedViewState();
+    const reading = state.read(new AbortController().signal, adapter);
+    const root = document.querySelector<HTMLElement>('#diagram')!;
+    const renderer = createCanvasRenderer(root, { localMode: true, hosted });
+    onTestFinished(() => { renderer.dispose(); release(); });
+    const shell = startupShell();
+    let saving: ReturnType<Parameters<TopologyStartupShell['saveGroupLayout']>[0]> | undefined;
+    shell.saveGroupLayout = commit => { saving = commit(false); return true; };
+    const view = renderer.createRememberedLocalRenderer(shell, state, new RememberedScanEvidence(), () => []);
+    expect(view.renderer.mountLive(graphFor('First'), () => {})).toBe(true);
+    resizeTo(900, 700);
+    view.painted();
+    expect(state.loading).toBe(true);
+    const stage = Konva.stages.at(-1)!;
+    const finishRead = async () => { release(); await reading; };
+    const remount = async () => {
+      const replacement = new RememberedViewState();
+      const next = createCanvasRenderer(root, { localMode: true, hosted });
+      onTestFinished(() => next.dispose());
+      await replacement.read(new AbortController().signal, adapter);
+      const nextView = next.createRememberedLocalRenderer(startupShell(), replacement, new RememberedScanEvidence(), () => []);
+      expect(nextView.renderer.mountLive(graphFor('First'), () => {})).toBe(true);
+      return Konva.stages.at(-1)!;
+    };
+    const card = stage.findOne('.topology-card')!;
+    const origin = card.position();
+    const destination = { x: origin.x + 93, y: origin.y + 47 };
+    const move = () => {
+      card.fire('dragstart', { target: card });
+      card.position(destination);
+      card.fire('dragend', { target: card });
+      return saving;
+    };
+    return { root, renderer, stage, state, write, finishRead, remount, card, origin, destination, move };
+  }
+
+  it('keeps hosted inspection available while blocking moves during readback', async () => {
+    const { root, renderer, stage, write, finishRead, move, state } = await mountBeforeRead(true);
+    const before = state.snapshot();
+    expect(move()).toBeUndefined();
+    expect(state.snapshot()).toEqual(before);
+    expect(root.querySelector('.canvas-saved-map-controls')?.textContent).toContain('Layout edits are paused');
+    stage.container().focus();
+    const key = new KeyboardEvent('keydown', { key: 'p', bubbles: true, cancelable: true });
+    stage.container().dispatchEvent(key);
+    expect(key.defaultPrevented).toBe(true);
+    expect(root.querySelector('#topology-binding-chooser:not([hidden])')?.textContent).toContain('First');
+    renderer.suspend();
+    renderer.dispose();
+    await finishRead();
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('commits an ordinary hosted move before publishing and restores it on same-document remount before debounce', async () => {
+    const { renderer, card, move, origin, destination, write, finishRead, remount } = await mountBeforeRead(true);
+    await finishRead();
+    const saving = move();
+    expect(card.position()).toEqual(origin);
+    expect(await saving).toMatchObject({ status: 'committed' });
+    expect(card.position()).toEqual(destination);
+    expect(write).toHaveBeenCalledTimes(1);
+    renderer.suspend();
+    renderer.dispose();
+    expect((await remount()).findOne('.topology-card')!.position()).toEqual(destination);
+  });
+
+  it('does not publish or carry a hosted move across disposal before its commit', async () => {
+    const { renderer, move, origin, write, finishRead, remount } = await mountBeforeRead(true);
+    await finishRead();
+    const saving = move();
+    renderer.suspend();
+    renderer.dispose();
+    expect(await saving).toMatchObject({ status: 'obsolete' });
+    expect(write).not.toHaveBeenCalled();
+    expect((await remount()).findOne('.topology-card')!.position()).toEqual(origin);
+  });
+
+  it('keeps ordinary standalone moves staged rather than waiting for a durable commit', async () => {
+    const { card, destination, move, finishRead, write } = await mountBeforeRead(false);
+    await finishRead();
+    expect(await move()).toMatchObject({ status: 'staged' });
+    expect(card.position()).toEqual(destination);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('still lets a retained standalone view zoom before readback', async () => {
+    const { stage, state, finishRead } = await mountBeforeRead(false);
+    const before = stage.scaleX();
+    click('zoom-in');
+    expect(stage.scaleX()).toBeCloseTo(before * 1.15);
+    await finishRead();
+    expect(state.camera?.scale).toBe(stage.scaleX());
+  });
+
+  it('persists the settled standalone camera on hide and keeps later edits paused until BFCache restore', async () => {
+    const [{ createRememberedLocalRenderer }, { RememberedViewState }, { RememberedScanEvidence },
+      { createMemoryRememberedAdapter }, { RememberedMapStore }, { rememberedMapScope }] = await Promise.all([
+      import('../src/experiments/konva-canvas/main'), import('../src/experiments/konva-canvas/remembered-view-state'),
+      import('../src/experiments/konva-canvas/remembered-map-evidence'), import('../src/experiments/konva-canvas/remembered-map-adapter'),
+      import('../src/experiments/konva-canvas/remembered-map-store'), import('../src/experiments/konva-canvas/remembered-map-model')
+    ]);
+    const state = new RememberedViewState();
+    const adapter = createMemoryRememberedAdapter();
+    const reader = new RememberedMapStore(rememberedMapScope(window.location.pathname), adapter);
+    await state.read(new AbortController().signal, adapter);
+    createRememberedLocalRenderer(startupShell(), state, new RememberedScanEvidence(), () => []);
+    const camera = { cx: 23, cy: 41, scale: 0.8 };
+    const later = { ...camera, cx: 81 };
+    state.setCamera(camera, true);
+    state.operatorSettled();
+    expect((await reader.read()).revision).toBe(0);
+
+    hide();
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    expect(state.canImport).toBe(false);
+    state.setCamera(later, true);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(await reader.read()).toMatchObject({ revision: 1, layout: { camera } });
+
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(await reader.read()).toMatchObject({ revision: 2, layout: { camera: later } });
+  });
+
+  it('requests a standalone remembered flush before pause, once per BFCache suspension', async () => {
+    const [{ createRememberedLocalRenderer }, { RememberedViewState }, { RememberedScanEvidence }] = await Promise.all([
+      import('../src/experiments/konva-canvas/main'), import('../src/experiments/konva-canvas/remembered-view-state'),
+      import('../src/experiments/konva-canvas/remembered-map-evidence')
+    ]);
+    const state = new RememberedViewState();
+    const effects: string[] = [];
+    vi.spyOn(state, 'flush').mockImplementation(() => { effects.push('flush requested'); });
+    vi.spyOn(state, 'setFrozen').mockImplementation(frozen => { effects.push(frozen ? 'paused' : 'resumed'); });
+    createRememberedLocalRenderer(startupShell(), state, new RememberedScanEvidence(), () => []);
+    effects.length = 0;
+
+    hide();
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    expect(effects).toEqual(['flush requested', 'paused']);
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    expect(effects).toEqual(['flush requested', 'paused', 'resumed']);
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false }));
+    expect(effects).toEqual(['flush requested', 'paused', 'resumed', 'flush requested', 'paused']);
+  });
 
   it('keeps the prior snapshot during a zero-size flush, then applies an early zoom and saves the first placements', async () => {
     const initial = { camera: { cx: 250, cy: 75, scale: 0.8 }, cards: [[idFor('First'), 40, 40, false]] as Layout['cards'] };

@@ -54,7 +54,7 @@ test.beforeAll(async () => {
 test.afterAll(async () => { await Promise.all([vite.close(), new Promise<void>(resolve => http.close(() => resolve()))]); });
 
 async function install(page: Page) {
-  await page.goto(`${origin}/topology-canvas.html?nodes=0`);
+  await page.goto(`${origin}/topology-canvas.html?source=synthetic&nodes=0`);
   await installStore(page);
 }
 
@@ -788,7 +788,7 @@ test('remembered-map quantitative §6 performance matrix (1366x768)', async ({ b
       }
       await page.unrouteAll();
       // Terminate the page's writer epoch before replacing the next dataset.
-      await page.goto(`${origin}/topology-canvas.html?nodes=0`);
+      await page.goto(`${origin}/topology-canvas.html?source=synthetic&nodes=0`);
     }
     if (!profile || profile === 'warm') {
       await installStore(page);

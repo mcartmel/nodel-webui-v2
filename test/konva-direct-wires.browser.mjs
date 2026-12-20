@@ -1,7 +1,7 @@
 // Run with `node test/konva-direct-wires.browser.mjs`; synthetic standalone canvas only.
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-return -- browser-only fixture imports and Konva globals are injected at runtime */
 import assert from 'node:assert/strict';
-import { chromium } from '@playwright/test';
+import { chromium, expect } from '@playwright/test';
 import { createServer } from 'vite';
 
 const server = await createServer({ configFile: 'vite.konva.config.ts', server: { host: '127.0.0.1', port: 0, hmr: false, open: false } });
@@ -42,7 +42,7 @@ try {
   });
 
   // No router parameter: exercise the ordinary, non-schematic default page.
-  await page.goto(`${origin}/topology-canvas.html`);
+  await page.goto(`${origin}/topology-canvas.html?source=synthetic`);
   await page.evaluate(async () => {
     const { fixtureNodes, fixtureEdges } = await import('/src/experiments/konva-canvas/fixture.ts');
     const card = (id, x, y) => ({ id, name: id, x, y, width: 150, ports: [
@@ -57,6 +57,9 @@ try {
     fixtureEdges.splice(0, Infinity, link('direct-ab', 'direct-a', 'direct-b'),
       link('direct-cd', 'direct-c', 'direct-d'), link('duplicate-cd', 'direct-c', 'direct-d'),
       link('backwards', 'right-source', 'left-target'), link('diagonal', 'lower', 'upper'));
+    // The fixture bypasses preview-entry, including its normal toolbar setup.
+    const { bindCanvasToolbar } = await import('/src/experiments/konva-canvas/canvas-toolbar.ts');
+    bindCanvasToolbar(document.querySelector('.experiment-shell'));
     const { mountSynthetic } = await import('/src/experiments/konva-canvas/main.ts');
     if (!mountSynthetic()) throw new Error('Standalone direct-wire fixture did not mount');
   });
@@ -82,6 +85,7 @@ try {
   const view = page.getByRole('button', { name: 'View', exact: true });
   for (const [value, label] of [['straight', 'Straight'], ['curved', 'Curved'], ['soft', 'Soft directional']]) {
     await view.click();
+    if (value === 'soft') await page.getByRole('button', { name: 'More styles' }).click();
     const choice = page.locator(`[data-direct-style][value="${value}"]`);
     await choice.check();
     await page.keyboard.press('Escape');
@@ -152,7 +156,7 @@ try {
   }, undefined, { timeout: 2500 }).then(handle => handle.jsonValue());
   assert.ok(wirePoint, 'direct wire has a pickable hit target');
   await page.mouse.click(wirePoint.x, wirePoint.y);
-  const inspector = page.getByRole('dialog', { name: /Connection details/i });
+  const inspector = page.locator('#topology-binding-chooser');
   await inspector.waitFor({ state: 'visible' });
   assert.equal(await opacity(), baseline * 0.25);
   await page.waitForFunction(() => {
@@ -164,16 +168,24 @@ try {
     return layer.isVisible() && layer.zIndex() > stage.findOne('.cards').zIndex() &&
       stage.getIntersection(point)?.findAncestor('.topology-card')?.id() === 'between' && pixels.some((v, i) => i % 4 === 3 && v);
   }, undefined, { timeout: 2500 });
-  const navigate = async () => {
-    await page.locator('.canvas-stage').focus();
-    await page.keyboard.press('ArrowRight');
-    await page.waitForFunction(() => {
-      const canvas = window.Konva.stages[0].findOne('.trace-ink').getNativeCanvasElement();
-      return !canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data.some((v, i) => i % 4 === 3 && v);
-    }, undefined, { timeout: 2500 });
-    assert.equal(await opacity(), baseline);
-  };
-  await navigate();
+  const canvas = page.locator('.canvas-stage');
+  const subject = inspector.locator('.canvas-binding-node-name');
+  const hasTrace = () => page.evaluate(() => {
+    const ink = window.Konva.stages[0].findOne('.trace-ink').getNativeCanvasElement();
+    return new Uint32Array(ink.getContext('2d').getImageData(0, 0, ink.width, ink.height).data.buffer).some(Boolean);
+  });
+  await canvas.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(canvas).toHaveAttribute('aria-label', /^direct-b\./);
+  await expect(subject).toHaveText('direct-a');
+  await expect(inspector.getByRole('heading', { name: 'Binding details', exact: true })).toBeVisible();
+  await expect.poll(hasTrace).toBe(true);
+  assert.equal(await opacity(), baseline * 0.25);
+  await page.keyboard.press('p');
+  await expect(subject).toHaveText('direct-b');
+  await expect(inspector.getByRole('heading', { name: 'Bindings', exact: true })).toBeVisible();
+  await expect.poll(hasTrace).toBe(false);
+  assert.equal(await opacity(), baseline);
   await page.keyboard.press('Escape');
   await inspector.waitFor({ state: 'hidden', timeout: 2500 });
   const y = await page.evaluate(() => window.captureDirectPath('direct-cd')[0][2]);
@@ -182,8 +194,16 @@ try {
   const chooser = page.locator('#topology-binding-chooser');
   await chooser.waitFor({ state: 'visible', timeout: 2500 });
   assert.equal(await opacity(), baseline * 0.25);
-  await navigate();
-  await chooser.waitFor({ state: 'hidden', timeout: 2500 });
+  await page.keyboard.press('ArrowRight');
+  await expect(canvas).toHaveAttribute('aria-label', /^between\./);
+  await expect(chooser.getByRole('heading', { name: 'Choose binding', exact: true })).toBeVisible();
+  await expect.poll(hasTrace).toBe(true);
+  await page.keyboard.press('p');
+  await expect(subject).toHaveText('between');
+  await expect(inspector.getByRole('heading', { name: 'Bindings', exact: true })).toBeVisible();
+  await expect.poll(hasTrace).toBe(false);
+  assert.equal(await opacity(), baseline);
+  await page.keyboard.press('Escape');
 
   // The new marquee must not inherit A's neighbourhood opacity. Sample the
   // same span below under both selections rather than relying on a theme.

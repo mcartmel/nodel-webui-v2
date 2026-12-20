@@ -3,6 +3,7 @@ import { decodeRouteAssignmentKey, decodeRepresentationKey, rememberedExtraTable
   type RememberedLayoutDelta, type RememberedRoutePreference, type PendingRoutePreference, type RememberedSize, type RememberedRepresentation, type PendingRepresentation } from './remembered-map-model';
 import { snapshotRememberedDelta, type RememberedCommit, type RememberedDelta, type RememberedForgetPermit, type RememberedMapStore } from './remembered-map-store';
 import type { SessionCamera, SessionCardPosition } from './session-layout';
+import type { LayoutArea } from './layout-area';
 
 interface Pending {
   positions: Map<string, SessionCardPosition | null>;
@@ -14,10 +15,11 @@ interface Pending {
   sizes: Map<string, RememberedSize | null>;
   representations: Map<string, RememberedRepresentation | null>;
   pendingRepresentations: Map<string, PendingRepresentation | null>;
+  areas: Map<string, LayoutArea | null>;
   saving?: Promise<void>;
 }
 const empty = (): Pending => ({ positions: new Map(), camera: undefined, cards: new Map(), assignments: new Map(),
-  routes: new Map(), pendingRoutes: new Map(), sizes: new Map(), representations: new Map(), pendingRepresentations: new Map() });
+  routes: new Map(), pendingRoutes: new Map(), sizes: new Map(), representations: new Map(), pendingRepresentations: new Map(), areas: new Map() });
 const hasLayout = (p: Pending) => !!(p.positions.size || p.camera !== undefined || rememberedExtraTables.some(table => p[table].size));
 const hasHistory = (p: Pending) => p.cards.size > 0 || p.assignments.size > 0;
 
@@ -109,18 +111,24 @@ export class RememberedMapWriter {
   }
 
   /** Wait for in-flight work and drain the pending batch at invocation, including when
-   * another flush starts that same batch. Does not chase later batches or retry a failure. */
-  async flush(): Promise<void> {
+   * another flush starts that same batch. Does not chase later batches or retry a failure.
+   * A standalone freeze may let just the detached batch finish while its mount is current. */
+  async flush(freezeOwner?: () => boolean): Promise<void> {
     this.stopTimers();
     const target = this.pending;
     // Only a save goes in running: exclusive operations wait for saves, never for
     // public flush callers (which may themselves be waiting on this barrier).
-    while (target === this.pending && (this.barrier || this.running)) await (this.barrier ?? this.running);
+    // On hide, seal the queue synchronously even behind a save. Still wait for
+    // barriers to remove superseded edits before a batch can be detached.
+    while (target === this.pending && (this.barrier || (this.running && !freezeOwner))) await (this.barrier ?? this.running);
     if (target !== this.pending) return target.saving;
-    if (!this.canWrite()) return;
+    const previous = this.running;
+    if (!this.canWrite(!!previous)) return;
     this.stopTimers();
-    this.pending = empty();
-    const saving = Promise.resolve().then(() => this.save(target)).finally(() => {
+    const next = this.pending = empty();
+    const guard = this.guard(freezeOwner);
+    const saving = Promise.resolve(previous).then(() => this.save(target, next, guard)).finally(() => {
+      if (this.running !== saving) return;
       this.running = undefined;
       this.schedule();
     });
@@ -193,6 +201,8 @@ export class RememberedMapWriter {
     let layout: RememberedLayoutDelta;
     try { layout = snapshotRememberedDelta(delta); }
     catch { return Promise.resolve({ status: 'failed', warning: { section: 'layout', code: 'invalid' } }); }
+    const replacesSceneLayout = layout.positions?.size || layout.camera !== undefined ||
+      rememberedExtraTables.some(table => table !== 'areas' && layout[table]?.size);
     return this.exclusive('import', async () => {
       // A stale preview within this writer is not a cross-tab conflict. User can preview again.
       if (expected !== this.current || !check()) return { status: 'obsolete' };
@@ -201,7 +211,7 @@ export class RememberedMapWriter {
       const result = await this.withFlight({ ...guard, check: () => guard.check() && check() }, staged,
         active => this.store.mergeLayoutDelta(expected, layout, active, staged));
       if (result.status === 'committed') {
-        this.source.invalidate();
+        if (result.revision !== expected && replacesSceneLayout) this.source.invalidate();
         this.report(result, 'import', this.ackLayout(staged));
       }
       return result;
@@ -242,11 +252,12 @@ export class RememberedMapWriter {
   }
 
   private captureLayout(batch = this.pending) {
-    const { positions, camera, routes, pendingRoutes, sizes, representations, pendingRepresentations } = batch;
+    const { positions, camera, routes, pendingRoutes, sizes, representations, pendingRepresentations, areas } = batch;
     return { positions: new Map(positions), ...(camera === undefined ? {} : { camera }),
       ...(routes.size ? { routes: new Map(routes) } : {}), ...(pendingRoutes.size ? { pendingRoutes: new Map(pendingRoutes) } : {}),
       ...(sizes.size ? { sizes: new Map(sizes) } : {}), ...(representations.size ? { representations: new Map(representations) } : {}),
-      ...(pendingRepresentations.size ? { pendingRepresentations: new Map(pendingRepresentations) } : {}) };
+      ...(pendingRepresentations.size ? { pendingRepresentations: new Map(pendingRepresentations) } : {}),
+      ...(areas.size ? { areas: new Map(areas) } : {}) };
   }
 
   private ackLayout(saved: ReturnType<RememberedMapWriter['captureLayout']>) {
@@ -261,12 +272,14 @@ export class RememberedMapWriter {
     const sizes = ack(this.pending.sizes, saved.sizes);
     const representations = ack(this.pending.representations, saved.representations);
     const pendingRepresentations = ack(this.pending.pendingRepresentations, saved.pendingRepresentations);
+    const areas = ack(this.pending.areas, saved.areas);
     const camera = this.pending.camera === saved.camera ? saved.camera : undefined;
     if (camera !== undefined) this.pending.camera = undefined;
     this.layoutFailed = false;
     return { positions, ...(camera === undefined ? {} : { camera }), ...(routes.size ? { routes } : {}),
       ...(pendingRoutes.size ? { pendingRoutes } : {}), ...(sizes.size ? { sizes } : {}),
-      ...(representations.size ? { representations } : {}), ...(pendingRepresentations.size ? { pendingRepresentations } : {}) };
+      ...(representations.size ? { representations } : {}), ...(pendingRepresentations.size ? { pendingRepresentations } : {}),
+      ...(areas.size ? { areas } : {}) };
   }
 
   private async withFlight<G extends RememberedGuard>(guard: G, consumed: RememberedLayoutDelta,
@@ -278,9 +291,11 @@ export class RememberedMapWriter {
     finally { this.onFlight?.(undefined); }
   }
 
-  private guard(): RememberedGuard {
+  private guard(freezeOwner?: () => boolean): RememberedGuard {
     const { signal } = this.lifetime;
-    return { signal, check: () => !signal.aborted && !this.gesture && !this.paused };
+    const epoch = this.source.capture();
+    return { signal, check: () => !signal.aborted && !this.gesture && this.source.isCurrent(epoch) &&
+      (freezeOwner ? freezeOwner() : !this.paused) };
   }
 
   private async exclusive(kind: BarrierKind, operation: () => Promise<RememberedCommit>, reportedByOperation = false): Promise<RememberedCommit> {
@@ -298,11 +313,12 @@ export class RememberedMapWriter {
     } finally { this.barrier = undefined; release(); this.schedule(); }
   }
 
-  private async save(batch: Pending): Promise<void> {
+  private async save(batch: Pending, next: Pending, guard: RememberedGuard): Promise<void> {
+    if (this.halted || this.lifetime.signal.aborted) return;
     // Layout persists first and independently, so a history limit/corruption cannot drop pins.
     if (!this.layoutFailed && hasLayout(batch)) {
       const delta = this.captureLayout(batch);
-      const result = await this.withFlight(this.guard(), delta, guard => this.store.commit(this.current, delta, guard));
+      const result = await this.withFlight(guard, delta, active => this.store.commit(this.current, delta, active));
       this.layoutFailed = result.status === 'failed';
       this.report(result, 'layout', result.status === 'committed' ? delta : undefined);
       if (result.status === 'committed') {
@@ -310,20 +326,18 @@ export class RememberedMapWriter {
         for (const table of rememberedExtraTables) batch[table].clear();
       }
     }
-    if (!this.historyFailed && !this.halted && !this.paused && !this.gesture && !this.lifetime.signal.aborted && hasHistory(batch)) {
-      const result = await this.withFlight(this.guard(), {}, guard => this.store.commit(this.current, { cards: batch.cards, assignments: batch.assignments }, guard));
+    if (!this.historyFailed && !this.halted && hasHistory(batch) && guard.check()) {
+      const result = await this.withFlight(guard, {}, active => this.store.commit(this.current, { cards: batch.cards, assignments: batch.assignments }, active));
       this.historyFailed = result.status === 'failed';
       this.report(result, 'history');
       if (result.status === 'committed') { batch.cards.clear(); batch.assignments.clear(); }
     }
     if (this.lifetime.signal.aborted) return;
-    // On retry, newer staged values win over the failed batch for the same identity.
-    for (const [key, value] of batch.positions) if (!this.pending.positions.has(key)) this.pending.positions.set(key, value);
-    if (this.pending.camera === undefined) this.pending.camera = batch.camera;
-    for (const [key, value] of batch.cards) if (!this.pending.cards.has(key)) this.pending.cards.set(key, value);
-    for (const [key, value] of batch.assignments) if (!this.pending.assignments.has(key)) this.pending.assignments.set(key, value);
-    for (const table of rememberedExtraTables) {
-      for (const [key, value] of batch[table]) if (!this.pending[table].has(key)) (this.pending[table] as Map<string, typeof value>).set(key, value);
+    // An obsolete save hands its rows to its immediate successor (possibly the
+    // sealed hide batch), never past a newer edit for the same identity.
+    if (next.camera === undefined) next.camera = batch.camera;
+    for (const table of ['positions', 'cards', 'assignments', ...rememberedExtraTables] as const) {
+      for (const [key, value] of batch[table]) if (!next[table].has(key)) (next[table] as Map<string, typeof value>).set(key, value);
     }
   }
 
@@ -335,9 +349,9 @@ export class RememberedMapWriter {
     }
   }
 
-  private canWrite(): boolean {
+  private canWrite(awaitingPrevious = false): boolean {
     return !this.lifetime.signal.aborted && !this.halted && !this.cleared && !this.gesture && !this.paused && !this.barrier &&
-      ((!this.layoutFailed && hasLayout(this.pending)) || (!this.historyFailed && hasHistory(this.pending)));
+      (awaitingPrevious || (!this.layoutFailed && hasLayout(this.pending)) || (!this.historyFailed && hasHistory(this.pending)));
   }
 
   private schedule(): void {

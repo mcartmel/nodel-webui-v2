@@ -1,0 +1,28 @@
+.canvas-control-icon { display: block; width: 1em; height: 1em; flex: none; }
+
+.canvas-control-tooltip {
+  position: fixed;
+  z-index: 10000;
+  max-width: min(240px, calc(100vw - 16px));
+  padding: 6px 9px;
+  border: 1px solid rgb(var(--nodel-border, 128 128 128));
+  border-radius: 6px;
+  background: rgb(var(--nodel-surface, 32 32 32));
+  color: rgb(var(--nodel-fg, 255 255 255));
+  box-shadow: 0 3px 10px rgb(0 0 0 / 0.2);
+  font: 500 12px/1.35 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
+@media (forced-colors: active) {
+  .view-controls .selection-controls button[data-canvas-tool][aria-pressed="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+    box-shadow: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .canvas-control-tooltip { scroll-behavior: auto; }
+}

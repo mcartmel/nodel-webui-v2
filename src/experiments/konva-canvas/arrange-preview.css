@@ -1,0 +1,180 @@
+.experiment-shell dialog[data-topology-arrange-dialog][open] {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  inline-size: min(95vw, 36rem);
+  max-block-size: calc(100dvh - 1rem);
+  overflow: hidden;
+}
+
+.experiment-shell dialog[data-topology-arrange-dialog][data-arrange-pending] {
+  opacity: 0;
+}
+
+.experiment-shell dialog[data-topology-arrange-dialog][data-arrange-pending]::backdrop {
+  background-color: transparent;
+}
+
+.experiment-shell dialog[data-topology-arrange-dialog] form {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-block-size: 0;
+  max-block-size: calc(100dvh - 4.5rem);
+  overflow: hidden;
+}
+
+.experiment-shell dialog[data-topology-arrange-dialog] h2 {
+  margin-block: 0 0.25rem;
+}
+
+.experiment-shell dialog[data-topology-arrange-dialog] #topology-arrange-description {
+  margin-block: 0 0.5rem;
+}
+
+[data-arrange-review] {
+  display: grid;
+  flex: 1 1 auto;
+  gap: 0.5rem;
+  min-block-size: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+[data-arrange-review][hidden],
+.arrange-miniatures[hidden] {
+  display: none;
+}
+
+[data-arrange-review] > label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  color: rgb(var(--nodel-muted));
+  font-size: 0.8125rem;
+}
+
+[data-arrange-review] select {
+  min-block-size: 2.25rem;
+  color: rgb(var(--nodel-fg));
+}
+
+.arrange-miniatures {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem;
+}
+
+.arrange-miniatures figure {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0.45rem;
+  border: 1px solid rgb(var(--nodel-border));
+  border-radius: var(--nodel-radius-card);
+  background: rgb(var(--nodel-surface-raised));
+}
+
+.arrange-miniatures figcaption {
+  overflow: hidden;
+  color: rgb(var(--nodel-fg));
+  font-size: 0.8125rem;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.arrange-miniatures canvas {
+  display: block;
+  inline-size: 100%;
+  block-size: auto;
+  margin-block-start: 0.3rem;
+  border: 1px solid rgb(var(--nodel-border));
+  border-radius: 0.25rem;
+  background: rgb(var(--nodel-surface));
+  color: rgb(var(--nodel-fg));
+}
+
+.arrange-stats {
+  display: grid;
+  grid-template-columns: max-content minmax(1.5rem, 1fr) max-content minmax(1.5rem, 1fr) max-content minmax(1.5rem, 1fr);
+  gap: 0.3rem 0.45rem;
+  margin: 0;
+  padding-block: 0.45rem;
+  border-block: 1px solid rgb(var(--nodel-border));
+  color: rgb(var(--nodel-muted));
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.arrange-stats dt,
+.arrange-stats dd {
+  min-inline-size: 0;
+  margin: 0;
+}
+
+.arrange-count-label {
+  font-weight: 550;
+}
+
+.arrange-count-value {
+  color: rgb(var(--nodel-fg));
+  text-align: end;
+}
+
+.arrange-comparison-label {
+  grid-column: 1;
+}
+
+.arrange-comparison-value {
+  grid-column: 2 / -1;
+  color: rgb(var(--nodel-fg));
+  text-align: end;
+  overflow-wrap: anywhere;
+}
+
+.experiment-shell dialog[data-topology-arrange-dialog] .dialog-actions {
+  position: sticky;
+  z-index: 1;
+  bottom: 0;
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-block-start: 0.5rem;
+  padding-block-start: 0.5rem;
+  border-block-start: 1px solid rgb(var(--nodel-border));
+  background: rgb(var(--nodel-surface));
+}
+
+.experiment-shell dialog[data-topology-arrange-dialog] .dialog-actions .nodel-button {
+  min-block-size: 2.5rem;
+  white-space: nowrap;
+}
+
+@media (max-width: 28rem) {
+  .experiment-shell dialog[data-topology-arrange-dialog][open] {
+    inline-size: calc(100vw - 1rem);
+    max-block-size: calc(100dvh - 1rem);
+    padding: 0.75rem;
+  }
+
+  .experiment-shell dialog[data-topology-arrange-dialog] form {
+    max-block-size: calc(100dvh - 3.5rem);
+  }
+
+  .arrange-miniatures {
+    gap: 0.35rem;
+  }
+
+  .arrange-miniatures figure {
+    padding: 0.3rem;
+  }
+
+  .arrange-stats {
+    grid-template-columns: max-content minmax(1rem, 1fr) max-content minmax(1rem, 1fr) max-content minmax(1rem, 1fr);
+    gap: 0.25rem 0.35rem;
+    font-size: 0.75rem;
+  }
+}

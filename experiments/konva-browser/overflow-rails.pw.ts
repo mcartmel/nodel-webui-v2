@@ -154,7 +154,7 @@ test('real topology overflow rails share measured bands, hit targets, and page b
   await page.getByRole('button', { name: 'Close' }).click();
   await clickCanvasTarget(page, above.aliasTarget);
   await expect(page.locator('#topology-binding-chooser')).toBeVisible();
-  await expect(page.locator('#topology-binding-count')).toContainText('right overflow above · remote aliases');
+  await expect(page.locator('#topology-binding-chooser .canvas-binding-count')).toContainText('right overflow above · remote aliases');
   await page.getByRole('button', { name: 'Close' }).click();
 
   // The inverse physical page click returns to the first window and removes
@@ -170,6 +170,9 @@ test('real topology overflow rails share measured bands, hit targets, and page b
     await page.keyboard.press('p');
     const inspector = page.locator('#topology-binding-chooser');
     const auto = inspector.getByRole('button', { name: 'Auto', exact: true });
+    const size = inspector.getByRole('button', { name: 'Card size' });
+    await inspector.getByRole('button', { name: 'Node menu' }).click();
+    await size.click();
     const fitAll = inspector.getByRole('button', { name: 'Fit all ports' });
     await expect(auto).toHaveAttribute('aria-pressed', 'true');
     await fitAll.press('Enter');
@@ -221,7 +224,7 @@ test('real topology overflow rails share measured bands, hit targets, and page b
     const smaller = await lowerRight();
     expect(smaller.countListening).toBe(false);
     await clickCanvasTarget(page, smaller.countTarget);
-    await expect(page.locator('#topology-binding-chooser')).not.toContainText('Choose an exact binding');
+    await expect(page.locator('#topology-binding-chooser')).toBeHidden();
   }
 });
 
@@ -232,7 +235,7 @@ test('synthetic topology remains compact and network-silent with the shared rail
     if (url.pathname.startsWith('/REST') || url.pathname.startsWith('/nodes/')) throw new Error(`Synthetic source requested ${url.pathname}`);
     return route.continue();
   });
-  await page.goto('/topology-canvas.html?nodes=9');
+  await page.goto('/topology-canvas.html?source=synthetic&nodes=9');
   await expect(page.locator('[data-fixture-summary]')).toHaveText('9 nodes · 14 edges');
   await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
   const geometry = await page.evaluate(() => {

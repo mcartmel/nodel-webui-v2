@@ -43,7 +43,7 @@ try {
       storage: [JSON.stringify(localStorage), JSON.stringify(sessionStorage)] };
   }, id);
   async function mount(tool = 'pan', { blocked = false, tall = false } = {}) {
-    await page.goto(`${origin}/topology-canvas.html`);
+    await page.goto(`${origin}/topology-canvas.html?source=synthetic`);
     await page.evaluate(async ({ blocked, tall }) => {
       const { fixtureNodes, fixtureEdges, NODE_WIDTH } = await import('/src/experiments/konva-canvas/fixture.ts');
       const { CardFootprint, footprintHeight } = await import('/src/experiments/konva-canvas/card-footprint.ts');
@@ -88,8 +88,11 @@ try {
   async function openInspector() {
     const point = await client('reference', { x: 108, y: 30 });
     await page.mouse.click(...point);
-    await page.keyboard.press('p');
     await panel.waitFor({ state: 'visible' });
+    const menu = panel.getByRole('button', { name: 'Node menu' });
+    if (await menu.getAttribute('aria-expanded') !== 'true') await menu.click();
+    const size = panel.getByRole('button', { name: 'Card size' });
+    if (await size.getAttribute('aria-expanded') !== 'true') await size.click();
   }
   async function custom(value) {
     const input = panel.getByRole('spinbutton', { name: 'Custom physical port rows' });
@@ -248,13 +251,17 @@ try {
     await page.mouse.move(px, py); await page.mouse.down(); await page.mouse.move(px, py - 540, { steps: 6 }); await page.mouse.up();
   }
   const middle = await state('reference');
-  assert.ok(middle.visible.length < 82 && !middle.visible.includes('right-0'));
+  // Full-height stage: one row per 26 world units, two overscan rows on
+  // each end and two socket columns. Use the actual viewport at each zoom.
+  const visibleLimit = snapshot => 2 * (Math.ceil(page.viewportSize().height / snapshot.camera[2] / 26) + 4);
+  assert.ok(middle.visible.length <= visibleLimit(middle) && !middle.visible.includes('right-0'));
   assert.ok(middle.camera[1] < -1000 && middle.camera[1] + middle.y + middle.height > 1000);
   assert.equal(new Set(middle.visible).size, middle.visible.length);
   assert.equal(middle.height, top.height);
   await page.mouse.move(px, py / 2); await page.mouse.wheel(0, 100);
   await page.waitForFunction(scale => window.Konva.stages[0].scaleX() < scale, middle.camera[2]);
-  assert.ok((await state('reference')).visible.length < 90);
+  const zoomed = await state('reference');
+  assert.ok(zoomed.visible.length <= visibleLimit(zoomed));
   for (const mode of ['expand', 'custom']) {
     // Exercise both automatic and custom row policies against live updates.
     await page.goto(`${origin}/topology-canvas.html?source=local`);

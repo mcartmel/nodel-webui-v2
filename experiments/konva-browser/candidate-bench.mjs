@@ -55,7 +55,7 @@ async function sample(browser, port, variant, size, theme, viewport, repeat) {
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
-  await page.goto(`http://127.0.0.1:${port}/topology-canvas.html?nodes=${size}&candidate=${variant}`, { waitUntil: 'domcontentloaded' });
+  await page.goto(`http://127.0.0.1:${port}/topology-canvas.html?source=synthetic&nodes=${size}&candidate=${variant}`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction((expected) => window.Konva?.stages?.[0]?.find('.topology-card').length === expected, size);
   await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
   const details = await page.evaluate(async (expected) => {

@@ -89,6 +89,22 @@ describe('Konva session layout codec', () => {
     expect(setItem).toHaveBeenCalledExactlyOnceWith(`${SESSION_LAYOUT_STORAGE_KEY}:/`, encodeSessionLayout([], camera));
   });
 
+  it('uses an explicit owner pathname for reads and writes without falling back across scopes', () => {
+    const pathname = '/retained/topology-canvas.html';
+    const key = sessionLayoutStorageKey(pathname)!;
+    const entries = new Map([[layoutId('card'), saved(5, 8, true)]]);
+    const setItem = vi.fn();
+    const getItem = vi.fn(() => encodeSessionLayout(entries, camera));
+    expect(writeSessionLayout(() => ({ setItem }), entries, camera, new Set(entries.keys()), pathname)).toBe(true);
+    expect(setItem).toHaveBeenCalledExactlyOnceWith(key, encodeSessionLayout(entries, camera));
+    expect(readSessionLayout(() => ({ getItem }), pathname)).toEqual({ cards: entries, camera });
+    expect(getItem).toHaveBeenCalledExactlyOnceWith(key);
+    expect(writeSessionLayout(() => ({ setItem }), entries, camera, undefined, 'invalid')).toBe(false);
+    expect(readSessionLayout(() => ({ getItem }), 'invalid')).toBeUndefined();
+    expect(setItem).toHaveBeenCalledOnce();
+    expect(getItem).toHaveBeenCalledOnce();
+  });
+
   it('retains the previous bytes when a larger replacement exceeds quota', () => {
     const pinsFirst = [[layoutId('pin'), saved(1, 2, true)], [layoutId('auto'), saved(3, 4)]] as const;
     const previous = encodeSessionLayout([pinsFirst[0]], camera);

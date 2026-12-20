@@ -1,15 +1,6 @@
 @import './edge-navigation.css';
 
-:root,
-:root[data-theme="light"] {
-  color-scheme: light;
-  --nodel-bg: 250 250 250;
-  --nodel-surface: 255 255 255;
-  --nodel-fg: 32 42 53;
-  --nodel-muted: 102 116 130;
-  --nodel-border: 215 222 229;
-  --nodel-accent: 40 115 200;
-  --nodel-surface-raised: 255 255 255;
+:root:has(> body > .experiment-shell), .experiment-shell {
   --nodel-topology-action: 37 99 235;
   --nodel-topology-action-strong: 29 78 216;
   --nodel-topology-event: 13 148 136;
@@ -32,15 +23,7 @@
   -moz-osx-font-smoothing: grayscale;
 }
 
-:root[data-theme="dark"] {
-  color-scheme: dark;
-  --nodel-bg: 24 24 27;
-  --nodel-surface: 39 39 42;
-  --nodel-fg: 231 237 243;
-  --nodel-muted: 163 175 187;
-  --nodel-border: 63 63 70;
-  --nodel-accent: 99 169 239;
-  --nodel-surface-raised: 39 39 42;
+:root[data-theme="dark"]:has(> body > .experiment-shell), [data-theme="dark"] .experiment-shell {
   --nodel-topology-action: 96 165 250;
   --nodel-topology-action-strong: 147 197 253;
   --nodel-topology-event: 45 212 191;
@@ -59,7 +42,7 @@
 }
 
 @media (forced-colors: active) {
-  :root, :root[data-theme] {
+  :root:has(> body > .experiment-shell), .experiment-shell {
     --nodel-topology-selection: Highlight;
     --topology-canvas-paint: Canvas;
     /* Field and ButtonFace can both resolve to Canvas. Blend the user's colours instead. */
@@ -78,42 +61,53 @@
   .canvas-stage:focus-visible { outline-color: Highlight; }
 }
 
-* { box-sizing: border-box; }
-
-html, body { width: 100%; height: 100%; margin: 0; }
-
-body { background: rgb(var(--nodel-bg)); color: rgb(var(--nodel-fg)); }
-
-.experiment-shell { height: 100%; display: flex; flex-direction: column; padding: 0 28px 22px; }
-
-.experiment-header { min-height: 78px; height: auto; flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 8px 0; border-bottom: 1px solid rgb(var(--nodel-border)); }
-
-.eyebrow { margin: 0 0 2px; color: rgb(var(--nodel-muted)); font-size: 10px; font-weight: 650; letter-spacing: .12em; text-transform: uppercase; }
+.experiment-shell { container-type: inline-size; position: relative; height: 100%; min-height: 0; display: flex; flex: 1 1 auto; flex-direction: column; background: rgb(var(--nodel-bg)); color: rgb(var(--nodel-fg)); }
+html:has(> body > .experiment-shell) { scrollbar-gutter: auto; }
+body > .experiment-shell { height: 100dvh; }
+.experiment-shell [hidden] { display: none !important; }
+.experiment-shell dialog { margin: auto; padding: 1rem; color: rgb(var(--nodel-fg)); background: rgb(var(--nodel-surface)); max-inline-size: min(95%, 36rem); border: 1px solid rgb(var(--nodel-border)); border-radius: var(--nodel-radius-panel); }
+.experiment-shell dialog button, .experiment-shell dialog select { border: 1px solid rgb(var(--nodel-border)); background: rgb(var(--nodel-surface-raised)); padding: .4rem .6rem; border-radius: var(--nodel-radius-control); }
+.experiment-shell { --map-toolbar-bottom: 62px; isolation: isolate; }
+/* The header is an overlay, not a mouse shield over the diagram. */
+.experiment-header { position: absolute; inset: 0; z-index: 5; pointer-events: none; }
+.experiment-header :is(button, select, .view-popover, .discovery-panel, [data-session-save-warning], [role="alert"]) { pointer-events: auto; }
+.topology-heading { font-size: 12px; color: rgb(var(--nodel-muted)); }
+.view-controls { position: absolute; inset-block-start: 10px; inset-inline-end: 10px; }
+.topology-heading :is([data-discovery-toggle], [data-fixture-summary]:not(:empty)), .view-controls > .selection-controls, .selection-feedback:has([data-selection-status]:not(:empty)) {
+  border: 1px solid rgb(var(--nodel-border)); border-radius: var(--nodel-radius-card); background: rgb(var(--nodel-surface)); box-shadow: var(--nodel-shadow-popover, 0 2px 8px rgb(0 0 0 / .12));
+}
+.topology-heading :is([data-discovery-toggle], [data-fixture-summary]:not(:empty)) { min-height: 42px; margin: 0; display: inline-flex; align-items: center; padding: 0 .675rem; }
+.topology-heading [data-session-save-warning], .canvas-saved-map-controls:not([hidden]) { position: absolute; inset-block-end: 10px; inset-inline-start: 10px; max-width: min(26rem, calc(100% - 20px)); pointer-events: auto; }
+.canvas-saved-map-controls:not(:has(button:not([hidden]), [role="status"]:not(:empty))) { display: none; }
+.canvas-saved-map-controls:has(button:not([hidden]), [role="status"]:not(:empty)) { padding: .5rem; background: rgb(var(--nodel-surface)); border-radius: var(--nodel-radius-control); border: 1px solid rgb(var(--nodel-border)); }
 
 [data-fixture-summary] { margin-left: 8px; letter-spacing: normal; text-transform: none; white-space: nowrap; }
 :root[data-topology-real-mode="true"] [data-fixture-summary] { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
-[data-topology-short-summary] { display: none; margin-left: 8px; letter-spacing: normal; text-transform: none; white-space: nowrap; }
+.topology-heading [data-discovery-toggle] { gap: .3rem; font-size: .8125rem; color: rgb(var(--nodel-fg)); cursor: pointer; }
+.topology-heading [data-discovery-toggle]:is(:hover, [aria-expanded="true"]) { border-color: rgb(var(--nodel-accent)); }
+.topology-heading [data-discovery-toggle]:focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 1px; }
+[data-topology-short-summary] { display: none; letter-spacing: normal; text-transform: none; white-space: normal; }
 .canvas-saved-map-controls:not([hidden]) { display: flex; flex: 0 0 100%; flex-wrap: wrap; gap: 4px 12px; align-items: center; color: rgb(var(--nodel-muted)); font-size: 12px; }
 .canvas-saved-map-controls p { margin: 0; }
 .canvas-saved-map-controls [role="status"] { flex-basis: 100%; }
 [data-remembered-confirmation] { max-width: min(480px, 88vw); border: 1px solid rgb(var(--nodel-border)); border-radius: 8px; background: rgb(var(--nodel-surface)); color: rgb(var(--nodel-fg)); }
 [data-remembered-confirmation]::backdrop { background: rgb(0 0 0 / .36); }
 [data-remembered-confirmation] button { margin-right: 8px; }
-:root[data-topology-real-mode="true"] [data-topology-short-summary] { display: inline; }
+.experiment-shell[data-topology-real-mode="true"] [data-topology-short-summary] { display: inline; }
+.experiment-shell[data-topology-real-mode="true"] [data-fixture-summary] { display: none; }
 .topology-accessible-summary { position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
-[data-inventory-scope] { margin-left: 7px; border: 1px solid rgb(var(--nodel-border)); border-radius: 999px; padding: 2px 7px; color: rgb(var(--nodel-muted)); letter-spacing: normal; text-transform: none; white-space: nowrap; cursor: help; }
+[data-inventory-scope] { cursor: help; }
 
-h1 { margin: 0; font-size: 17px; line-height: 1.2; font-weight: 650; letter-spacing: -.02em; }
+.view-controls { display: flex; align-items: center; gap: 6px; }
 
-.view-controls { display: flex; flex: 1 1 620px; min-width: 0; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 7px; }
-
-.selection-controls { display: inline-flex; align-items: center; gap: 3px; padding: 2px; border: 1px solid rgb(var(--nodel-border)); border-radius: 9px; background: rgb(var(--nodel-surface)); }
-.view-controls .selection-controls button { min-width: 48px; height: 30px; padding: 0 9px; border: 0; border-radius: 6px; background: transparent; font-size: 12px; }
+.selection-controls { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border: 1px solid rgb(var(--nodel-border)); border-radius: var(--nodel-radius-card); background: rgb(var(--nodel-surface)); }
+.view-controls .selection-controls button { border: 0; background: transparent; }
 .view-controls .selection-controls button[aria-pressed="true"] { background: rgb(var(--nodel-accent) / .16); color: rgb(var(--nodel-fg)); box-shadow: inset 0 0 0 1px rgb(var(--nodel-accent) / .45); }
 .view-controls .selection-controls button:is(:disabled, [aria-disabled="true"]) { opacity: .5; cursor: not-allowed; }
 .view-controls .selection-controls button:focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 1px; }
-.selection-feedback { display: flex; flex-wrap: wrap; gap: 2px 8px; margin-top: 3px; font-size: 11px; }
+.selection-feedback { position: absolute; inset-block-start: calc(100% + 6px); inset-inline-start: 0; font-size: 11px; white-space: nowrap; }
+.selection-feedback:has([data-selection-status]:not(:empty)) { padding: .25rem .5rem; }
 .selection-feedback p { margin: 0; }
 .selection-hint { color: rgb(var(--nodel-muted)); }
 [data-selection-status] { color: rgb(var(--nodel-topology-membership)); font-weight: 650; }
@@ -123,7 +117,18 @@ h1 { margin: 0; font-size: 17px; line-height: 1.2; font-weight: 650; letter-spac
 [data-move-status]:empty, [data-topology-layout-saving]:empty { padding: 0; border: 0; }
 [data-topology-layout-saving][data-slow] { font-weight: 700; border-color: rgb(var(--nodel-accent)); }
 
-.view-controls button { height: 34px; min-width: 36px; padding: 0 11px; border: 1px solid rgb(var(--nodel-border)); border-radius: 7px; background: rgb(var(--nodel-surface-raised)); color: rgb(var(--nodel-fg)); font: inherit; font-size: 13px; cursor: pointer; }
+.view-controls .nodel-button { display: inline-grid; place-items: center; width: 36px; height: 36px; min-height: 0; padding: 0; border: 1px solid rgb(var(--nodel-border)); border-radius: var(--nodel-radius-control); background: rgb(var(--nodel-surface-raised)); color: rgb(var(--nodel-fg)); font-size: 15px; cursor: pointer; }
+.view-controls .nodel-button:hover { background: var(--nodel-control-hover-background); }
+.view-controls .nodel-menu-item { display: flex; align-items: center; justify-content: flex-start; width: 100%; min-height: 34px; padding: .4rem .5rem; border-radius: var(--nodel-radius-control); font-size: .8125rem; color: rgb(var(--nodel-fg)); }
+.view-controls .nodel-menu-item:hover, .wire-choice:hover { background: var(--nodel-control-hover-background); }
+.view-controls [data-more-styles] { color: rgb(var(--nodel-accent)); font-weight: 500; }
+.view-controls [data-more-styles]::after { content: '+'; margin-left: auto; }
+.view-controls [data-more-styles][aria-expanded=true]::after { content: '−'; }
+[data-more-popover] h2 { font-size: .8125rem; font-weight: 650; margin-block: .4rem; }
+[data-more-popover] p:not(:empty) { font-size: .75rem; line-height: 1.5; color: rgb(var(--nodel-muted)); margin-block-start: .3rem; }
+[data-device-map], [data-clear-slot]:has(button:not([hidden])) { border-block: 1px solid var(--nodel-divider); padding-block: .35rem; }
+[data-clear-slot]:has(button:not([hidden])) { border-bottom: 0; }
+.view-controls [data-clear-slot] button { color: rgb(var(--nodel-danger)); }
 
 .view-preferences { position: relative; }
 .arrange-split { position: relative; display: inline-flex; }
@@ -133,11 +138,6 @@ h1 { margin: 0; font-size: 17px; line-height: 1.2; font-weight: 650; letter-spac
 .arrange-miniatures canvas { display: block; width: 100%; max-width: 224px; height: auto; border: 1px solid currentColor; }
 .arrange-miniatures figcaption { font-weight: 600; }
 .arrange-miniatures figure > span { font-size: 0.85em; }
-.arrange-split > [data-topology-arrange] { border-radius: 7px 0 0 7px; }
-.arrange-policy-picker { display: flex; }
-.arrange-policy-picker select { width: 34px; height: 34px; border: 1px solid rgb(var(--nodel-border)); border-left: 0; border-radius: 0 7px 7px 0; padding: 0 3px; background: rgb(var(--nodel-surface-raised)); color: rgb(var(--nodel-fg)); font: inherit; cursor: pointer; }
-.arrange-policy-picker select:focus-visible { position: relative; z-index: 1; outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 2px; }
-.view-controls .view-preferences > button { min-width: 64px; }
 .view-controls .view-preferences > button:disabled { opacity: .5; cursor: not-allowed; }
 .view-popover { position: fixed; z-index: 8; width: min(330px, calc(100vw - 24px)); max-height: calc(100vh - 24px); overflow: auto; padding: 12px; border: 1px solid rgb(var(--nodel-border)); border-radius: 9px; background: rgb(var(--nodel-surface)); color: rgb(var(--nodel-fg)); box-shadow: 0 8px 28px rgb(0 0 0 / .18); }
 .view-popover[hidden], .view-popover fieldset[hidden] { display: none; }
@@ -158,20 +158,19 @@ h1 { margin: 0; font-size: 17px; line-height: 1.2; font-weight: 650; letter-spac
 
 .theme-control select:focus-visible, .size-control select:focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 2px; }
 
-.view-controls [data-view="zoom-out"], .view-controls [data-view="zoom-in"] { padding: 0; font-size: 20px; line-height: 1; }
 
 .view-controls button:not(:disabled):hover { border-color: rgb(var(--nodel-accent)); }
 
 .view-controls button:focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 2px; }
 
-.diagram { position: relative; min-height: 0; flex: 1; overflow: hidden; margin-top: 14px; border: 1px solid rgb(var(--nodel-border)); border-radius: 10px; background-color: var(--topology-canvas-paint, rgb(var(--topology-canvas))); background-image: radial-gradient(rgb(var(--nodel-border) / var(--topology-grid-opacity, 1)) .75px, transparent .75px); background-size: 20px 20px; }
+.experiment-shell .diagram { position: relative; min-height: 0; flex: 1; overflow: hidden; background-color: var(--topology-canvas-paint, rgb(var(--topology-canvas))); background-image: radial-gradient(rgb(var(--nodel-border) / var(--topology-grid-opacity, 1)) .75px, transparent .75px); background-size: 20px 20px; }
 
 .topology-startup-scrim { position: absolute; z-index: 4; inset: 0; display: grid; place-items: center; background: rgb(var(--nodel-bg) / .9); }
 .topology-startup-scrim[hidden], .topology-activity[hidden] { display: none; }
 :root[data-topology-real-mode="false"] .topology-startup-scrim { display: none; }
 .topology-startup-panel { width: min(330px, calc(100% - 36px)); display: grid; justify-items: center; gap: 12px; padding: 22px; border: 1px solid rgb(var(--nodel-border)); border-radius: 10px; background: rgb(var(--nodel-surface)); color: rgb(var(--nodel-fg)); box-shadow: 0 8px 28px rgb(0 0 0 / .12); }
 .topology-startup-panel p { margin: 0; color: rgb(var(--nodel-fg)); font-size: 14px; }
-.topology-startup-panel button, .view-controls [data-topology-show-all], .view-controls [data-topology-arrange] { min-height: 34px; padding: 0 12px; border: 1px solid rgb(var(--nodel-border)); border-radius: 7px; background: rgb(var(--nodel-surface-raised)); color: rgb(var(--nodel-fg)); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
+.topology-startup-panel button { min-height: 34px; padding: 0 12px; border: 1px solid rgb(var(--nodel-border)); border-radius: 7px; background: rgb(var(--nodel-surface-raised)); color: rgb(var(--nodel-fg)); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
 .topology-startup-panel button { border-color: rgb(var(--nodel-accent)); color: rgb(var(--nodel-fg)); }
 .topology-startup-panel button:focus-visible, .view-controls [data-topology-show-all]:focus-visible, .view-controls [data-topology-arrange]:focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 2px; }
 .topology-startup-bar { position: relative; display: block; width: min(220px, 100%); height: 4px; overflow: hidden; border-radius: 999px; background: rgb(var(--nodel-border)); }
@@ -196,12 +195,39 @@ h1 { margin: 0; font-size: 17px; line-height: 1.2; font-weight: 650; letter-spac
 
 .canvas-failure[hidden] { display: none; }
 
-@media (max-width: 700px) {
-  .experiment-shell { padding: 0 12px 12px; }
-  .experiment-header { min-height: 68px; gap: 8px; padding: 8px 0; }
-  .view-controls { flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
-  .view-controls button { padding: 0 8px; }
-  .diagram { margin-top: 10px; }
+.experiment-shell :is(.canvas-binding-chooser, .discovery-panel) {
+  position: absolute; inset-block-start: var(--map-toolbar-bottom); display: flex; flex-direction: column;
+  inline-size: min(24rem, calc(100% - 20px)); max-block-size: min(40rem, calc(100% - var(--map-toolbar-bottom) - 10px));
+  min-block-size: 0; padding: 0; border: 1px solid var(--nodel-panel-border, rgb(var(--nodel-border)));
+  border-radius: var(--nodel-radius-panel); box-shadow: var(--nodel-shadow-popover, 0 3px 15px rgb(0 0 0 / .14));
+  color: rgb(var(--nodel-fg)); background: rgb(var(--nodel-surface-raised)); font-size: .8125rem; box-sizing: border-box;
+}
+.experiment-shell :is(.canvas-binding-chooser, .discovery-panel) .nodel-button { min-inline-size: 2rem; min-block-size: 2rem; gap: .375rem; padding: .25rem .5rem; font-size: inherit; }
+.experiment-shell :is(.canvas-binding-header, .discovery-panel-header) { padding: .5rem .625rem; border-block-end: 1px solid rgb(var(--nodel-border)); }
+.experiment-shell :is(.canvas-binding-header, .discovery-panel-header) h2 { font-size: 1rem; line-height: 1.3; font-weight: 700; }
+.topology-heading > :is([data-discovery-toggle], [data-fixture-summary]) { position: absolute; inset-inline-start: 10px; inset-block-start: 10px; max-width: calc(100% - 390px); }
+.topology-heading .selection-feedback { inset-block-start: 58px; inset-inline-start: 10px; }
+@container (max-width: 600px) {
+  .view-controls { gap: 4px; }
+  .topology-heading > :is([data-discovery-toggle], [data-fixture-summary]) { max-width: calc(100% - 270px); overflow: hidden; text-overflow: ellipsis; }
+}
+@container (max-width: 36rem) {
+  .experiment-shell :is(.canvas-binding-chooser, .discovery-panel) { inset: auto 0 0; inline-size: 100%; max-block-size: 57%; border-end-start-radius: 0; border-end-end-radius: 0; padding-block-end: env(safe-area-inset-bottom, 0px); }
+}
+@container (max-width: 470px) {
+  .view-controls { inset: 8px 8px auto auto; }
+  .view-controls .nodel-button { width: 36px; height: 40px; }
+  .topology-heading > :is([data-discovery-toggle], [data-fixture-summary]) { inset: 8px auto auto 8px; max-width: calc(100% - 264px); min-height: 46px; padding: .25rem; flex-wrap: wrap; justify-content: center; gap: 0 .25rem; line-height: 1.1; }
+  .experiment-shell .topology-heading [data-discovery-toggle] > svg { display: none; }
+  .topology-heading [data-topology-short-summary] { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; max-inline-size: 100%; }
+  .topology-heading .discovery-toggle-indicator { margin: 0; }
+}
+@container (max-width: 355px) {
+  .view-controls .nodel-button { width: 32px; min-width: 32px; }
+  .topology-heading > :is([data-discovery-toggle], [data-fixture-summary]) { max-width: calc(100% - 240px); font-size: 11px; }
+}
+@media (max-height: 31rem) {
+  .experiment-shell :is(.canvas-binding-chooser, .discovery-panel) { inset: auto .5rem 0; margin-inline: auto; inline-size: min(calc(100% - 1rem), 34rem); max-block-size: 62%; }
 }
 [data-topology-layout-status]:empty { display: none; }
 [data-topology-layout-status] {

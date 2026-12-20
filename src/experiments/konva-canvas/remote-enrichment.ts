@@ -6,6 +6,7 @@ import {
   type RemoteEnrichmentOwner, type RemoteEnrichmentReaders, type RemoteHostEvidence, type RemoteInventory, type RemoteLookup
 } from './enrichment-transport';
 import { localSnapshotBudgetMs, unfinishedLocalReader, type LocalSnapshot, type LocalSnapshotOwner } from './local-snapshot';
+import { createUiDestinationEvidence } from './ui-destination-evidence';
 
 export { createEnrichmentLimiter, createRemoteEnrichmentReaders };
 export type { EnrichmentLimiter, RemoteEnrichmentOwner, RemoteEnrichmentReaders };
@@ -75,6 +76,8 @@ export interface RemoteEnrichmentBatch<T> {
   readonly paused: boolean;
   /** Inventory names from the serving origin, published once before owner outcomes. */
   readonly localSnapshot?: LocalSnapshot;
+  /** Live, scan-owned navigation evidence by canonical owner key. Do not copy or persist. */
+  readonly uiDestinations?: ReadonlyMap<string, string>;
   readonly preview?: {
     readonly localSettled: boolean;
     readonly localPrioritySettled: boolean;
@@ -171,6 +174,7 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
   const busy = new Set<Work>();
   const discoveries = new Map<string, RemoteDiscovery>();
   const results = new Map<string, RemoteEnrichmentResult<T>>();
+  const navigation = createUiDestinationEvidence();
   const intake: Array<{ item: Work; prepared: PreparedEnrichment<T>; candidates: readonly RemoteEnrichmentOwner[]; next: number }> = [];
   const priorityStarted = new Set<Work>();
   const promotions = new Map<Work, Iterator<Work>>();
@@ -185,6 +189,9 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
   let inventoryStarted = false;
   let localInventoryStarted = false;
   let localAccepted = !concurrent;
+  // The scheduler can continue after an unavailable inventory, but a remote
+  // link requires positive evidence that its key is not owned locally.
+  let localOwnershipComplete = !concurrent && options.localSnapshot?.inventory?.state === 'complete';
   let localInventoryDelta: LocalSnapshot | undefined;
   let localDeadline = Infinity;
   let localPending = 0;
@@ -251,12 +258,14 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
 
   function finishLocal(snapshot?: LocalSnapshot) {
     localAccepted = true;
+    localOwnershipComplete = snapshot?.inventory?.state === 'complete';
     localInventoryDelta = snapshot;
     if (snapshot) {
       inventory = { ...inventory, local: snapshot.inventory?.state === 'limited' ? 'limited' : 'known' };
       for (const local of snapshot.owners) locals.add(localIdentity(local));
       for (const local of snapshot.owners) {
         const key = localIdentity(local);
+        navigation.forget(key);
         const reader = unfinishedLocalReader(snapshot, local);
         if (reader) {
           const item = admit(ownerFromName(local.name, key), true, false, reader);
@@ -306,6 +315,8 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
   function acceptAdvertisement(advertisement: RemoteAdvertisement) {
     const item = admit(advertisement.owner, false, false);
     if (!item) return;
+    const destination = advertisement.limited ? null : advertisement.uiDestination;
+    if (destination !== undefined) navigation.set(item.owner.key, 'inventory', destination);
     item.discovery = concurrent && item.lookupStarted ? combineEvidence(advertisement, item.discovery) : advertisement;
     if (!item.terminal) item.lookupState = routeState(item.discovery.routes.length, item.discovery.issues, inventoryRowsLimited || advertisement.limited);
     applyDiscovery(item);
@@ -358,6 +369,10 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
   }
 
   function settleLookup(item: Work, evidence: RemoteLookup) {
+    navigation.set(item.owner.key, 'exact', evidence.advertised && !evidence.limited ? evidence.uiDestination ?? null : null);
+    // A lookup can revoke navigation without changing any reported owner or
+    // host, including when it quarantines a different owner's address.
+    publish();
     const previous = item.discovery;
     if (concurrent && item.distance === 1) {
       if (evidence.advertised) item.discovery = previous ? combineEvidence(previous, evidence) : evidence;
@@ -530,6 +545,8 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
     if (concurrent && preferred(item)) priorityStarted.add(item);
     if (lookup) {
       item.lookupStarted = true;
+      navigation.set(item.owner.key, 'exact', null);
+      publish();
       start('lookup', release, (signal) => readers.lookup(item.owner, signal), (result) => settleLookup(item, result), (reason) => {
         item.lookupState = reason === 'invalid-data' || reason === 'bytes' ? 'invalid' : 'failed';
         const outcome = reason === 'bytes' ? 'lookup-limited' : `lookup-${reason}` as const;
@@ -594,6 +611,10 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
     }
     if (cursor < incoming.length && discoveries.size < sliceItems) schedule();
     if (incoming.length && cursor === incoming.length) { incoming = []; cursor = 0; }
+    // An early exact result must not get ahead of bulk claims for that key or
+    // confirmation of the identities owned by the serving runtime.
+    if (localOwnershipComplete && !incoming.length && (inventory.state === 'complete' || inventory.reason === 'capacity') &&
+      navigation.confirmInventory()) publish();
     if (seedCursor) {
       while (left > 0 && timing.now() < expires) {
         const next = seedCursor.next();
@@ -699,6 +720,7 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
     const settled = state === 'running' && isComplete();
     const batch: RemoteEnrichmentBatch<T> = {
       discoveries: [...discoveries.values()], results: [...results.values()], inventory: { ...inventory },
+      uiDestinations: navigation.view,
       ...(localInventoryDelta ? { localSnapshot: localInventoryDelta } : {}),
       ...(concurrent ? { preview: { localSettled: localAccepted,
         localPrioritySettled: localAccepted && (!localPending || (priorityStarted.size === previewOwners &&
@@ -726,6 +748,8 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
   }
 
   function cancel() {
+    navigation.clear();
+    signal?.removeEventListener('abort', navigation.clear);
     if (state === 'retired') return;
     retire();
     for (const operation of active) { operation.abandon(); operation.controller.abort(); }
@@ -776,6 +800,9 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
     }
     for (const owner of options.owners) admit(owner, true, true);
     seedCursor = work.values();
+    // Normal completion retires the work loop, not the current scan's links.
+    // The caller's lifetime signal still owns the view after completion.
+    signal?.addEventListener('abort', navigation.clear, { once: true });
     signal?.addEventListener('abort', cancel, { once: true });
     unsubscribe = limiter.subscribe(schedule);
     publish();

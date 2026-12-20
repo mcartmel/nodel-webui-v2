@@ -7,7 +7,7 @@ import {
 } from './fixture';
 import type { LocalGraph } from './local-graph';
 import type { PreviewCallbacks, PreviewRenderer, RememberedPreviewRenderer } from './preview-coordinator';
-import type { TopologyStartupShell } from './startup-shell';
+import type { StagedLayoutResult, TopologyStartupShell } from './startup-shell';
 import type { LocalCardPatch, LocalEnrichmentProjection } from './local-enrichment-projection';
 import type { RemoteEnrichmentBatch } from './remote-enrichment';
 import { fittedCameraScale, graphBounds, sameSocket, traceChanges, traceConnections, traceWireSet, type Selection, type SocketId, type Trace, type TraceTarget } from './camera-selection';
@@ -15,6 +15,10 @@ import { exceededPointerSlop, hitsSocket, SocketGesture, socketHitRadius } from 
 import { cardsIntersecting, handleSelectionKey, normalizedRect, screenRectToWorld, SelectionController, type Rect } from './selection-controller';
 import { bindSelectionToolbar, createMarquee, createSelectionOutline, findSelectionToolbarElements, renderSelectionToolbar } from './selection-renderer';
 import { clampMovementDelta, incidentMovementEdges, movementRange, type BeginSelectionMove, type CompletedCardMovement, type MovedCardPosition, type SelectionMoveSession } from './selection-move';
+import { AlignmentGuideIndex, resolveAlignmentGuides, type AlignmentHints, type AlignmentRect } from './alignment-guides';
+import { createAlignmentOverlay, type GuideInk } from './alignment-overlay';
+import { createAreaController } from './area-controller';
+import type { LayoutArea } from './layout-area';
 import { bindMoveUndo, isMoveUndoShortcut } from './move-undo';
 import { TopologyLayer } from './topology-layer';
 import { LocalFraming } from './local-framing';
@@ -30,8 +34,8 @@ import { readLayoutPolicy, saveLayoutPolicy } from './layout-policy';
 import { adaptiveWireOpacity, approximateLabelBarWidth, cardEdgeColor, cardStrokeWidth, detailBand, gridDotOpacity, insetCardStroke, labelTreatment, overflowControlsVisible, overviewStripHeight, readViewPreferences, saveViewPreferences, selectedWireIds, type CardEdgeRgb, type LabelTreatment, type NodeDetail, type WireVisibility } from './view-preferences';
 import { portLabelBounds, portLabelLayouts } from './port-label-layout';
 import { directCurves, type DirectStyle } from './direct-wires';
+import { inspectionPan } from './inspection-camera';
 
-let currentLayoutPolicy: LayoutPolicy = readLayoutPolicy();
 import { BindingChooser, bindingChoices, bindingEndpointMatches, bindingIdentity, currentBinding, type ChooserContext, type FootprintResizeRequest } from './binding-chooser';
 import { PORT_WHEEL_BURST_QUIET_MS, portWheelStep, type PortWindowMode } from './port-wheel';
 import { EdgeNavigation } from './edge-navigation';
@@ -54,31 +58,75 @@ import {
   type SessionCamera, type SessionCardPosition
 } from './session-layout';
 
-const host = document.querySelector<HTMLElement>('#diagram');
+declare const __KONVA_PORT_WINDOW_MODE__: PortWindowMode;
+
+/** Owns one scene; creating the renderer does not attach DOM or listeners. */
+export function createCanvasRenderer(root: HTMLElement, options?: { localMode?: boolean; hosted?: boolean }) {
+const document = root.ownerDocument;
+const window = document.defaultView ?? globalThis.window;
+const storagePathname = window.location.pathname;
+const ownsStoragePath = () => window.location.pathname === storagePathname;
+const hosted = options?.hosted ?? root !== document.documentElement;
+const legacyPageLifecycle = !hosted && root === document.documentElement;
+const rendererEvents = new AbortController();
+const host = root.matches('#diagram') ? root : root.querySelector<HTMLElement>('#diagram');
 const failure = host?.querySelector<HTMLElement>('.canvas-failure');
-const summary = document.querySelector<HTMLElement>('[data-fixture-summary]');
+const summary = root.querySelector<HTMLElement>('[data-fixture-summary]');
 const query = new URLSearchParams(window.location.search);
+let currentLayoutPolicy: LayoutPolicy;
 let directStyle: DirectStyle = 'curved';
 let connectionFocusCards = new Set<string>();
 let directNeighbours = new Set<string>();
-declare const __KONVA_PORT_WINDOW_MODE__: PortWindowMode;
 const portWindowMode = typeof __KONVA_PORT_WINDOW_MODE__ === 'undefined' ? 'chooser' : __KONVA_PORT_WINDOW_MODE__;
-const localMode = document.documentElement.dataset.topologyRealMode === 'true' || query.get('source') === 'local';
+const localMode = options?.localMode ?? (!hosted && (document.documentElement.dataset.topologyRealMode === 'true' || query.get('source') === 'local'));
 const stageHost = document.createElement('div');
 stageHost.className = 'canvas-stage';
 stageHost.tabIndex = 0;
 stageHost.setAttribute('role', 'img');
 const diagramLabel = localMode ? 'Topology diagram. Arrow keys select a card; [ and ] inspect its port names; Space traces the inspected port; Enter opens its title; P opens ports and bindings.' : 'Room network diagram.';
 stageHost.setAttribute('aria-label', diagramLabel);
-if (host) host.append(stageHost);
-
-let colors = readColors();
+let colors: ReturnType<typeof readColors>;
 const requestedNodeCount = Number(query.get('nodes'));
 const nodeCount: FixtureNodeCount = FIXTURE_NODE_COUNTS.includes(requestedNodeCount as FixtureNodeCount) ? requestedNodeCount as FixtureNodeCount : 9;
 const localFraming = localMode ? new LocalFraming() : undefined;
 const wirePicking = new WirePicking();
 let previewFrozen = false;
 let pageDisposed = false;
+let hostSuspended = false;
+let viewFrozen = false;
+let legacyVisibilitySuspended = false;
+let attached = false;
+let startupShell: TopologyStartupShell | undefined;
+const layoutShell = () => legacyPageLifecycle ? window.topologyStartupShell : startupShell;
+let destroyStage: (() => void) | undefined;
+let disposeView: (() => void) | undefined;
+let freezeView: ((frozen: boolean) => void) | undefined;
+let resizeObserver: ResizeObserver | undefined;
+const frozenPublications: Array<() => void> = [];
+
+function deferWhileFrozen(publish: () => void): boolean {
+  if (!previewFrozen) return false;
+  frozenPublications.push(publish);
+  return true;
+}
+
+function attachStageHost(): void {
+  if (attached || pageDisposed) return;
+  attached = true;
+  host?.append(stageHost);
+  colors = readColors();
+  currentLayoutPolicy = readLayoutPolicy();
+  initializeTheme();
+  if (!hosted) standalone = api;
+  if (legacyPageLifecycle) {
+    // Direct/default adapters have no external preview owner. The actual
+    // standalone entry supplies its explicit root and lifecycle instead.
+    document.addEventListener('visibilitychange', onVisibilityChange, { signal: rendererEvents.signal });
+    window.addEventListener('pageshow', onPageShow, { signal: rendererEvents.signal });
+    // Flush before the standalone entry disposes its other owners.
+    window.addEventListener('pagehide', onPageHide, { capture: true, signal: rendererEvents.signal });
+  }
+}
 let nodes: FixtureNode[] = [];
 let edges: FixtureEdge[] = [];
 const nodeById = new Map<string, FixtureNode>();
@@ -101,9 +149,9 @@ interface SceneMovement {
   readonly before: Point;
   readonly native: boolean;
   readonly frameWires: Set<string>;
-  update(delta: Point): void;
+  update(delta: Point, groupPosition?: true): void;
   queue(delta: Point): void;
-  finish(delta?: Point): void;
+  finish(delta?: Point, groupPosition?: true): void;
   cancel(): void;
 }
 let activeCardMovement: SceneMovement | undefined;
@@ -132,7 +180,13 @@ interface ReplayableResize {
   readonly beforePreference: RememberedSize | null;
   readonly afterPreference: RememberedSize | null;
 }
-let layoutUndo: ReplayableMovement | ReplayableArrange | ReplayableResize | undefined;
+interface ReplayableArea {
+  readonly kind: 'area';
+  readonly before: LayoutArea | undefined;
+  readonly after: LayoutArea | undefined;
+}
+let layoutUndo: ReplayableMovement | ReplayableArrange | ReplayableResize | ReplayableArea | undefined;
+let areas: ReturnType<typeof createAreaController> | undefined;
 const moveUndo = () => layoutUndo?.kind === 'move' ? layoutUndo : undefined;
 let refreshMoveUndo: (() => void) | undefined;
 let announceLayoutUndo: ((message: string) => void) | undefined;
@@ -166,7 +220,7 @@ let rememberedScan: Pick<RememberedScanEvidence, 'eligibility' | 'permit'> | und
 let requestForget: ((node: FixtureNode) => void) | undefined;
 let rememberedOccupancy: RememberedOccupancy | undefined;
 let resumeRememberedDrain: (() => void) | undefined;
-let guardedMapEdit: (() => boolean) | undefined;
+let guardedMapEdit: ((intent?: 'input' | 'layout') => boolean) | undefined;
 interface LayoutLease {
   readonly queue: Array<() => void>;
   readonly worldOnly?: boolean;
@@ -191,9 +245,10 @@ function replayAfterLayout(patch: () => void): boolean {
   return true;
 }
 
-async function runLayoutCommand(active: () => boolean, save: (check: () => boolean) => LayoutCommandResult | Promise<LayoutCommandResult>,
-   publish: (temporary: boolean) => void, temporary: boolean, prepareTemporary = false, rollback?: () => void,
-   cancelWork?: () => void, worldOnly = false): Promise<LayoutCommandResult> {
+async function runLayoutCommand<Result extends LayoutCommandResult | StagedLayoutResult>(active: () => boolean,
+    save: (check: () => boolean) => Result | Promise<Result>,
+    publish: (temporary: boolean) => void, temporary: boolean, prepareTemporary = false, rollback?: () => void,
+    cancelWork?: () => void, worldOnly = false): Promise<LayoutCommandResult | NoInfer<Result>> {
   if (layoutLease || guardedMapEdit?.() || !active() || previewFrozen) return { status: 'obsolete' };
   const lease: LayoutLease = { queue: [], worldOnly, ...(cancelWork ? { cancelWork } : {}) };
   layoutLease = lease;
@@ -204,6 +259,7 @@ async function runLayoutCommand(active: () => boolean, save: (check: () => boole
     layoutLease = undefined;
     if (!active()) return;
     for (const patch of lease.queue) patch();
+    refreshAreas();
     if (stageHost) syncViewport(stageHost.getBoundingClientRect());
     publishRouteStatus();
     resumePreviewControls?.();
@@ -212,7 +268,7 @@ async function runLayoutCommand(active: () => boolean, save: (check: () => boole
   };
   refreshMoveUndo?.();
   try {
-    let result: LayoutCommandResult;
+    let result: LayoutCommandResult | Result;
     try { result = temporary && !prepareTemporary ? { status: 'temporary' } : await save(check); }
     catch { result = { status: 'failed', warning: { section: 'storage', code: 'unavailable' } }; }
     // A completed IDB write can outlive a freeze. Keep the lease and wait to
@@ -220,7 +276,7 @@ async function runLayoutCommand(active: () => boolean, save: (check: () => boole
     while (owns() && previewFrozen) await new Promise<void>(resolve => { lease.resume = resolve; });
     if (!owns()) return { status: 'obsolete' };
     if (result.status === 'committed' || result.status === 'temporary') publish(temporary);
-    else rollback?.();
+    else if (result.status !== 'staged') rollback?.();
     return result;
   } finally { finish(); }
 }
@@ -235,7 +291,17 @@ let wireLayer: TopologyLayer | undefined;
 let traceLayer: TopologyLayer | undefined;
 let tracePaint: Konva.Shape | undefined;
 let cardLayer: TopologyLayer | undefined;
-let selectedNode: string | undefined;
+// Logical inspection survives render/geometry replacement. `trace` below is
+// only the paint projection; move membership and keyboard focus are separate.
+const inspection: {
+  primary: string | undefined;
+  view: ChooserContext | undefined;
+  target: TraceTarget | undefined;
+  exactIdentity: string | undefined;
+  socketBindings: ReadonlyMap<string, string> | undefined;
+  previousPrimary: string | undefined;
+  revision: number;
+} = { primary: undefined, view: undefined, target: undefined, exactIdentity: undefined, socketBindings: undefined, previousPrimary: undefined, revision: 0 };
 // The committed trace drives inspection, port windows and hit visibility.
 // The chooser's preview can replace its ink without taking any of that state.
 let trace = traceConnections(undefined, edgeById, portIncidentEdges);
@@ -273,22 +339,25 @@ function focusCanvasFromPointer(): void {
   try { stageHost.focus({ preventScroll: true }); } finally { focusingPointer = false; }
 }
 
-function cancelCanvasInput(): boolean {
+function cancelCanvasInput(focusDestination: EventTarget | null = null): boolean {
+  // Canvas → area editor is an internal focus handoff for the area only.
+  // All other canvas owners must still cancel on blur.
+  const areaCanceled = areas && !areas.ownsEditorFocus(focusDestination) ? areas.cancel() : false;
   spacePress = undefined;
   const handoff = resizeHandoff;
   handoff?.cancel();
-  const canceled = (canvasInput?.cancel() ?? false) || !!handoff;
+  const canceled = (canvasInput?.cancel() ?? false) || !!handoff || areaCanceled;
   if (!activeCardMovement) return canceled;
   activeCardMovement.cancel();
   return true;
 }
 
 function canvasGestureBusy(): boolean {
-  return !!(resizeHandoff || canvasInput?.blocksCamera() || activeDrags.size || panOrigin || Konva.isDragging());
+  return !!(areas?.busy || resizeHandoff || canvasInput?.blocksCamera() || activeDrags.size || panOrigin || stage?.isDragging());
 }
 
-function canUseCanvasInput(): boolean {
-  return sceneGenerationActive() && !previewFrozen && !pageDisposed && !layoutLease && !guardedMapEdit?.() && !document.querySelector('dialog[open]');
+function canUseCanvasInput(intent: 'input' | 'layout' = 'input'): boolean {
+  return sceneGenerationActive() && !previewFrozen && !pageDisposed && !layoutLease && !guardedMapEdit?.(intent) && !root.querySelector('dialog[open]');
 }
 
 const fromCompatibilityTouch = (event: Event) =>
@@ -413,7 +482,7 @@ function finishFootprints(dirty: Set<string>, repaintCards = true): void {
 }
 
 function footprintBusy(): boolean {
-  return !canUseCanvasInput() || canvasGestureBusy() || !!canvasInput?.hasPress();
+  return !canUseCanvasInput('layout') || canvasGestureBusy() || !!canvasInput?.hasPress();
 }
 
 function scheduleFootprints(): void {
@@ -501,7 +570,26 @@ interface OverflowRail {
 type CardRails = Partial<Record<PortSide, Record<OverflowDirection, OverflowRail>>>;
 const overflowRails = new Map<string, CardRails>();
 let bindingChooser: BindingChooser | undefined;
-let portsControl: HTMLButtonElement | undefined;
+let nodeDestinations: ReadonlyMap<string, string> | undefined;
+
+function setNodeDestinations(current?: ReadonlyMap<string, string>): void {
+  if (pageDisposed) return;
+  nodeDestinations = current;
+  bindingChooser?.refreshNavigation();
+}
+
+function inspectorDestination(id: string): TitleDestination | undefined {
+  const node = nodeById.get(id);
+  if (!localMode || !node || !node.logicalKey || !isUsableNodeName(node.name) || pageDisposed || previewFrozen) return;
+  if (node.lastSeenAt === undefined) {
+    const local = node.origin === 'local' && titleDestination(node);
+    if (local) return local;
+    const address = node.origin === 'referenced' && nodeDestinations?.get(node.logicalKey);
+    if (address) return { href: address, fallback: false };
+  }
+  const href = networkNodeSearchHref(node.name);
+  return href ? { href, fallback: true } : undefined;
+}
 let pageControls: HTMLElement | undefined;
 const pageButtons: Array<{ side: PortSide; direction: OverflowDirection; button: HTMLButtonElement }> = [];
 let restoreCardFocus: string | undefined;
@@ -524,13 +612,13 @@ function persistSessionLayout(): void {
   lastValidSessionCamera = camera ?? lastValidSessionCamera;
   const cards = mergeSessionCardPositions(nodeById, pinnedCardIds, pendingLayoutCards,
     (id, point) => activeDrags.get(id)?.origin ?? point);
-  const saved = writeSessionLayout(getSessionStorage, cards, lastValidSessionCamera, pendingSessionMoveIds);
+  const saved = writeSessionLayout(getSessionStorage, cards, lastValidSessionCamera, pendingSessionMoveIds, storagePathname);
   if (saved) pendingSessionMoveIds.clear();
   syncSessionSaveWarning(saved);
 }
 
 function syncSessionSaveWarning(saved: boolean): void {
-  const warning = document.querySelector<HTMLElement>('[data-session-save-warning]');
+  const warning = root.querySelector<HTMLElement>('[data-session-save-warning]');
   if (warning) {
     warning.hidden = saved;
     warning.textContent = saved ? '' : 'Layout changes could not be saved in this tab. Export the current layout before reloading.';
@@ -567,14 +655,15 @@ function setPersistenceGesture(active: boolean): void {
 }
 
 function readColors() {
-  const style = getComputedStyle(document.documentElement);
+  const paletteRoot = hosted ? stageHost : root;
+  const style = getComputedStyle(paletteRoot);
   const resolve = (token: string, fallback: string) => style.getPropertyValue(token).trim() || fallback;
   // Resolve system colours and blends through CSS before passing them to Canvas2D.
   const probe = resolve('--topology-canvas-paint', '') ? document.createElement('span') : undefined;
   if (probe) {
     probe.hidden = true;
     probe.style.forcedColorAdjust = 'none';
-    document.body.append(probe);
+    (hosted ? paletteRoot : document.body).append(probe);
   }
   const color = (token: string, fallback: string) => {
     const value = resolve(token, '');
@@ -660,7 +749,14 @@ function wireColor(edge: FixtureEdge): string {
 const CARD_RADIUS = 10;
 const ACTIVE_CARD_STROKE = 2.2;
 const GROUP_CARD_STROKE = 2.5;
-let scaleInk: { scale: number; worldPerPixel: number; normal: number; active: number; group: number; edge: string } | undefined;
+let scaleInk: { scale: number; worldPerPixel: number; normal: number; active: number; group: number; edge: string; quietEdge: string } | undefined;
+
+function desaturateCardEdge(rgb: CardEdgeRgb): CardEdgeRgb {
+  const [r, g, b] = rgb;
+  const luma = .2126 * r + .7152 * g + .0722 * b;
+  const mix = (channel: number) => Math.round(channel * .35 + luma * .65);
+  return [mix(r), mix(g), mix(b)];
+}
 
 function cardScaleInk() {
   const scale = stage?.scaleX() ?? 1;
@@ -669,7 +765,8 @@ function cardScaleInk() {
     const worldPerPixel = scale > 0 ? 1 / scale : 0;
     scaleInk = { scale, worldPerPixel, normal: cardStrokeWidth(scale) * worldPerPixel,
       active: ACTIVE_CARD_STROKE * worldPerPixel, group: GROUP_CARD_STROKE * worldPerPixel,
-      edge: colors.systemCardEdge || cardEdgeColor(scale, colors.cardEdgeOverview, colors.cardEdge) };
+      edge: colors.systemCardEdge || cardEdgeColor(scale, colors.cardEdgeOverview, colors.cardEdge),
+      quietEdge: colors.systemCardEdge || cardEdgeColor(scale, desaturateCardEdge(colors.cardEdgeOverview), desaturateCardEdge(colors.cardEdge)) };
   }
   return scaleInk;
 }
@@ -689,8 +786,6 @@ function syncCardInk(node: FixtureNode, shapes: CardShapes): void {
   const muted = isMutedLocalCard(node);
   shapes.rect.fill(muted ? colors.mutedCard : colors.surface);
   shapes.header.fill(muted ? colors.mutedHeader : colors.cardHeader);
-  // The stage-space outline is scene-only. Preserve the legacy hit stroke and bounds.
-  shapes.rect.strokeWidth(selectedNode === node.id ? ACTIVE_CARD_STROKE : 1);
 }
 
 function cardSecondaryText(node: FixtureNode): string {
@@ -701,7 +796,7 @@ function syncCardText(node: FixtureNode, shapes: CardShapes): void {
   const fill = cardSecondaryText(node);
   shapes.title.fill(colors.foreground);
   shapes.status.fill(fill);
-  shapes.host?.findOne<Konva.Text>('.host-question-mark')?.fill(fill);
+  shapes.host?.findOne<Konva.Path>('.host-question-mark')?.fill(fill);
   for (const { label } of socketRows.get(node.id)?.values() ?? []) label.fill(fill);
   const rails = overflowRails.get(node.id);
   if (rails) for (const side of PORT_SIDES) for (const direction of OVERFLOW_DIRECTIONS) rails[side]?.[direction].label.fill(fill);
@@ -725,6 +820,7 @@ function applyTheme(theme: NodelTheme): void {
 }
 
 function updateCanvasColors(): void {
+  areas?.theme();
   scaleInk = undefined;
   for (const outline of selectionOutlines.values()) outline.stroke(colors.membership);
   marqueeShape?.stroke(colors.membership).fill(colors.marquee);
@@ -754,8 +850,10 @@ function updateCanvasColors(): void {
 
 function visibleWireIds(): Set<string> | undefined {
   if (wireVisibility !== 'selected') return undefined;
-  const selected = moveSelection.snapshot.selected;
-  const activeCard = keyboardCardId ?? hoveredCardId ?? selectedNode;
+  const moved = moveSelection.snapshot.selected;
+  const activeCard = keyboardCardId ?? hoveredCardId ?? inspection.primary;
+  const primary = inspection.primary;
+  const selected = primary && primary !== activeCard && !moved.has(primary) ? new Set([...moved, primary]) : moved;
   // The overlap preview is paint-only: it cannot add its own candidates to hit testing.
   return selectedWireIds(selected, activeCard, incidentEdges, trace.target ? trace.edgeIds : undefined);
 }
@@ -796,7 +894,9 @@ function syncWirePresentation(selectionOnly = false): void {
     }
   }
   if (filterChanged || hitChanged) wireLayer?.batchDraw();
-  if (traceLayer && traceLayer.isVisible() === hidden) traceLayer.visible(!hidden);
+  const showTraceLayer = !hidden || alignmentOverlay?.active === true;
+  if (traceLayer && traceLayer.visible() !== showTraceLayer) traceLayer.visible(showTraceLayer);
+  if (tracePaint && tracePaint.visible() === hidden) tracePaint.visible(!hidden);
   if (!selectionOnly || filterChanged) syncConnectionFocus();
 }
 
@@ -846,7 +946,7 @@ let labelTreatmentsAtScale = Number.NaN;
 let gridPaintScale = Number.NaN;
 
 function scheduleViewPaint(): void {
-  if (detailFrame !== undefined) return;
+  if (detailFrame !== undefined || previewFrozen || pageDisposed) return;
   detailFrame = requestAnimationFrame(() => {
     detailFrame = undefined;
     if (!stage) return;
@@ -864,51 +964,73 @@ function queueWheelZoom(inward: boolean, anchor: Point): void {
     wheelZoomFrame = undefined;
     const pending = pendingWheelZoom;
     pendingWheelZoom = undefined;
-    if (!pending || !stage || !canUseCanvasInput() || canvasInput?.blocksCamera() || activeDrags.size) return;
+    if (!pending || !stage || !canUseCanvasInput() || areas?.busy || canvasInput?.blocksCamera() || activeDrags.size) return;
     if (applyCameraAction(pending.factor, pending.anchor)) saveCamera();
   });
 }
 
+let snapToGuides = false;
 function initializeTheme(): void {
   const media = getSystemThemeMediaQuery();
+  const { signal } = rendererEvents;
   window.matchMedia?.('(forced-colors: active)')?.addEventListener('change', () => {
+    if (pageDisposed || previewFrozen) return;
     colors = readColors();
     updateCanvasColors();
-  });
-  const selector = document.querySelector<HTMLSelectElement>('[data-theme-select]');
-  const viewButton = document.querySelector<HTMLButtonElement>('[data-view-preferences]');
-  const popover = document.querySelector<HTMLElement>('[data-view-popover]');
-  const visibilityOptions = document.querySelector<HTMLFieldSetElement>('[data-wire-visibility]');
-  const detailOptions = document.querySelector<HTMLFieldSetElement>('[data-node-detail]');
-  const hiddenNote = document.querySelector<HTMLElement>('[data-wire-hidden-note]');
-  const directOptions = document.querySelector<HTMLFieldSetElement>('[data-direct-preferences]');
+  }, { signal });
+  const selector = root.querySelector<HTMLSelectElement>('[data-theme-select]');
+  const viewButton = root.querySelector<HTMLButtonElement>('[data-view-preferences]');
+  const popover = root.querySelector<HTMLElement>('[data-view-popover]');
+  const visibilityOptions = root.querySelector<HTMLFieldSetElement>('[data-wire-visibility]');
+  const detailOptions = root.querySelector<HTMLFieldSetElement>('[data-node-detail]');
+  const hiddenNote = root.querySelector<HTMLElement>('[data-wire-hidden-note]');
+  const directOptions = root.querySelector<HTMLFieldSetElement>('[data-direct-preferences]');
   if (directOptions) {
     directOptions.hidden = false;
-    const key = `nodel.konva.direct-style.v1:${location.origin}${location.pathname}`;
+    const key = `nodel.konva.direct-style.v1:${window.location.origin}${storagePathname}`;
     try {
-      const saved = localStorage.getItem(key);
+      const saved = window.localStorage.getItem(key);
       if (saved === 'straight' || saved === 'soft') directStyle = saved;
     } catch { /* Device preferences are optional. */ }
     for (const input of directOptions.querySelectorAll<HTMLInputElement>('[data-direct-style]')) {
       input.checked = input.value === directStyle;
       input.addEventListener('change', () => {
-        if (!input.checked || input.value === directStyle) return;
+        if (!ownsStoragePath() || !input.checked || input.value === directStyle) return;
         directStyle = input.value as DirectStyle;
-        try { localStorage.setItem(key, directStyle); } catch { /* Keep the in-memory choice. */ }
+        try { window.localStorage.setItem(key, directStyle); } catch { /* Keep the in-memory choice. */ }
         for (const edge of edgeById.values()) updateWireGeometry(edge);
         wireLayer?.batchDraw();
         flushTraceGeometry();
-      });
+      }, { signal });
     }
   }
-  const viewPrefs = readViewPreferences();
+  // The preference helper resolves the current URL. A retained view must
+  // not read or overwrite preferences for the route that replaced it.
+  const viewPrefs = ownsStoragePath() ? readViewPreferences() : readViewPreferences({ getItem: () => null });
+  const snap = root.querySelector<HTMLInputElement>('[data-snap-to-guides]');
+  snapToGuides = viewPrefs.snapToGuides === true;
+  if (snap) {
+    snap.checked = snapToGuides;
+    snap.addEventListener('change', () => {
+      snapToGuides = snap.checked;
+      if (ownsStoragePath()) saveViewPreferences({ ...readViewPreferences(), snapToGuides });
+    }, { signal });
+  }
+  const fade = root.querySelector<HTMLInputElement>('[data-wire-fade]');
+  if (fade) fade.checked = viewPrefs.fade ?? (viewPrefs.wireVisibility !== 'full');
+  if (directStyle === 'soft') {
+    root.querySelector('#topology-soft')?.removeAttribute('hidden');
+    root.querySelector('[data-more-styles]')?.setAttribute('aria-expanded', 'true');
+  }
   wireVisibility = viewPrefs.wireVisibility;
   nodeDetail = viewPrefs.nodeDetail;
   if (visibilityOptions) visibilityOptions.hidden = !readablePortsEnabled;
   if (detailOptions) detailOptions.hidden = !readablePortsEnabled;
   const renderViewChoices = () => {
-    document.querySelectorAll<HTMLInputElement>('[data-wire-visibility-choice]').forEach(input => { input.checked = input.value === wireVisibility; });
-    document.querySelectorAll<HTMLInputElement>('[data-node-detail-choice]').forEach(input => { input.checked = input.value === nodeDetail; });
+    const all = wireVisibility === 'adaptive' || wireVisibility === 'full';
+    if (fade) fade.disabled = !all;
+    root.querySelectorAll<HTMLInputElement>('[data-wire-visibility-choice]').forEach(input => { input.checked = input.value === (all ? 'all' : wireVisibility); });
+    root.querySelectorAll<HTMLInputElement>('[data-node-detail-choice]').forEach(input => { input.checked = nodeDetail === 'adaptive'; });
     if (hiddenNote) hiddenNote.hidden = wireVisibility !== 'hidden';
   };
   const applyNodeDetail = (detail: NodeDetail) => {
@@ -918,19 +1040,20 @@ function initializeTheme(): void {
     updateNodeDetailForScale(scale, true);
   };
   renderViewChoices();
-  document.querySelectorAll<HTMLInputElement>('[data-wire-visibility-choice]').forEach(input => input.addEventListener('change', () => {
-    if (!input.checked || (!readablePortsEnabled)) return;
-    wireVisibility = input.value as WireVisibility;
-    saveViewPreferences({ ...readViewPreferences(), wireVisibility });
+  visibilityOptions?.addEventListener('change', () => {
+    const mode = visibilityOptions.querySelector<HTMLInputElement>('[data-wire-visibility-choice]:checked')?.value;
+    if (!ownsStoragePath() || !readablePortsEnabled || !mode) return;
+    wireVisibility = mode === 'selected' || mode === 'hidden' ? mode : fade?.checked ? 'adaptive' : 'full';
+    saveViewPreferences({ ...readViewPreferences(), wireVisibility, ...(fade ? { fade: fade.checked } : {}) });
     syncWirePresentation();
     renderViewChoices();
-  }));
-  document.querySelectorAll<HTMLInputElement>('[data-node-detail-choice]').forEach(input => input.addEventListener('change', () => {
-    if (!input.checked || !readablePortsEnabled) return;
-    applyNodeDetail(input.value as NodeDetail);
+  }, { signal: rendererEvents.signal });
+  root.querySelectorAll<HTMLInputElement>('[data-node-detail-choice]').forEach(input => input.addEventListener('change', () => {
+    if (!ownsStoragePath() || !readablePortsEnabled) return;
+    applyNodeDetail(input.checked ? 'adaptive' : 'full');
     saveViewPreferences({ ...readViewPreferences(), nodeDetail });
     renderViewChoices();
-  }));
+  }, { signal: rendererEvents.signal }));
   if (viewButton && popover) {
     const closePopover = (restoreFocus = false) => {
       popover.hidden = true;
@@ -938,40 +1061,51 @@ function initializeTheme(): void {
       if (restoreFocus) viewButton.focus();
     };
     const isViewFocus = (target: EventTarget | null) => target instanceof Element && !!target.closest('.view-preferences');
+    const position = () => {
+      if (popover.hidden) return;
+      const bounds = viewButton.getBoundingClientRect();
+      const { width, height } = popover.getBoundingClientRect();
+      popover.style.left = `${Math.max(12, Math.min(bounds.right - width, window.innerWidth - width - 12))}px`;
+      popover.style.top = `${Math.max(12, Math.min(bounds.bottom + 7, window.innerHeight - height - 12))}px`;
+    };
+    const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(position);
+    resize?.observe(popover);
+    signal.addEventListener('abort', () => resize?.disconnect(), { once: true });
     viewButton.addEventListener('click', () => {
       const open = popover.hidden;
       popover.hidden = !open;
       viewButton.setAttribute('aria-expanded', String(open));
       if (open) {
-        const bounds = viewButton.getBoundingClientRect();
-        const width = popover.getBoundingClientRect().width;
-        const height = popover.getBoundingClientRect().height;
-        popover.style.left = `${Math.max(12, Math.min(bounds.right - width, window.innerWidth - width - 12))}px`;
-        popover.style.top = `${Math.max(12, Math.min(bounds.bottom + 7, window.innerHeight - height - 12))}px`;
+        position();
         popover.querySelector<HTMLElement>('input:checked, select')?.focus();
       }
-    });
-    document.addEventListener('keydown', event => {
+    }, { signal });
+    root.addEventListener('keydown', event => {
       if (event.key === 'Escape' && !popover.hidden) {
         event.preventDefault();
         event.stopPropagation();
         closePopover(true);
       }
-    }, true);
+    }, { capture: true, signal });
     document.addEventListener('focusin', event => {
       if (!popover.hidden && !isViewFocus(event.target)) closePopover();
-    });
+    }, { signal });
     document.addEventListener('pointerdown', event => {
       if (!popover.hidden && event.target instanceof Node && !popover.contains(event.target) && !viewButton.contains(event.target)) closePopover();
+    }, { signal });
+    window.addEventListener('resize', position, { signal });
+  }
+  if (viewButton) viewButton.disabled = false;
+  if (hosted) {
+    selector?.closest('label')?.setAttribute('hidden', '');
+    const observer = new MutationObserver(() => {
+      if (previewFrozen || pageDisposed) return;
+      colors = readColors();
+      updateCanvasColors();
     });
-    window.addEventListener('resize', () => {
-      if (popover.hidden) return;
-      const bounds = viewButton.getBoundingClientRect();
-      const width = popover.getBoundingClientRect().width;
-      const height = popover.getBoundingClientRect().height;
-      popover.style.left = `${Math.max(12, Math.min(bounds.right - width, window.innerWidth - width - 12))}px`;
-      popover.style.top = `${Math.max(12, Math.min(bounds.bottom + 7, window.innerHeight - height - 12))}px`;
-    });
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    signal.addEventListener('abort', () => observer.disconnect(), { once: true });
+    return;
   }
   // data-theme is the resolved color (including before first paint), not the user's choice.
   let preference: NodelTheme | 'system';
@@ -983,13 +1117,13 @@ function initializeTheme(): void {
   setPreference(getStoredTheme() ?? 'system');
   media?.addEventListener('change', () => {
     if (preference === 'system') setPreference('system');
-  });
+  }, { signal });
   window.addEventListener('pageshow', (event) => {
     if (event.persisted && preference === 'system') setPreference('system');
-  });
+  }, { signal });
   window.addEventListener('storage', (event) => {
     if (event.key === THEME_STORAGE_KEY || event.key === null) setPreference(getStoredTheme() ?? 'system');
-  });
+  }, { signal });
   selector?.addEventListener('change', () => {
     if (selector.value === 'system') {
       try { window.localStorage.removeItem(THEME_STORAGE_KEY); } catch { /* Preference storage is optional. */ }
@@ -998,8 +1132,7 @@ function initializeTheme(): void {
       storeTheme(selector.value);
       setPreference(selector.value);
     }
-  });
-  if (viewButton) viewButton.disabled = false;
+  }, { signal });
 }
 
 function drawWirePath(context: Konva.Context, curves: readonly Curve[], dashed = false): void {
@@ -1075,7 +1208,7 @@ function flushTraceGeometry(): void {
   traceLayer?.drawScene();
 }
 
-export function wireRoutingStatus() {
+function wireRoutingStatus() {
   const pending = Math.max(0, edgeById.size - wireGeometry.size);
   const gesture = !!layoutLease || canvasGestureBusy() || canvasInput?.hasPress() === true;
   return { ready: !pending && routeDrawnAt !== null && !previewFrozen && !pageDisposed && !gesture, pending,
@@ -1084,6 +1217,7 @@ export function wireRoutingStatus() {
 }
 
 function publishRouteStatus(): void {
+  if (pageDisposed) return;
   const status = wireRoutingStatus();
   const ready = String(status.ready), detail = JSON.stringify(status);
   if (stageHost.dataset.routeReady !== ready) stageHost.dataset.routeReady = ready;
@@ -1409,15 +1543,15 @@ function socketAtLocalPoint(nodeId: string, local: Point): PortRow | undefined {
 }
 
 type CanvasPressKind = 'native' | 'socket' | 'wire' | 'control' | 'card' | 'marquee' | 'pan' | 'resize' | 'blocked';
-type WireHit = { edge: FixtureEdge; ink: RenderedWire; historical: boolean; identity: string };
+type WireHit = { edge: FixtureEdge; identity: string };
 
 function wireTargets(point: Point, target: Konva.Shape | null): WireHit[] | undefined {
   if (!stage || !target?.hasName('topology-wire')) return;
   const world = stage.getAbsoluteTransform().copy().invert().point(point);
   const ids = wirePicking?.at(world, id => wireHitEnabled(id) ? wireGeometry.get(id) : undefined) ?? [target.id()];
   return ids.flatMap(id => {
-    const edge = edgeById.get(id), ink = wireGeometry.get(id);
-    return edge && ink && wireHitEnabled(id) ? [{ edge, ink, historical: !!edge.historical, identity: bindingIdentity(edge) }] : [];
+    const edge = edgeById.get(id);
+    return edge && wireGeometry.has(id) && wireHitEnabled(id) ? [{ edge, identity: bindingIdentity(edge) }] : [];
   });
 }
 
@@ -1427,7 +1561,8 @@ interface CanvasPress {
   readonly start: Point;
   readonly additive: boolean;
   readonly target?: Konva.Shape | null;
-  readonly wireHits?: readonly WireHit[] | undefined;
+  readonly wireHits?: ReadonlyMap<string, string> | undefined;
+  readonly inspectionRevision: number;
   readonly cardId?: string;
   readonly titleHref?: string | undefined;
   readonly camera: Readonly<Konva.Transform>;
@@ -1450,6 +1585,50 @@ function isCanvasControl(shape: Konva.Shape | null): boolean {
     !!shape.findAncestor((node: Konva.Node) => node.name().startsWith('overflow-rail-')));
 }
 
+function refreshAreas(): void {
+  if (!areas || layoutLease || previewFrozen || pageDisposed) return;
+  areas.refresh();
+  const note = root.querySelector<HTMLElement>('[data-arrange-areas]');
+  if (note) note.hidden = !rememberedState?.areas.size;
+}
+
+/** Area commands share the scene lease, durable revision check and recovery
+ * shell with card edits. Never publish a draft or inverse on a failed write. */
+function changeArea(before: LayoutArea | undefined, after: LayoutArea | undefined,
+  inverse?: ReplayableArea, done?: () => void): boolean {
+  const state = rememberedState;
+  const id = (after ?? before)?.id;
+  const active = sceneGenerationActive;
+  if (!id || !state || !canUseCanvasInput('layout') || state.loading || state.conflicted || canvasGestureBusy()) return false;
+  const current = () => active() && (!inverse || layoutUndo === inverse) &&
+    sameRememberedRow(state.areas.get(id) ?? null, before ?? null);
+  if (!current()) { announceLayoutUndo?.('Cannot edit: the area changed.'); return false; }
+  const delta = { areas: new Map([[id, after ?? null]]) };
+  return layoutShell()?.saveGroupLayout(async temporary => {
+    const unsaved = temporary || state.temporaryLayout;
+    let publicationFailure: LayoutCommandResult | undefined;
+    const result = await runLayoutCommand<LayoutCommandResult>(active, check => {
+      if (!current() || !check()) return { status: 'obsolete' };
+      return unsaved ? state.validateTemporaryLayout(delta) : state.commitLayout(delta, () => check() && current());
+    }, localOnly => {
+      const publication = state.publishLayout(delta, localOnly);
+      if (publication.status !== 'published') { publicationFailure = publication; return; }
+      areas?.cancel();
+      invalidateCardMovement();
+      if (inverse) done?.();
+      else {
+        layoutUndo = { kind: 'area', before, after };
+        announceLayoutUndo?.(`${!after ? 'Area deleted' : before ? 'Area updated' : 'Area created'} · Undo`);
+      }
+    }, unsaved, true);
+    const outcome = publicationFailure ?? result;
+    if (unsaved && active() && outcome.status === 'failed' && outcome.warning.section === 'areas') {
+      announceLayoutUndo?.(outcome.warning.code === 'limit' ? 'Area limit reached. No area change was applied.' : 'Invalid area edit. No area change was applied.');
+    }
+    return outcome;
+  }, 'area') ?? false;
+}
+
 function installCanvasInput(beginMove: BeginSelectionMove) {
   let press: CanvasPress | undefined;
   let frame: number | undefined;
@@ -1458,7 +1637,7 @@ function installCanvasInput(beginMove: BeginSelectionMove) {
   let gripClick: { nodeId: string; event: PointerEvent } | undefined;
 
   const down = (event: PointerEvent) => {
-    if (!event.isPrimary || press) { event.preventDefault(); event.stopPropagation(); return; }
+    if (!event.isPrimary || press || areas?.busy) { event.preventDefault(); event.stopPropagation(); return; }
     const select = moveSelection.tool === 'select';
     const point = canvasPoint(event, true);
     if (!stage || !point) return;
@@ -1471,20 +1650,33 @@ function installCanvasInput(beginMove: BeginSelectionMove) {
     const target = stage.getIntersection(point);
     const group = target?.findAncestor('.topology-card') as Konva.Group | undefined;
     const grip = event.button === 0 && group && stage.scaleX() >= MIN_RESIZE_GRIP_SCALE && target === resizeGrips.get(group.id());
-    const resize = grip ? beginFootprintResize(group.id()) : undefined;
+    const resize = grip && canUseCanvasInput('layout') ? beginFootprintResize(group.id()) : undefined;
     if (!resize) gripClick = undefined;
     const socket = event.button === 0 ? socketAtPoint(point, target) : undefined;
     const wireHits = event.button === 0 && !socket ? wireTargets(point, target) : undefined;
+    if (areas && !target && !wireHits && !socket && !spacePress && areas.down(event, point)) {
+      suppressNative = true;
+      // A wheel queued before down must not change the captured transform,
+      // even if the area press finishes before that frame runs.
+      pendingWheelZoom = undefined;
+      focusCanvasFromPointer();
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (group || socket || wireHits) areas?.cancel();
     const kind = grip ? resize ? 'resize' : 'blocked' : socket ? 'socket' : wireHits ? 'wire' : event.button === 0 && isCanvasControl(target) ? 'control' : !select ? 'native'
       : group ? 'card' : !target ? spacePress ? 'pan' : 'marquee' : 'blocked';
     suppressNative = kind !== 'native';
     socketGesture.begin(event, socket);
-    press = { kind, origin: event, start: point, additive: event.shiftKey, target, wireHits,
+    press = { kind, origin: event, start: point, additive: event.shiftKey, target,
+      wireHits: wireHits && new Map(wireHits.map(({ edge, identity }) => [edge.id, identity])), inspectionRevision: inspection.revision,
       ...(resize ? { resize } : {}),
       camera: stage.getAbsoluteTransform().copy(),
       ...(kind === 'native' && group ? { titleHref: cardTitleAt(group, point)?.href } : {}),
       ...(socket ? { socket, cardId: socket.nodeId } : group ? { cardId: group.id() } : {}),
       ...(kind === 'card' || kind === 'marquee' ? { selectedAtStart: moveSelection.snapshot.selected } : {}), moved: false };
+    watchPress();
     publishRouteStatus();
     if (kind === 'native' || (kind === 'socket' && !select)) {
       const nativeDrag = group ?? stage;
@@ -1516,6 +1708,11 @@ function installCanvasInput(beginMove: BeginSelectionMove) {
   };
   const compatibilityDown = (event: MouseEvent | TouchEvent) => {
     const touch = 'touches' in event;
+    if (previewFrozen || pageDisposed) {
+      event.stopPropagation();
+      if (touch && event.cancelable) event.preventDefault();
+      return;
+    }
     if (press && !press.compatibilityOrigin && (press.origin.pointerType === 'touch') === touch &&
       (touch ? event.touches.length === 1 : event.button === press.origin.button)) {
       press.compatibilityOrigin = event;
@@ -1594,7 +1791,7 @@ function installCanvasInput(beginMove: BeginSelectionMove) {
     if (owner.nativeDrag && owner.inverse && owner.clientScale) owner.nativeDelta = nativeDelta(owner, event);
     const startNative = () => {
       const origin = owner.compatibilityOrigin;
-      if (!origin || !owner.nativeDrag || !stage || Konva.isDragging()) return;
+      if (!origin || !owner.nativeDrag || !stage || owner.nativeDrag.isDragging()) return;
       const pointerId = 'changedTouches' in origin ? origin.changedTouches[0]?.identifier : undefined;
       stage.setPointersPositions(origin);
       owner.nativeDrag.startDrag({ evt: origin, pointerId });
@@ -1625,6 +1822,7 @@ function installCanvasInput(beginMove: BeginSelectionMove) {
 
   const release = (owner: CanvasPress) => {
     press = undefined;
+    stopWatchingPress();
     if (frame !== undefined) cancelAnimationFrame(frame);
     frame = undefined;
     if (stageHost.hasPointerCapture?.(owner.origin.pointerId)) stageHost.releasePointerCapture(owner.origin.pointerId);
@@ -1656,6 +1854,9 @@ function installCanvasInput(beginMove: BeginSelectionMove) {
     const camera = stage.getAbsoluteTransform().getMatrix();
     const sameCamera = owner.camera.getMatrix().every((value, index) => value === camera[index]);
     const clicked = !owner.moved && !Konva.isDragging() && sameCamera && owner.origin.button === event.button ? releasePoint : undefined;
+    const mayInspect = owner.inspectionRevision === inspection.revision;
+    const cardBody = (id: string): boolean => !!clicked && target === cardShapes.get(id)?.rect &&
+      cardGroups.get(id)?.isVisible() === true && !socketAtPoint(clicked, target);
     if (owner.resize && owner.moved) renderMove(owner, cardPointer(owner, event));
     release(owner);
     queueMicrotask(resumeFootprintWork);
@@ -1677,36 +1878,35 @@ function installCanvasInput(beginMove: BeginSelectionMove) {
       return;
     }
     if (owner.kind === 'native') {
-      if (!clicked || target !== owner.target) return;
-      if (!target && event.button === 0) { bindingChooser?.close(false); setSelection({}); return; }
+      if (!clicked || !mayInspect) return;
+      if (!owner.target && !target && event.button === 0 && !owner.additive) { bindingChooser?.close(false); setSelection({}); return; }
       const node = owner.cardId ? nodeById.get(owner.cardId) : undefined;
       const group = owner.cardId ? cardGroups.get(owner.cardId) : undefined;
-      if (!node || !group || target?.findAncestor('.topology-card') !== group || socketAtPoint(clicked, target)) return;
+      if (!node || !group || !cardBody(node.id)) return;
       const title = cardTitleAt(group, clicked);
       if (title?.href !== owner.titleHref) return;
       if (title && (event.button === 0 || event.button === 1)) { navigateToTitle(node, event); return; }
       if (event.button !== 0) return;
-      setSelection({ nodeId: node.id }, 'pointer');
+      setKeyboardCard(node.id);
       refreshActiveCardDescription();
-      openBindingInspector({ nodeId: node.id });
-      bindingChooser?.clearBindingHighlight();
+      if (!owner.additive) { setTrace(); openBindingInspector({ nodeId: node.id }); }
       return;
     }
     if (owner.kind === 'socket') {
       const hit = socketGesture.finish(event, () => socketInPressBasis(owner, event));
       // Socket ownership has its own press-time coordinate basis so unrelated
       // resize/enrichment cannot move the logical port out from under a tap.
-      if (hit && releasePoint) tracePort({ nodeId: hit.nodeId, portId: hit.portId }, hit.slot.port.label);
-    } else if (owner.kind === 'wire' && clicked) {
+      if (hit && releasePoint && mayInspect) tracePort({ nodeId: hit.nodeId, portId: hit.portId }, hit.slot.port.label);
+    } else if (owner.kind === 'wire' && clicked && mayInspect) {
       const hits = wireTargets(clicked, target);
-      if (hits?.length && hits.length === owner.wireHits?.length && hits.every(({ edge, ink, historical, identity }, i) => {
-        const before = owner.wireHits![i]!;
-        return edge === before.edge && ink === before.ink && historical === before.historical && identity === before.identity;
-      })) {
+      // Geometry and evidence may republish during a press. Both physical hit
+      // tests must still identify exactly the same set of logical bindings.
+      if (hits?.length && hits.length === owner.wireHits?.size && hits.every(({ edge, identity }) => owner.wireHits?.get(edge.id) === identity)) {
         const first = hits[0]!.edge;
         if (hits.length === 1) {
-          setTrace({ edgeId: first.id });
-          openBindingInspector({ nodeId: first.ownerId ?? first.from.nodeId, binding: { id: first.id, identity: hits[0]!.identity } });
+          const nodeId = first.ownerId ?? first.from.nodeId;
+          setKeyboardCard(nodeId);
+          openBindingInspector({ nodeId, binding: { id: first.id, identity: hits[0]!.identity } });
         } else openBindingChooser({ nodeId: first.from.nodeId, overlap: new Map(hits.map(({ edge, identity }) => [edge.id, identity])) });
       }
     } else if (owner.kind === 'control' && clicked && target && target === owner.target) {
@@ -1718,25 +1918,25 @@ function installCanvasInput(beginMove: BeginSelectionMove) {
       if (owner.moved) moveSelection.finishMarquee(event.pointerId, marquee(owner, point).hits);
       else {
         moveSelection.finishGesture(event.pointerId);
-        if (clicked && !target) {
-          bindingChooser?.close(false);
-          if (!owner.additive) { moveSelection.clear(); setSelection({}); }
+        if (clicked && !target && !owner.additive) {
+          moveSelection.clear();
+          if (mayInspect) { bindingChooser?.close(false); setSelection({}); }
         }
       }
     } else if (owner.kind === 'card') {
       if (owner.move) owner.move.finish(owner.inverse!.point(cardPointer(owner, event)));
       moveSelection.finishGesture(event.pointerId);
-      if (clicked && owner.cardId && target === owner.target && target?.findAncestor('.topology-card')?.id() === owner.cardId && !socketAtPoint(clicked, target)) {
+      if (owner.cardId && cardBody(owner.cardId)) {
         moveSelection.clickCard(owner.cardId, owner.additive);
-        setSelection({ nodeId: owner.cardId, trace: owner.additive ? trace.target : undefined }, 'keyboard');
+        setKeyboardCard(owner.cardId);
         refreshActiveCardDescription();
-        if (!owner.additive && bindingChooser?.inspecting) openBindingInspector({ nodeId: owner.cardId });
+        if (!owner.additive && mayInspect) { setTrace(); openBindingInspector({ nodeId: owner.cardId }); }
       }
     } else if (owner.kind === 'pan') {
       if (owner.moved) renderMove(owner, cardPointer(owner, event));
       settlePan(false);
       moveSelection.finishGesture(event.pointerId);
-      if (clicked && !target) bindingChooser?.close(false);
+      if (clicked && !target && mayInspect) bindingChooser?.close(false);
     }
   };
   const cancel = (event?: PointerEvent) => {
@@ -1766,23 +1966,38 @@ function installCanvasInput(beginMove: BeginSelectionMove) {
     moveSelection.cancelGesture(owner.origin.pointerId);
     return true;
   };
-  const blur = () => { cancelCanvasInput(); };
-  stageHost.addEventListener('pointerdown', down, true);
-  stageHost.addEventListener('mousedown', compatibilityDown, true);
-  stageHost.addEventListener('touchstart', compatibilityDown, { capture: true, passive: false });
-  window.addEventListener('pointermove', move, true);
-  window.addEventListener('pointerup', up, true);
-  window.addEventListener('pointercancel', cancel, true);
-  stageHost.addEventListener('lostpointercapture', cancel, true);
-  window.addEventListener('blur', blur);
-  stageHost.addEventListener('blur', blur);
+  const blur = (event: FocusEvent) => { cancelCanvasInput(event.currentTarget === stageHost ? event.relatedTarget : null); };
+  // Delivery outside the stage is required only during an owned press.
+  function watchPress() {
+    window.addEventListener('pointermove', move, true);
+    window.addEventListener('pointerup', up, true);
+    window.addEventListener('pointercancel', cancel, true);
+    window.addEventListener('blur', blur);
+  }
+  function stopWatchingPress() {
+    window.removeEventListener('pointermove', move, true);
+    window.removeEventListener('pointerup', up, true);
+    window.removeEventListener('pointercancel', cancel, true);
+    window.removeEventListener('blur', blur);
+  }
+  const signal = rendererEvents.signal;
+  stageHost.addEventListener('pointerdown', down, { capture: true, signal });
+  stageHost.addEventListener('mousedown', compatibilityDown, { capture: true, signal });
+  stageHost.addEventListener('touchstart', compatibilityDown, { capture: true, passive: false, signal });
+  stageHost.addEventListener('lostpointercapture', cancel, { capture: true, signal });
+  stageHost.addEventListener('blur', blur, { signal });
   return {
     cancel,
     bindingChanged(edge: FixtureEdge) {
       const socket = press?.socket;
+      const keyboardSocket = spacePress?.trace?.port;
+      const touches = (point: SocketId) => sameSocket(point, edge.from) || sameSocket(point, edge.to);
       // A slot may retain its identity while its binding is removed, added,
       // or retargeted. Disarm its tap/handoff without releasing pointer ownership.
-      if (socket && (sameSocket(socket, edge.from) || sameSocket(socket, edge.to))) socketGesture.cancel();
+      if (socket && touches(socket)) socketGesture.cancel();
+      // Apply the same guard to held Space. Evidence-only promotion updates
+      // the exact binding in place without calling bindingChanged.
+      if (spacePress && keyboardSocket && touches(keyboardSocket)) spacePress.trace = undefined;
     },
     blocksCamera: () => !!press && (press.kind === 'card' || press.kind === 'marquee' || press.kind === 'pan' || press.kind === 'resize'),
     resizingCard: (id?: string) => !!press?.resize && (id === undefined || press.cardId === id),
@@ -1791,18 +2006,7 @@ function installCanvasInput(beginMove: BeginSelectionMove) {
     hasPress: () => press !== undefined,
     nativeCardDelta: (id: string) => press?.cardId === id ? press.nativeDelta : undefined,
     allowsClick: (event: Event) => event === controlEvent || (!suppressNative && !fromCompatibilityTouch(event)),
-    dispose() {
-      cancel();
-      stageHost.removeEventListener('pointerdown', down, true);
-      stageHost.removeEventListener('mousedown', compatibilityDown, true);
-      stageHost.removeEventListener('touchstart', compatibilityDown, true);
-      window.removeEventListener('pointermove', move, true);
-      window.removeEventListener('pointerup', up, true);
-      window.removeEventListener('pointercancel', cancel, true);
-      stageHost.removeEventListener('lostpointercapture', cancel, true);
-      window.removeEventListener('blur', blur);
-      stageHost.removeEventListener('blur', blur);
-    }
+    dispose() { cancel(); stopWatchingPress(); }
   };
 }
 
@@ -2079,7 +2283,7 @@ function updatePortWindows(changes: ReadonlyMap<string, readonly string[]>, refr
       activePortId = undefined;
     }
     if (nodeId === keyboardCardId || nodeId === hoveredCardId) refreshActiveCardDescription();
-    if (nodeId === selectedNode) syncPortsControl();
+    if (nodeId === (keyboardCardId ?? inspection.primary)) syncPortsControl();
     cardLayer?.batchDraw();
   }
   settleSceneWires(dirty);
@@ -2179,6 +2383,45 @@ function sameMountedMember({ node, group }: MoveMember): boolean {
   return nodeById.get(node.id) === node && cardGroups.get(node.id) === group && group.getStage() === stage;
 }
 
+let alignmentOverlay: ReturnType<typeof createAlignmentOverlay> | undefined;
+let invalidateAlignmentCard: ((id: string) => void) | undefined;
+let invalidateAlignmentView: (() => void) | undefined;
+
+function alignmentCardRect(id: string): AlignmentRect | undefined {
+  const group = cardGroups.get(id), body = cardShapes.get(id)?.rect;
+  if (!stage || !group || group.getStage() !== stage || !group.isVisible() || body?.getParent() !== group) return;
+  return { x: group.x(), y: group.y(), width: body.width(), height: body.height() };
+}
+
+function alignmentViewport(): AlignmentRect | undefined {
+  if (!stage || !viewportDrawable) return;
+  const scale = stage.scaleX();
+  if (!(scale > 0) || scale !== stage.scaleY() || stage.rotation() || stage.skewX() || stage.skewY() || stage.offsetX() || stage.offsetY()) return;
+  return { x: -stage.x() / scale, y: -stage.y() / scale, width: stage.width() / scale, height: stage.height() / scale };
+}
+
+function alignmentMoveBounds(members: readonly MoveMember[]): AlignmentRect | undefined {
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+  for (const { node, before } of members) {
+    const body = cardShapes.get(node.id)?.rect;
+    if (!body) return;
+    left = Math.min(left, before.x); top = Math.min(top, before.y);
+    right = Math.max(right, before.x + body.width()); bottom = Math.max(bottom, before.y + body.height());
+  }
+  return { x: left, y: top, width: right - left, height: bottom - top };
+}
+
+const sameAlignmentRect = (a: AlignmentRect | undefined, b: AlignmentRect | undefined): boolean =>
+  a === b || !!a && !!b && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+
+function setAlignmentInk(ink?: GuideInk): void {
+  const overlay = alignmentOverlay, layer = traceLayer;
+  if (!overlay || !layer || !overlay.set(ink)) return;
+  // Hiding wires must not hide the card movement overlay.
+  layer.withoutAutoDraw(() => layer.visible(wireVisibility !== 'hidden' || !!ink));
+  layer.batchDrawScene();
+}
+
 function settleSceneWires(ids: Iterable<string>): void {
   let changed = false;
   for (const id of ids) {
@@ -2257,7 +2500,7 @@ function commitSessionPositions(positions: ReadonlyMap<string, SessionCardPositi
     if (point.pinned) pins.add(id); else pins.delete(id);
   }
   const rows = new Map(mergeSessionCardPositions(nodeById, pins, pendingLayoutCards, (id, point) => positions.get(id) ?? point));
-  const saved = saveSessionLayout(getSessionStorage, rows, camera, new Set(rows.keys()));
+  const saved = saveSessionLayout(getSessionStorage, rows, camera, new Set(rows.keys()), storagePathname);
   if (saved !== 'saved') return { status: 'failed', warning: { section: 'storage', code: saved } };
   sessionLayoutWriter?.cancel();
   pendingSessionMoveIds.clear();
@@ -2272,7 +2515,7 @@ function useTemporarySessionLayout(): void {
 }
 
 function beginSceneMovement(anchorId: string, ids: readonly string[], native: boolean): SceneMovement | undefined {
-  if (activeCardMovement || !canUseCanvasInput() || !viewportDrawable) return;
+  if (activeCardMovement || !canUseCanvasInput('layout') || !viewportDrawable) return;
   const members = [...new Set(ids)].map(movementMember);
   if (members.some(member => !member)) return;
   const mounted = members as MoveMember[];
@@ -2285,14 +2528,61 @@ function beginSceneMovement(anchorId: string, ids: readonly string[], native: bo
   // Discovery maintains this set on binding add/remove/retarget.
   const frameWires = incidentMovementEdges(ids, incidentEdges);
   const origin = { x: 0, y: 0 };
+  const snap = snapToGuides;
+  const movingIds = new Set(mounted.map(({ node }) => node.id));
+  const guideIndex = new AlignmentGuideIndex();
+  const guideCards = new Map<string, AlignmentRect>();
+  const dirtyGuideCards = new Set<string>();
+  let movingBounds = alignmentMoveBounds(mounted);
+  let previousGuides: AlignmentHints = {};
   let delta = origin;
-  let pending: Point | undefined;
+  let lastRaw: Point | undefined;
   let frame: number | undefined;
+  const refreshGuideCard = (id: string) => {
+    if (movingIds.has(id)) return;
+    const ref = alignmentCardRect(id);
+    if (sameAlignmentRect(ref, guideCards.get(id))) return;
+    if (ref) { guideCards.set(id, ref); guideIndex.set(id, ref); }
+    else { guideCards.delete(id); guideIndex.remove(id); }
+    const { x, y } = previousGuides;
+    if (x?.key === id || y?.key === id) previousGuides = { ...(x && x.key !== id && { x }), ...(y && y.key !== id && { y }) };
+  };
+  for (const id of cardGroups.keys()) refreshGuideCard(id);
   finishPortWheel();
   for (const { node, before } of mounted) activeDrags.set(node.id, { origin: before });
   setPersistenceGesture(true);
   const valid = () => viewportDrawable && canUseCanvasInput() && mounted.every(member => sameMountedMember(member) && member.group.isVisible());
   const pointAt = (before: Point, next: Point) => ({ x: next.x ? before.x + next.x : before.x, y: next.y ? before.y + next.y : before.y });
+  const groupSample = (point: Point): Point | undefined => {
+    const shown = pointAt(anchor.before, delta);
+    if (shown.x === point.x && shown.y === point.y) return;
+    // A programmatic change on one axis must not feed back snapped ink on the other.
+    return {
+      x: shown.x === point.x ? lastRaw?.x ?? 0 : point.x - anchor.before.x,
+      y: shown.y === point.y ? lastRaw?.y ?? 0 : point.y - anchor.before.y,
+    };
+  };
+  const resolve = (raw: Point): { next: Point; ink?: GuideInk } => {
+    const free = clampMovementDelta(raw, range);
+    const viewport = alignmentViewport();
+    if ((!free.x && !free.y) || !movingBounds || !stage || !viewport) {
+      previousGuides = {};
+      return { next: free };
+    }
+    for (const id of dirtyGuideCards) refreshGuideCard(id);
+    dirtyGuideCards.clear();
+    const result = resolveAlignmentGuides(guideIndex, movingBounds, raw, { scale: stage.scaleX(), range, previous: previousGuides, viewport });
+    const reference = (axis: 'x' | 'y') => {
+      const hint = result.hints[axis];
+      const ref = hint && guideCards.get(hint.key);
+      // A pending drop must not retain a correction to a detached or changed shape.
+      return hint && ref && sameAlignmentRect(ref, alignmentCardRect(hint.key)) ? { hint, rect: ref } : undefined;
+    };
+    const x = reference('x'), y = reference('y');
+    previousGuides = { ...(x && { x: x.hint }), ...(y && { y: y.hint }) };
+    const next = { x: snap && x ? result.snapped.x : free.x, y: snap && y ? result.snapped.y : free.y };
+    return x || y ? { next, ink: { moving: { ...movingBounds, ...pointAt(movingBounds, next) }, snap, x, y } } : { next };
+  };
   const applyDelta = (next: Point, wires: Iterable<string> = frameWires) => {
     for (const member of mounted) if (sameMountedMember(member)) {
       const { node, group, before } = member;
@@ -2301,12 +2591,23 @@ function beginSceneMovement(anchorId: string, ids: readonly string[], native: bo
     settleSceneWires(wires);
     cardLayer?.batchDraw();
   };
+  const requestMovementFrame = () => {
+    if (!lastRaw) return;
+    frame ??= requestAnimationFrame(() => {
+      frame = undefined;
+      if (lastRaw) movement.update(lastRaw);
+    });
+  };
   const settle = (raw?: Point, canceled = false) => {
     if (activeCardMovement !== movement) return;
     if (frame !== undefined) cancelAnimationFrame(frame);
-    const next = clampMovementDelta(raw ?? pending ?? delta, range);
-    const moved = !canceled && valid() && positiveViewport(stageHost.getBoundingClientRect()) && arrangePositionChanged(origin, next);
+    const canSettle = !canceled && valid() && positiveViewport(stageHost.getBoundingClientRect());
+    const next = canSettle ? resolve(raw ?? lastRaw ?? origin).next : origin;
+    const moved = canSettle && arrangePositionChanged(origin, next);
     activeCardMovement = undefined;
+    invalidateAlignmentCard = undefined;
+    invalidateAlignmentView = undefined;
+    setAlignmentInk();
     for (const { node } of mounted) activeDrags.delete(node.id);
     if (movementResize && stage) {
       stage.position({ x: stage.x() + movementResize.x, y: stage.y() + movementResize.y });
@@ -2339,9 +2640,12 @@ function beginSceneMovement(anchorId: string, ids: readonly string[], native: bo
       return;
     }
 
-    const shell = window.topologyStartupShell;
-    const transactional = oversizedSession || state?.needsLayoutTransaction(deltaToSave);
-    let showing = !transactional;
+    const shell = layoutShell();
+    // A hosted view can be retired before debounce; a same-document remount
+    // cannot recover the reload journal. Publish only after its CAS commits.
+    const durableMove = hosted && rememberedMove;
+    const oversized = oversizedSession || state?.needsLayoutTransaction(deltaToSave);
+    let showing = !durableMove && !oversized;
     const paint = (point: Point) => applyDelta(point, incidentMovementEdges(ids, incidentEdges));
     paint(showing ? next : origin);
     const current = () => active === sceneGenerationActive && active() && epoch === movementHintEpoch &&
@@ -2359,55 +2663,64 @@ function beginSceneMovement(anchorId: string, ids: readonly string[], native: bo
         localFraming?.bounds();
         recordSettledMove(mounted, previous, after, pendingPins);
       };
-      let staged = false;
       return runLayoutCommand(active, async check => {
         const ownsMove = () => check() && current();
         if (!ownsMove()) return { status: 'obsolete' };
         if (!state) return commitSessionPositions(new Map(after.map(point => [point.id, point])), ownsMove);
+        // Hosted moves are admitted only after readback, so no wait or staging.
+        if (durableMove) return state.commitLayout(deltaToSave, ownsMove);
         if (!state.needsLayoutTransaction(deltaToSave)) {
           const previous = before(), pendingPins = pins();
-          staged = state.operatorLayoutSettled(deltaToSave);
+          if (!state.operatorLayoutSettled(deltaToSave)) return { status: 'obsolete' };
           // Publish the history in the same turn as staging. If initial readback
           // completes next, its prior-pin reconciliation must see this record.
-          if (staged) publish(previous, pendingPins);
-          return staged ? { status: 'committed', revision: state.version } : { status: 'obsolete' };
+          publish(previous, pendingPins);
+          return { status: 'staged' };
         }
         restore();
         await state.waitForRead();
         return state.commitLayout(deltaToSave, ownsMove);
       }, unsaved => {
-        if (staged) return;
         const previous = before(), pendingPins = pins();
         if (state) state.publishLayout(deltaToSave, unsaved);
         else if (!state && unsaved) useTemporarySessionLayout();
         publish(previous, pendingPins);
       }, temporary || (state ? state.temporaryLayout : sessionLayoutTemporary), false, restore).then(result => {
-        if (result.status !== 'committed' && result.status !== 'temporary') restore();
+        if (result.status !== 'committed' && result.status !== 'temporary' && result.status !== 'staged') restore();
         return result;
       });
-    }, transactional ? 'group' : 'move')) restore();
+    }, oversized ? 'group' : 'move')) restore();
   };
   const movement: SceneMovement = {
     anchorId, before: anchor.before, native, frameWires,
-    update(raw) {
+    update(raw, groupPosition) {
       if (activeCardMovement !== movement) return;
       if (!valid()) { cancelCanvasInput(); return; }
-      const next = clampMovementDelta(raw, range);
-      if (next.x === delta.x && next.y === delta.y) return;
-      applyDelta(next);
+      const sample = groupPosition ? groupSample(raw) : raw;
+      if (!sample) return;
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      frame = undefined;
+      lastRaw = sample;
+      const { next, ink } = resolve(sample);
+      if (groupPosition || next.x !== delta.x || next.y !== delta.y) applyDelta(next);
       delta = next;
+      setAlignmentInk(ink);
     },
     queue(raw) {
-      pending = raw;
-      frame ??= requestAnimationFrame(() => {
-        frame = undefined;
-        if (pending) movement.update(pending);
-      });
+      if (activeCardMovement !== movement) return;
+      lastRaw = raw;
+      requestMovementFrame();
     },
-    finish: raw => settle(raw),
+    finish: (raw, groupPosition) => settle(groupPosition && raw ? groupSample(raw) : raw),
     cancel: () => settle(undefined, true),
   };
   activeCardMovement = movement;
+  invalidateAlignmentView = requestMovementFrame;
+  invalidateAlignmentCard = id => {
+    if (movingIds.has(id)) movingBounds = alignmentMoveBounds(mounted);
+    else dirtyGuideCards.add(id);
+    invalidateAlignmentView?.();
+  };
   publishRouteStatus();
   return movement;
 }
@@ -2419,7 +2732,7 @@ const beginSelectionMove: BeginSelectionMove = ({ anchorId, memberIds, startWorl
   return { update: point => movement.update(delta(point)), finish: point => movement.finish(delta(point)), cancel: () => movement.cancel() };
 };
 
-export function observeCardMovement(listener: (movement: CompletedCardMovement) => void): () => void {
+function observeCardMovement(listener: (movement: CompletedCardMovement) => void): () => void {
   movementObservers.add(listener);
   return () => { movementObservers.delete(listener); };
 }
@@ -2432,7 +2745,7 @@ function matchesMovementAfter({ record, members, generationActive }: ReplayableM
   });
 }
 
-export function canReplayCardMovement(record: CompletedCardMovement): boolean {
+function canReplayCardMovement(record: CompletedCardMovement): boolean {
   const movement = moveUndo();
   return movement?.record === record && !rememberedState?.conflicted &&
     canUseCanvasInput() && viewportDrawable && !canvasInput?.hasPress() && !canvasGestureBusy() &&
@@ -2440,7 +2753,7 @@ export function canReplayCardMovement(record: CompletedCardMovement): boolean {
 }
 
 /** Replay precisely this move's before-state. No history, camera or selection side effects. */
-export function replayCardMovement(record: CompletedCardMovement, done?: () => void): boolean {
+function replayCardMovement(record: CompletedCardMovement, done?: () => void): boolean {
   if (!canReplayCardMovement(record)) return false;
   const movement = moveUndo()!;
   if (localMode && readablePortsEnabled && !moveRestore(movement)) {
@@ -2463,7 +2776,7 @@ export function replayCardMovement(record: CompletedCardMovement, done?: () => v
     settleSceneWires(ids);
   };
   const state = rememberedState;
-  const shell = window.topologyStartupShell;
+  const shell = layoutShell();
   if (state && shell && !state.retired) {
     const capture = () => {
       const positions = new Map<string, SessionCardPosition>();
@@ -2598,7 +2911,7 @@ function rememberArrangement(proposal: LayoutProposal): void {
 
 function undoArrangement(undo: ReplayableArrange, done: () => void): boolean {
   const state = rememberedState;
-  const shell = window.topologyStartupShell;
+  const shell = layoutShell();
   if (!shell || !undo.generationActive()) return false;
   const readTargets = () => {
     if (layoutUndo !== undo || state?.loading || undo.generationActive !== sceneGenerationActive || !undo.generationActive()) return;
@@ -2659,7 +2972,7 @@ function updateHostGlyphKind(glyph: Konva.Group, kind: NonNullable<FixtureNode['
 function repaintHostGlyph(glyph: Konva.Group): void {
   const stroke = colors.muted;
   for (const child of glyph.getChildren()) {
-    if (child instanceof Konva.Text) continue;
+    if (child.name() === 'host-question-mark') continue;
     if (child instanceof Konva.Shape) child.stroke(stroke);
     if (child instanceof Konva.Circle) child.fill(colors.surface);
   }
@@ -2671,8 +2984,11 @@ function makeHostGlyph(node: FixtureNode): Konva.Group {
   glyph.add(new Konva.Line({ points: [0, 0, 0, -6, 7, -12, 14, -6, 14, 0, 10, 0, 10, -4, 4, -4, 4, 0, 0, 0], stroke, strokeWidth: 1.4, lineJoin: 'round', lineCap: 'round', name: 'host-house', visible: node.hostKind === 'local' }));
   glyph.add(new Konva.Line({ points: [0, 6, 14, -8, 9, -8], stroke, strokeWidth: 1.6, lineCap: 'round', lineJoin: 'round', name: 'host-arrow', visible: node.hostKind === 'remote' }));
   glyph.add(new Konva.Line({ points: [14, -8, 14, -3], stroke, strokeWidth: 1.6, lineCap: 'round', lineJoin: 'round', name: 'host-arrow', visible: node.hostKind === 'remote' }));
-  glyph.add(new Konva.Circle({ x: 7, y: -2, radius: 6, stroke, strokeWidth: 1.4, fill: colors.surface, name: 'host-question-badge', visible: node.hostKind === 'unknown' }));
-  glyph.add(new Konva.Text({ x: 2.5, y: -8.5, width: 9, text: '?', fontFamily: 'system-ui, sans-serif', fontSize: 11, fontStyle: 'bold', align: 'center', fill: cardSecondaryText(node), name: 'host-question-mark', visible: node.hostKind === 'unknown' }));
+  const badge = { x: 7, y: -2, visible: node.hostKind === 'unknown' };
+  glyph.add(new Konva.Circle({ ...badge, radius: 6, stroke, strokeWidth: 1.4, fill: colors.surface, name: 'host-question-badge' }));
+  // Centre the actual ink on the circle, independent of the system font's baseline.
+  glyph.add(new Konva.Path({ ...badge, name: 'host-question-mark', fill: cardSecondaryText(node),
+    data: 'M-2.4 -1.4 Q-2.4 -3.7 0 -3.7 Q2.4 -3.7 2.4 -1.6 C2.4 0 .7 0 .7 1.1 V1.4 H-.7 V1 C-.7 -.5 .9 -.6 .9 -1.6 Q.9 -2.4 0 -2.4 Q-.9 -2.4 -1 -1.4 Z M-.8 2.1 H.8 V3.7 H-.8 Z' }));
   return glyph;
 }
 
@@ -2717,7 +3033,7 @@ function headerTooltip(tooltip: string, linkLabel: string): string {
 }
 
 function refreshActiveCardDescription(): void {
-  const activeId = keyboardCardId ?? hoveredCardId;
+  const activeId = keyboardCardId ?? hoveredCardId ?? inspection.primary;
   const node = activeId ? nodeById.get(activeId) : undefined;
   const group = activeId ? cardGroups.get(activeId) : undefined;
   if (node && group) {
@@ -2732,7 +3048,7 @@ function refreshActiveCardDescription(): void {
         (portWindowMode === 'chooser' ? '' : ' Shift and Page Up or Page Down move by row.') : '';
     const port = activePortId ? logicalVisiblePort(node, activePortId) : undefined;
     const portDetail = port ? `Port: ${port.label}. Space traces this port.` : '';
-    const inspectionKeys = localMode ? 'Press [ and ] to inspect port names; P opens ports and bindings.' : 'Press [ and ] to inspect port names.';
+    const inspectionKeys = 'Press [ and ] to inspect port names; P opens ports and bindings.';
     const detail = [node.tooltip, linkLabel, ...overflow, portDetail, inspectionKeys, portKeys].filter(Boolean).join(' ');
     const description = `${node.name}. ${detail}`;
     const rail = !keyboardCardId && hoveredRail?.nodeId === node.id ? hoveredRail : undefined;
@@ -2816,7 +3132,7 @@ function makeCard(node: FixtureNode): Konva.Group {
   const height = cardHeight(node);
   const Group = readablePortsEnabled ? ViewportCard : Konva.Group;
   const group = new Group({ x: node.x, y: node.y, draggable: moveSelection.tool === 'pan', id: node.id, name: 'topology-card' });
-  const rect = new Konva.Rect({ x: 0, y: 0, width: node.width, height, stroke: '#000', cornerRadius: CARD_RADIUS,
+  const rect = new Konva.Rect({ x: 0, y: 0, width: node.width, height, stroke: '#000', strokeWidth: 1, cornerRadius: CARD_RADIUS,
     shadowColor: '#142536', shadowBlur: 11, shadowOpacity: 0.1, shadowOffsetY: 3, perfectDrawEnabled: false });
   rect.sceneFunc(context => {
     // Fill and shadow only. The stroke attribute is for the original hit path.
@@ -2829,8 +3145,11 @@ function makeCard(node: FixtureNode): Konva.Group {
   const header = new Konva.Rect({ width: node.width, height: CARD_HEADER_HEIGHT, listening: false, sceneFunc(context) {
     const native = context._context;
     const scale = cardScaleInk(), width = rect.width(), height = rect.height();
-    const active = selectedNode === node.id || connectionFocusCards.has(node.id);
-    const line = insetCardStroke(width, height, active ? scale.active : scale.normal);
+    const primary = inspection.primary === node.id;
+    const connected = !primary && connectionFocusCards.has(node.id);
+    const keyboardFocused = keyboardCardId === node.id && document.activeElement === stageHost;
+    const quiet = !primary && !connected && !keyboardFocused && !!(inspection.view || inspection.target || overlapTrace);
+    const line = insetCardStroke(width, height, primary ? scale.active : connected ? 1.25 * scale.worldPerPixel : scale.normal);
     const detailed = nodeDetail === 'full' || currentDetailBand === 'detailed';
     const strip = !detailed && currentDetailBand !== 'intermediate' ? overviewStripHeight(height, scale.worldPerPixel) : 0;
     const bottom = detailed ? Math.min(CARD_HEADER_HEIGHT, height) : line + strip;
@@ -2841,6 +3160,11 @@ function makeCard(node: FixtureNode): Konva.Group {
       native.clip();
       native.fillStyle = header.fill();
       native.fillRect(0, 0, width, bottom);
+      if (primary && !colors.systemCardEdge) {
+        native.globalAlpha *= 0.08;
+        native.fillStyle = colors.activeEdge;
+        native.fillRect(0, 0, width, bottom);
+      }
       native.restore();
     }
     if (nodeDetail !== 'full') {
@@ -2852,7 +3176,17 @@ function makeCard(node: FixtureNode): Konva.Group {
         if (row.treatment === 'bar') native.fillRect(row.label.x() + (row.label.align() === 'right' ? row.label.width() - row.barWidth : 0), row.label.y() + 4, row.barWidth, 2);
       }
     }
-    paintInsetCardEdge(native, width, height, CARD_RADIUS, line, active ? colors.activeEdge : scale.edge);
+    // Tone down decorative ink only. Keep text, body, hit bounds and forced-colours contrast intact.
+    paintInsetCardEdge(native, width, height, CARD_RADIUS, line, primary ? colors.activeEdge : connected ? (colors.systemCardEdge || colors.muted) : quiet ? scale.quietEdge : scale.edge);
+    if (keyboardFocused) {
+      const size = scale.worldPerPixel;
+      const maxWidth = width - 2 * line;
+      const maxHeight = height - 2 * line;
+      if (maxWidth > 0 && maxHeight > 0) {
+        native.fillStyle = colors.systemCardEdge || colors.selection;
+        native.fillRect(line + maxWidth * .35, height - line - Math.min(2 * size, maxHeight / 3), maxWidth * .3, Math.min(2 * size, maxHeight / 3));
+      }
+    }
   } });
   // The card remains the only listening shape for its ordinary sockets.
   // Add just their hit disks to its normal rounded body, including outside ink.
@@ -2920,7 +3254,7 @@ function makeCard(node: FixtureNode): Konva.Group {
         context.beginPath(); context.rect(0, 0, shape.width(), shape.height()); context.fillShape(shape);
       }, sceneFunc(context, shape) {
         const scale = stage?.scaleX() ?? 1;
-        const emphasis = hoveredCardId === node.id || keyboardCardId === node.id || selectedNode === node.id ||
+        const emphasis = hoveredCardId === node.id || keyboardCardId === node.id || inspection.primary === node.id ||
           moveSelection.snapshot.selected.has(node.id) || canvasInput?.resizingCard(node.id);
         const ink = context._context;
         ink.save();
@@ -2981,7 +3315,7 @@ function makeCard(node: FixtureNode): Konva.Group {
     // Programmatic Konva events have no DOM pointer sample.
     const movement = activeCardMovement;
     if (!(event.evt instanceof Event) && movement?.native && movement.anchorId === node.id) {
-      movement.update({ x: group.x() - movement.before.x, y: group.y() - movement.before.y });
+      movement.update(group.position(), true);
     }
   });
   group.on('dragend', event => {
@@ -2991,11 +3325,16 @@ function makeCard(node: FixtureNode): Konva.Group {
     // Owned DOM pointerup finishes before Konva delivers dragend. An
     // unsolicited dragend cannot commit a canceled or incomplete gesture.
     if (event.evt instanceof Event) cancelCanvasInput();
-    else movement.finish({ x: group.x() - movement.before.x, y: group.y() - movement.before.y });
+    else movement.finish(group.position(), true);
   });
   group.on('visibleChange.cardMovement', () => {
     if (!group.isVisible() && (activeDrags.has(node.id) || canvasInput?.resizingCard(node.id))) cancelCanvasInput();
+    invalidateAlignmentCard?.(node.id);
   });
+  group.on('xChange.alignment yChange.alignment', () => {
+    if (invalidateAlignmentCard && !activeDrags.has(node.id)) invalidateAlignmentCard(node.id);
+  });
+  rect.on('widthChange.alignment heightChange.alignment', () => invalidateAlignmentCard?.(node.id));
   return group;
 }
 
@@ -3113,7 +3452,7 @@ function patchCard(patch: LocalCardPatch, reconcile = false): Iterable<string> {
     syncFootprintRows(node, group);
     if (geometryChanged) localFraming?.updateCard(node);
     refreshActiveCardDescription();
-    if (selectedNode === id) syncPortsControl();
+    if ((keyboardCardId ?? inspection.primary) === id) syncPortsControl();
     return geometryChanged || priorRailLayout !== overflowSocketLayout(node.footprint)
       ? incidentEdges.get(id) ?? [] : [];
   }
@@ -3184,6 +3523,7 @@ function addCardShape(node: FixtureNode, progressive = false): void {
   if (readablePortsEnabled && progressive && outsideViewport(node.x, node.y, node.width, cardHeight(node))) {
     cardLayer?.withoutAutoDraw(() => cardLayer?.add(group));
   } else cardLayer?.add(group);
+  invalidateAlignmentCard?.(node.id);
   if (marqueeShape?.visible()) marqueeShape.moveToTop();
   localFraming?.updateCard(node);
   syncEdgeCardGeometry(node);
@@ -3255,10 +3595,10 @@ function removeSceneWire(edge: FixtureEdge): void {
   localFraming?.removeRoute(edge.id);
 }
 
-function removeSceneCard(id: string, onRemoveWire?: (edge: FixtureEdge) => void): void {
+function removeSceneCard(id: string, onRemoveWire?: (edge: FixtureEdge) => void): Set<string> {
   if (activeDrags.has(id) || canvasInput?.ownsCard(id)) cancelCanvasInput();
-  const incident = incidentEdges.get(id);
-  if (incident?.size) {
+  const incident = new Set(incidentEdges.get(id));
+  if (incident.size) {
     for (const edgeId of incident) {
       const edge = edgeById.get(edgeId)!;
       removeSceneWire(edge);
@@ -3267,14 +3607,12 @@ function removeSceneCard(id: string, onRemoveWire?: (edge: FixtureEdge) => void)
     wireLayer?.batchDraw();
     publishRouteStatus();
   }
-  if (trace.target && ('edgeId' in trace.target ? !edgeById.has(trace.target.edgeId) : trace.target.port.nodeId === id)) setTrace(undefined);
-  else setTrace(trace.target);
-  if (layoutUndo?.members.some(entry => ('member' in entry ? entry.member : entry).node.id === id)) invalidateCardMovement();
+  if (layoutUndo?.kind !== 'area' && layoutUndo?.members.some(entry => ('member' in entry ? entry.member : entry).node.id === id)) invalidateCardMovement();
   restoredWindows.delete(id);
-  if (selectedNode === id) setSelection({});
   if (hoveredCardId === id) hoveredCardId = undefined;
   cardGroups.get(id)?.destroy();
   cardGroups.delete(id);
+  invalidateAlignmentCard?.(id);
   selectionOutlines.delete(id);
   moveSelection.removeMissing(new Set(cardGroups.keys()));
   cardShapes.delete(id);
@@ -3287,12 +3625,14 @@ function removeSceneCard(id: string, onRemoveWire?: (edge: FixtureEdge) => void)
   pinnedCardIds.delete(id);
   nodeById.delete(id);
   nodes = nodes.filter(node => node.id !== id);
+  if (keyboardCardId === id) setKeyboardCard();
   rememberedOccupancy?.remove(id);
   pendingFootprints.delete(id);
   refitExpandedPorts.delete(id);
   rememberFootprintBlockers(id);
   localFraming?.removeCard(id);
   if (rememberedState) edgeNavigation?.removeCard(id); else syncEdgeCardGeometry();
+  return incident;
 }
 
 function occupiedCards(excludeDragOriginOf?: string): FixtureNode[] {
@@ -3419,7 +3759,7 @@ function undoResize(undo: ReplayableResize, done: () => void): boolean {
     finish(footprint);
     return true;
   }
-  return window.topologyStartupShell?.saveGroupLayout(temporary => {
+  return layoutShell()?.saveGroupLayout(temporary => {
     const footprint = target();
     if (!footprint || state.conflicted) return Promise.resolve({ status: state.conflicted ? 'conflict' : 'obsolete' });
     const ephemeral = temporary || state.temporaryLayout;
@@ -3432,7 +3772,7 @@ function undoResize(undo: ReplayableResize, done: () => void): boolean {
 }
 
 /** One operator command for pointer and inspector; preview never stages a size. */
-export function resizeCardPorts(nodeId: string, request: FootprintResizeRequest): string {
+function resizeCardPorts(nodeId: string, request: FootprintResizeRequest): string {
   if (footprintBusy()) return 'Card sizing is unavailable while a canvas interaction is active.';
   finishPortWheel();
   const { mode } = request;
@@ -3486,7 +3826,7 @@ export function resizeCardPorts(nodeId: string, request: FootprintResizeRequest)
   const generation = sceneGenerationActive;
   const current = () => generation === sceneGenerationActive && generation() && sameMountedMember(member) &&
     node.footprint === oldFootprint && !arrangePositionChanged(node, member.before) && !state.retired;
-  const admitted = window.topologyStartupShell?.saveGroupLayout(temporary => {
+  const admitted = layoutShell()?.saveGroupLayout(temporary => {
     if (!current() || state.conflicted) return Promise.resolve({ status: state.conflicted ? 'conflict' : 'obsolete' });
     const ephemeral = temporary || state.temporaryLayout, loading = state.loading;
     const abort = new AbortController();
@@ -3512,13 +3852,9 @@ export function resizeCardPorts(nodeId: string, request: FootprintResizeRequest)
 }
 
 function syncPortsControl(): void {
-  if (!portsControl) return;
-  const card = selectedNode ? nodeById.get(selectedNode) : undefined;
+  const id = keyboardCardId ?? inspection.primary;
+  const card = id ? nodeById.get(id) : undefined;
   const footprint = card?.footprint;
-  const overflow = footprint ? footprint.overflowCount('left') + footprint.overflowCount('right') : 0;
-  portsControl.hidden = !card;
-  portsControl.textContent = overflow ? `Ports and bindings (+${overflow})` : 'Ports and bindings';
-  if (card) portsControl.setAttribute('aria-label', `${card.name}: Ports and bindings${overflow ? `, ${overflow} hidden ${overflow === 1 ? 'port' : 'ports'}` : ''}`);
   let hasPages = false;
   for (const { side, direction, button } of pageButtons) {
     const hidden = footprint?.canScroll(side) ? footprint.overflowCount(side, direction) : 0;
@@ -3538,10 +3874,83 @@ function openBindingChooser(context: ChooserContext, focus = false): void {
   bindingChooser?.choose(context, focus);
 }
 
+function adjustPrimaryForInspector(nodeId: string | undefined = inspection.primary, keepOnscreen = false): boolean {
+  const subject = nodeId ? nodeById.get(nodeId) : undefined;
+  const group = subject ? cardGroups.get(subject.id) : undefined;
+  const panel = root.querySelector<HTMLElement>('#topology-binding-chooser:not([hidden])');
+  if (!stage || !subject || !group || !panel) return false;
+  panel.classList.remove('canvas-binding-chooser--left');
+
+  const viewRect = stageHost.getBoundingClientRect();
+  if (!viewRect.width || !viewRect.height) return false;
+  const scale = stage.scaleX();
+  const localBounds = group.getClientRect({ skipTransform: true });
+  const point = group.getAbsoluteTransform().point({ x: localBounds.x, y: localBounds.y });
+  const card = { x: point.x, y: point.y, width: localBounds.width * scale, height: localBounds.height * scale };
+  const toLocalRect = (rect: DOMRect) => ({ x: rect.left - viewRect.left, y: rect.top - viewRect.top, width: rect.width, height: rect.height });
+  const intersects = (a: { x: number; y: number; width: number; height: number }, b: { x: number; y: number; width: number; height: number }) =>
+    a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+  let panelRect = toLocalRect(panel.getBoundingClientRect());
+  const panelCoversCard = () => intersects(card, panelRect);
+
+  if (panelCoversCard() && viewRect.width >= 720) {
+    panel.classList.add('canvas-binding-chooser--left');
+    panelRect = toLocalRect(panel.getBoundingClientRect());
+    if (!panelCoversCard() && !keepOnscreen) return false;
+    if (panelCoversCard()) {
+      panel.classList.remove('canvas-binding-chooser--left');
+      panelRect = toLocalRect(panel.getBoundingClientRect());
+    }
+  }
+  if (!panelCoversCard() && !keepOnscreen) return false;
+
+  const delta = inspectionPan(
+    { width: viewRect.width, height: viewRect.height }, panelRect, card,
+    { x: card.x + card.width / 2, y: card.y + card.height / 2 }
+  );
+  if (!delta.x && !delta.y) return false;
+  stage.position({ x: stage.x() + delta.x, y: stage.y() + delta.y });
+  syncEdgeCamera();
+  scheduleViewPaint();
+  stage.batchDraw();
+  saveCamera();
+  return true;
+}
+
+function primaryVisible(): boolean {
+  const subject = inspection.primary ? nodeById.get(inspection.primary) : undefined;
+  const group = subject ? cardGroups.get(subject.id) : undefined;
+  if (!stage || !subject || !group || !viewportWidth || !viewportHeight) return false;
+  const localBounds = group.getClientRect({ skipTransform: true });
+  const point = group.getAbsoluteTransform().point({ x: localBounds.x, y: localBounds.y });
+  const scale = stage.scaleX();
+  const card = { x: point.x, y: point.y, width: localBounds.width * scale, height: localBounds.height * scale };
+  // updateViewport runs after responsive CSS has already moved the panel. Use
+  // the prior stage dimensions only to decide whether this primary was in view;
+  // adjustPrimaryForInspector measures the new panel and new viewport later.
+  return card.x < viewportWidth && card.x + card.width > 0 && card.y < viewportHeight && card.y + card.height > 0;
+}
+
 function openBindingInspector(context: ChooserContext, focus = false): void {
+  areas?.cancel();
   if (!canUseCanvasInput() || canvasGestureBusy()) return;
   finishPortWheel();
+  bindingChooser?.dismissTemporary();
+  if (!context.binding && (inspection.primary !== context.nodeId || inspection.target && 'edgeId' in inspection.target)) setTrace();
   bindingChooser?.inspect(context, focus);
+  adjustPrimaryForInspector(context.nodeId);
+}
+
+function locateDiscoveryNode(key: string): boolean {
+  // Both renderers derive the card ID from the logical SimpleName key.
+  const id = rememberedCardId(key);
+  if (!stage || !viewportDrawable || !bindingChooser || !cardGroups.has(id) || !nodeById.has(id) ||
+    !canUseCanvasInput() || canvasGestureBusy() || canvasInput?.hasPress()) return false;
+  setKeyboardCard(id);
+  setTrace();
+  openBindingInspector({ nodeId: id }, true);
+  adjustPrimaryForInspector(id, true);
+  return true;
 }
 
 function focusPortsStage(nodeId?: string): void {
@@ -3554,16 +3963,10 @@ function focusPortsStage(nodeId?: string): void {
   moveSelection.setFocus(nodeId);
   if (nodes[keyboardCardIndex]?.id !== nodeId) keyboardCardIndex = nodes.findIndex(node => node.id === nodeId);
   refreshActiveCardDescription();
+  cardLayer?.batchDrawScene();
 }
 
 function installBindingChooser(host: HTMLElement): void {
-  portsControl = document.createElement('button');
-  portsControl.type = 'button';
-  portsControl.className = 'canvas-ports-control';
-  portsControl.setAttribute('aria-haspopup', 'dialog');
-  portsControl.setAttribute('aria-controls', 'topology-binding-chooser');
-  portsControl.addEventListener('click', () => { if (selectedNode) openBindingInspector({ nodeId: selectedNode }, true); });
-  host.append(portsControl);
   pageControls = document.createElement('div');
   pageControls.className = 'canvas-port-page-controls';
   for (const side of PORT_SIDES) for (const direction of OVERFLOW_DIRECTIONS) {
@@ -3571,9 +3974,10 @@ function installBindingChooser(host: HTMLElement): void {
     button.type = 'button';
     button.textContent = `${direction === 'above' ? 'Previous' : 'Next'} ${side} port page`;
     button.addEventListener('click', () => {
-      if (!selectedNode || !canPagePorts()) return;
+      const id = keyboardCardId ?? inspection.primary;
+      if (!id || !canPagePorts()) return;
       keyboardPortSide = side;
-      turnPortPage(selectedNode, side, direction);
+      turnPortPage(id, side, direction);
     });
     pageControls.append(button);
     pageButtons.push({ side, direction, button });
@@ -3581,6 +3985,78 @@ function installBindingChooser(host: HTMLElement): void {
   host.append(pageControls);
   syncPortsControl();
   bindingChooser = new BindingChooser(host, {
+    nodeDestination: inspectorDestination,
+    camera: () => stage && viewportDrawable ? { ...stage.position(), scale: stage.scaleX() } : undefined,
+    restoreCamera(saved, subjectEnd) {
+      if (!stage || !canUseCanvasInput() || !viewportDrawable || canvasGestureBusy()) return;
+      // Back publishes the validated subject before restoring its camera.
+      // Keep subsequent P/port navigation on that subject, not the last peer.
+      const subject = inspection.view;
+      if (subject && nodeById.has(subject.nodeId)) {
+        setKeyboardCard(subject.nodeId);
+        const binding = subject.binding && currentBinding(edgeById, subject.binding.id, subject.binding.identity);
+        const preferred = binding && subjectEnd && binding[subjectEnd];
+        const endpoint = preferred?.nodeId === subject.nodeId ? preferred
+          : binding && (binding.from.nodeId === subject.nodeId ? binding.from : binding.to);
+        activePortId = endpoint?.nodeId === subject.nodeId ? endpoint.portId : undefined;
+        keyboardPortSide = activePortId ? nodeById.get(subject.nodeId)?.footprint?.attachment(activePortId)?.side : undefined;
+        refreshActiveCardDescription();
+      }
+      stage.scale({ x: saved.scale, y: saved.scale });
+      stage.position({ x: saved.x, y: saved.y });
+      syncEdgeCamera();
+      scheduleViewPaint();
+      stage.batchDraw();
+      saveCamera();
+    },
+    navigate(choice, end) {
+      if (!stage || !canUseCanvasInput() || !viewportDrawable || canvasGestureBusy() || canvasInput?.hasPress()) return false;
+      const endpoint = currentBinding(edgeById, choice.id, choice.identity)?.[end];
+      if (!endpoint) return false;
+      const node = nodeById.get(endpoint.nodeId);
+      if (!node || !hasRouteSocket(node, endpoint.portId)) return false;
+      if (node.footprint) {
+        const before = overflowSocketLayout(node.footprint);
+        const moved = node.footprint.reveal(endpoint.portId);
+        if (moved.length) updatePortWindows(new Map([[node.id, portsNeedingWindowGeometry(node, moved, before)]]), false);
+      }
+      setKeyboardCard(node.id);
+      setInspectionPrimary(node.id);
+      activePortId = endpoint.portId;
+      keyboardPortSide = node.footprint?.attachment(endpoint.portId)?.side;
+      setTrace({ edgeId: choice.id, preservePortWindows: true });
+      refreshActiveCardDescription();
+      const viewport = stageHost.getBoundingClientRect();
+      const panel = host.querySelector<HTMLElement>('#topology-binding-chooser:not([hidden])')?.getBoundingClientRect();
+      const transform = stage.getAbsoluteTransform();
+      const scale = stage.scaleX();
+      const delta = inspectionPan(viewport, panel && { x: panel.left - viewport.left, y: panel.top - viewport.top,
+        width: panel.width, height: panel.height }, { ...transform.point(node), width: node.width * scale, height: cardHeight(node) * scale },
+      transform.point(portPoint(node, endpoint.portId)));
+      if (delta.x || delta.y) {
+        stage.position({ x: stage.x() + delta.x, y: stage.y() + delta.y });
+        syncEdgeCamera();
+        scheduleViewPaint();
+        stage.batchDraw();
+        saveCamera();
+      }
+      return true;
+    },
+    inspectionChanged(context, userAction, clearTrace) {
+      if (userAction) inspection.revision++;
+      const wasOpen = !!inspection.view;
+      inspection.view = context;
+      if (!context) { setTrace(); return; }
+      if (!wasOpen) cardLayer?.batchDrawScene();
+      setInspectionPrimary(context.nodeId);
+      if (clearTrace) { setTrace(); return; }
+      const binding = context.binding;
+      if (binding && currentBinding(edgeById, binding.id, binding.identity) &&
+          (inspection.exactIdentity !== binding.identity || !inspection.target || !('edgeId' in inspection.target) || inspection.target.edgeId !== binding.id)) {
+        setTrace({ edgeId: binding.id });
+      }
+    },
+    bindingUnavailable: ({ id }) => edgeById.has(id) ? 'This binding was reassigned.' : 'This binding was removed.',
     read(context, temporary) {
       const { nodeId, side, direction, role, overlap, binding } = context;
       const emptyControls = { overflowBySide: { left: 0, right: 0 }, canExpand: false, canCompact: false };
@@ -3657,7 +4133,9 @@ function installBindingChooser(host: HTMLElement): void {
       if (temporary) {
         // Overflow choices keep keyboard access to the newly revealed port;
         // neither this focus nor tracing mutates the move selection set.
-        setSelection({ nodeId: node.id, trace: { edgeId } }, 'keyboard');
+        setKeyboardCard(node.id);
+        setInspectionPrimary(inspection.view?.nodeId ?? node.id);
+        setTrace({ edgeId });
         keyboardPortSide = context.side ?? node.footprint?.attachment(ports[0]!.portId)?.side;
         activePortId = ports.find(({ portId }) => logicalVisiblePort(node, portId))?.portId;
         refreshActiveCardDescription();
@@ -3665,8 +4143,8 @@ function installBindingChooser(host: HTMLElement): void {
       return true;
     },
     restoreFocus: previous => {
-      if (previous && previous !== stageHost && previous.isConnected && !previous.hidden) previous.focus({ preventScroll: true });
-      else if (keyboardCardId) focusPortsStage(keyboardCardId);
+      if (previous && previous !== stageHost && previous.isConnected && !previous.closest('[hidden], [inert], :disabled')) previous.focus({ preventScroll: true });
+      else if (inspection.primary ?? keyboardCardId) focusPortsStage(inspection.primary ?? keyboardCardId);
       else focusCanvasFromPointer();
     }
   });
@@ -3684,6 +4162,40 @@ function refreshBindingDetails(cards: ReadonlySet<string>, wires: ReadonlySet<st
     for (const id of overlap?.keys() ?? incidentEdges.get(nodeId) ?? []) if (edgeAffected(id)) return true;
     return false;
   });
+}
+
+/** Consume the published scene, never an inspection snapshot from a pending read. */
+function reconcileInspection(cards: ReadonlySet<string>, wires: ReadonlySet<string>): void {
+  const primary = inspection.primary;
+  if (primary && cards.has(primary) && !nodeById.has(primary)) {
+    bindingChooser?.close();
+    setInspectionPrimary(undefined);
+  }
+  const { target, exactIdentity } = inspection;
+  if (target) {
+    const staleSocketBinding = 'port' in target && [...(inspection.socketBindings ?? [])].find(([id, identity]) =>
+      wires.has(id) && !currentBinding(edgeById, id, identity));
+    const valid = 'edgeId' in target ? exactIdentity !== undefined && currentBinding(edgeById, target.edgeId, exactIdentity) !== undefined
+      : !staleSocketBinding && portLabels.get(target.port.nodeId)?.has(target.port.portId);
+    if (!valid) {
+      inspection.target = undefined;
+      inspection.exactIdentity = undefined;
+      if ('port' in target && !inspection.view && inspection.previousPrimary && nodeById.has(inspection.previousPrimary)) {
+        setInspectionPrimary(inspection.previousPrimary);
+      }
+      projectInspectionTrace();
+      if ('port' in target && inspection.view) {
+        bindingChooser?.reportBindingChange(staleSocketBinding && edgeById.has(staleSocketBinding[0])
+          ? 'A traced binding was reassigned.' : 'A traced binding or port was removed.');
+      }
+    } else if ('edgeId' in target ? wires.has(target.edgeId) : cards.has(target.port.nodeId) ||
+        [...trace.edgeIds].some(id => wires.has(id)) || [...(portIncidentEdges.get(target.port.nodeId)?.get(target.port.portId) ?? [])].some(id => wires.has(id))) {
+      projectInspectionTrace();
+    }
+  }
+  if (wires.size && (wireVisibility === 'selected' || inspection.primary)) syncWirePresentation();
+  if (keyboardCardId && cards.has(keyboardCardId)) refreshActiveCardDescription();
+  refreshBindingDetails(cards, wires);
 }
 
 function localSceneChanges(newWires: Set<string>, changedGeometryWires: Set<string>, changedCards?: Set<string>) {
@@ -3716,9 +4228,11 @@ function drainPendingPlacement(projection: LocalEnrichmentProjection): boolean {
   const before = localFraming.revision;
   const cardCount = nodes.length;
   const added = new Set<string>();
-  const more = projection.drainFrame(localSceneChanges(added, new Set()));
+  const addedCards = new Set<string>();
+  const more = projection.drainFrame(localSceneChanges(added, new Set(), addedCards));
   for (const id of added) wireLayer?.add(makeWire(edgeById.get(id)!));
-  if (added.size) { settleSceneWires(added); syncWirePresentation(); }
+  if (added.size) settleSceneWires(added);
+  reconcileInspection(addedCards, added);
   publishRouteStatus();
   if (nodes.length > cardCount) markPlacementDirty();
   if (localFraming.revision !== before) {
@@ -3797,28 +4311,19 @@ function applyEnrichment(changes: RemoteEnrichmentBatch<LocalGraph>, projection:
     for (const id of projection.apply(result, scene)) dirtyWires.add(id);
   }
   for (const id of newWires) dirtyWires.add(id);
-  if (newWires.size && (wireVisibility === 'selected' || selectedNode)) syncWirePresentation();
   for (const id of dirtyWires) {
     const edge = edgeById.get(id)!;
     updateWireGeometry(edge);
     if (newWires.has(id)) wireLayer?.add(makeWire(edge));
   }
-  if (newWires.size) {
-    tracePaint?.moveToTop();
-    if (selectedNode && portsControl?.hidden) syncPortsControl();
-    const target = trace.target;
-    if (target && 'port' in target && [...newWires].some(id => {
-      const { from, to } = edgeById.get(id)!;
-      return sameSocket(from, target.port) || sameSocket(to, target.port);
-    })) setTrace(target);
-  }
+  if (newWires.size) tracePaint?.moveToTop();
   const eligibleForSettlement = new Set([...newWires, ...dirtyWires, ...changedGeometryWires]);
   for (const id of changedGeometryWires) {
     const edge = edgeById.get(id);
     if (edge && !dirtyWires.has(id)) updateWireGeometry(edge);
   }
   if (localFraming.revision !== before) localFraming.bounds();
-  refreshBindingDetails(changedCards, eligibleForSettlement);
+  reconcileInspection(changedCards, eligibleForSettlement);
   if (summary) summary.textContent = projection.summary(changes);
   if (eligibleForSettlement.size) wireLayer?.batchDraw();
   flushTraceGeometry();
@@ -3826,32 +4331,32 @@ function applyEnrichment(changes: RemoteEnrichmentBatch<LocalGraph>, projection:
   if (nodes.length && failure && !failure.classList.contains('is-visually-hidden')) failure.hidden = true;
 }
 
-function setSelection(next: Selection, source: 'keyboard' | 'pointer' = 'pointer'): void {
-  if (next.nodeId && !next.trace && overlapTrace) bindingChooser?.dismiss(false);
-  const previous = selectedNode;
-  const hadKeyboardCard = keyboardCardId !== undefined;
-  if (next.nodeId) moveSelection.setFocus(next.nodeId);
-  keyboardCardIndex = next.nodeId ? nodes.findIndex(({ id }) => id === next.nodeId) : -1;
-  const focused = source === 'keyboard' && keyboardCardIndex >= 0 ? next.nodeId : undefined;
-  if (keyboardCardId !== focused || !focused) {
+function setKeyboardCard(focused?: string): void {
+  if (focused) moveSelection.setFocus(focused);
+  keyboardCardIndex = focused ? nodes.findIndex(({ id }) => id === focused) : -1;
+  if (keyboardCardId !== focused) {
     keyboardCardId = focused;
     keyboardPortSide = undefined;
     activePortId = undefined;
-  }
-  if (previous !== next.nodeId) {
-    selectedNode = next.nodeId;
     syncPortsControl();
-    for (const id of [previous, next.nodeId]) {
-      if (!id) continue;
-      const shapes = cardShapes.get(id);
-      const node = nodeById.get(id);
-      if (node && shapes) syncCardInk(node, shapes);
-    }
-    cardLayer?.batchDraw();
+    if (wireVisibility === 'selected') syncWirePresentation();
+    cardLayer?.batchDrawScene();
   }
-  if (hadKeyboardCard && !next.nodeId) refreshActiveCardDescription();
-  if (trace.target !== next.trace) setTrace(next.trace);
-  else if (wireVisibility === 'selected' || previous !== selectedNode) syncWirePresentation();
+}
+
+function setInspectionPrimary(id?: string): void {
+  if (inspection.primary !== id) {
+    inspection.primary = id;
+    syncPortsControl();
+    syncWirePresentation();
+  }
+}
+
+function setSelection(next: Selection): void {
+  setKeyboardCard(next.nodeId);
+  setInspectionPrimary(next.nodeId);
+  setTrace(next.trace);
+  refreshActiveCardDescription();
 }
 
 function describeTrace(): string {
@@ -3877,15 +4382,30 @@ function describeTrace(): string {
 }
 
 function tracePort(port: SocketId, label: string): void {
+  bindingChooser?.dismissTemporary();
+  if (inspection.primary !== port.nodeId) inspection.previousPrimary = inspection.primary;
+  setKeyboardCard(port.nodeId);
+  setInspectionPrimary(port.nodeId);
   setTrace({ port, label });
-  if (bindingChooser?.inspecting) {
+  if (inspection.view && bindingChooser) {
     openBindingInspector({ nodeId: port.nodeId });
     bindingChooser.clearBindingHighlight();
   }
 }
 
 function setTrace(target?: TraceTarget): void {
-  trace = traceConnections(target, edgeById, portIncidentEdges);
+  const edge = target && 'edgeId' in target ? edgeById.get(target.edgeId) : undefined;
+  inspection.revision++;
+  inspection.target = target;
+  inspection.exactIdentity = edge && bindingIdentity(edge);
+  if (!target || 'edgeId' in target) inspection.previousPrimary = undefined;
+  projectInspectionTrace();
+}
+
+function projectInspectionTrace(): void {
+  trace = traceConnections(inspection.target, edgeById, portIncidentEdges);
+  inspection.socketBindings = inspection.target && 'port' in inspection.target
+    ? new Map([...trace.edgeIds].map(id => [id, bindingIdentity(edgeById.get(id)!)])) : undefined;
   if (!overlapTrace) applyTracePaint();
   syncWirePresentation();
 }
@@ -3893,7 +4413,7 @@ function setTrace(target?: TraceTarget): void {
 function syncConnectionFocus(): void {
   const visible = wireVisibility !== 'hidden';
   const focus = visible && !paintedTrace.target && !paintedTrace.edgeIds.size
-    ? activeVisibleWireIds ?? (selectedNode ? incidentEdges.get(selectedNode) : undefined) : undefined;
+    ? (inspection.primary ? incidentEdges.get(inspection.primary) : activeVisibleWireIds) : undefined;
   const next = new Set<string>();
   connectionFocusCards = visible ? new Set(paintedTrace.ports.keys()) : new Set();
   // Neighbourhoods stay underneath cards. Reserve the foreground for an
@@ -3949,10 +4469,19 @@ function centerCamera(preferred?: NonNullable<ReturnType<typeof graphBounds>>): 
   const graphTop = bounds.top;
   const graphWidth = bounds.right - bounds.left;
   const graphHeight = bounds.bottom - bounds.top;
-  const fittedScale = fittedCameraScale(viewportWidth, viewportHeight, graphWidth, graphHeight);
+  // Fit new views below the floating controls, but keep the whole stage
+  // available for user pan/zoom and never transform a saved camera on load.
+  const tools = root.querySelector<HTMLElement>('.view-controls');
+  const discovery = root.querySelector<HTMLElement>('[data-discovery-toggle]');
+  const controlsBottom = Math.max(
+    tools?.offsetHeight ? tools.offsetTop + tools.offsetHeight : 0,
+    discovery?.offsetHeight ? discovery.offsetTop + discovery.offsetHeight : 0);
+  // Respect the measured controls unless they consume the entire viewport.
+  const inset = Math.min(controlsBottom, Math.max(0, viewportHeight - 1));
+  const fittedScale = fittedCameraScale(Math.max(41, viewportWidth), Math.max(37, viewportHeight - inset), graphWidth, graphHeight);
   const scale = localMode ? clampCameraScale(fittedScale) : fittedScale;
   stage.scale({ x: scale, y: scale });
-  stage.position({ x: Math.round((viewportWidth - graphWidth * scale) / 2 - graphLeft * scale), y: Math.round((viewportHeight - graphHeight * scale) / 2 - graphTop * scale) });
+  stage.position({ x: Math.round((viewportWidth - graphWidth * scale) / 2 - graphLeft * scale), y: Math.round((viewportHeight + inset - graphHeight * scale) / 2 - graphTop * scale) });
   stage.batchDraw();
   syncEdgeCamera();
   scheduleFootprints();
@@ -3977,7 +4506,7 @@ function setZoom(nextScale: number, anchor = { x: viewportWidth / 2, y: viewport
 const queuedCameraActions: Array<'reset' | number> = [];
 
 function applyCameraAction(action: 'reset' | number, anchor?: Point): boolean {
-  if (!canUseCanvasInput() || canvasInput?.blocksCamera() || activeDrags.size) return false;
+  if (!canUseCanvasInput() || areas?.busy || canvasInput?.blocksCamera() || activeDrags.size) return false;
   if (!stage) return false;
   socketGesture.cancel();
   if (localMode && !viewportDrawable) {
@@ -3991,7 +4520,14 @@ function applyCameraAction(action: 'reset' | number, anchor?: Point): boolean {
   return action === 'reset' ? centerCamera() : setZoom(stage.scaleX() * action, anchor);
 }
 
+let previousWindowSize = { width: window.innerWidth, height: window.innerHeight };
+
 function updateViewport(rect: DrawableViewport): void {
+  if (previewFrozen || pageDisposed) return;
+  const explicitWindowResize = window.innerWidth !== previousWindowSize.width || window.innerHeight !== previousWindowSize.height;
+  previousWindowSize = { width: window.innerWidth, height: window.innerHeight };
+  const preserveVisiblePrimary = explicitWindowResize && viewportDrawable && !canvasGestureBusy()
+    && activeDrags.size === 0 && !panOrigin && !stage?.isDragging() && primaryVisible();
   // Resize validates a world-space cut, so a status-line reflow (including
   // the initial IDB status disappearing) does not invalidate its ownership.
   if (layoutLease && (!layoutLease.worldOnly || !positiveViewport(rect))) {
@@ -4027,6 +4563,7 @@ function updateViewport(rect: DrawableViewport): void {
       if (panOrigin) panOrigin.position = { x: panOrigin.position.x + dx, y: panOrigin.position.y + dy };
     }
   }
+  if (preserveVisiblePrimary) adjustPrimaryForInspector(undefined, true);
   let changed = false;
   for (const action of queuedCameraActions.splice(0)) changed = applyCameraAction(action) || changed;
   if (changed) saveCamera();
@@ -4041,6 +4578,124 @@ function updateViewport(rect: DrawableViewport): void {
 
 function syncViewport(rect: DrawableViewport): void {
   updateViewport(rect);
+}
+
+function cancelRendererFrames(): void {
+  if (detailFrame !== undefined) cancelAnimationFrame(detailFrame);
+  detailFrame = undefined;
+  if (wheelZoomFrame !== undefined) cancelAnimationFrame(wheelZoomFrame);
+  wheelZoomFrame = undefined;
+  pendingWheelZoom = undefined;
+  if (footprintFrame !== undefined) cancelAnimationFrame(footprintFrame);
+  footprintFrame = undefined;
+  pausePreviewDraw?.();
+}
+
+function quiesceInput(): void {
+  cancelCanvasInput();
+  finishPortWheel();
+  bindingChooser?.dismissTemporary();
+  if (stage?.isDragging()) stage.stopDrag();
+  sessionLayoutWriter?.flush();
+}
+
+function syncFrozen(): void {
+  const frozen = hostSuspended || viewFrozen || legacyVisibilitySuspended;
+  if (pageDisposed || previewFrozen === frozen) return;
+  previewFrozen = frozen;
+  bindingChooser?.refreshNavigation();
+  stageHost.inert = frozen;
+  if (frozen && alignmentOverlay?.active) {
+    setAlignmentInk();
+    traceLayer?.drawScene();
+  }
+  for (const layer of [areas?.layer, wireLayer, cardLayer, traceLayer]) layer?.setFrozen(frozen);
+  if (frozen) {
+    if (layoutLease) { layoutLease.invalid = true; layoutLease.cancelWork?.(); }
+    resizeObserver?.disconnect();
+    quiesceInput();
+    stage?.draggable(false);
+    cancelRendererFrames();
+    edgeNavigation?.setCameraMoving(false);
+    freezeView?.(true);
+  } else {
+    stage?.draggable(moveSelection.tool === 'pan');
+    if (stage) {
+      colors = readColors();
+      updateCanvasColors();
+      updateViewport(stageHost.getBoundingClientRect());
+      resizeObserver?.observe(stageHost);
+    }
+    freezeView?.(false);
+    for (const publish of frozenPublications.splice(0)) {
+      if (pageDisposed) break;
+      publish();
+    }
+    layoutLease?.resume?.();
+    resumePreviewDraw?.();
+    resumePreviewControls?.();
+    bindingChooser?.refresh();
+    areas?.refresh();
+    resumeFootprintWork();
+    scheduleViewPaint();
+  }
+  refreshMoveUndo?.();
+  publishRouteStatus();
+}
+
+function suspend(): void { hostSuspended = true; syncFrozen(); }
+function resume(): void { hostSuspended = false; syncFrozen(); }
+function setViewFrozen(frozen: boolean): void { viewFrozen = frozen; syncFrozen(); }
+
+function dispose(): void {
+  nodeDestinations = undefined;
+  if (pageDisposed) return;
+  if (!previewFrozen) suspend();
+  pageDisposed = true;
+  if (standalone === api) standalone = undefined;
+  rendererEvents.abort();
+  frozenPublications.length = 0;
+  discardLayoutLease();
+  cancelPreviewDraw?.();
+  cancelPreviewControls?.();
+  destroyStage?.();
+  disposeView?.();
+  destroyStage = disposeView = freezeView = undefined;
+  cancelPreviewControls = resumePreviewControls = undefined;
+  sessionLayoutWriter?.dispose();
+  movementObservers.clear();
+  startupShell = undefined;
+  nodeById.clear();
+  edgeById.clear();
+  cardGroups.clear();
+  cardShapes.clear();
+  wireShapes.clear();
+  wireGeometry.clear();
+  incidentEdges.clear();
+  nodes = [];
+  edges = [];
+  stageHost.remove();
+}
+
+function onVisibilityChange(): void {
+  const hidden = document.visibilityState === 'hidden';
+  if (rememberedState) {
+    legacyVisibilitySuspended = hidden;
+    syncFrozen();
+  } else if (hidden && !previewFrozen) quiesceInput();
+}
+
+function onPageShow(event: PageTransitionEvent): void {
+  if (!event.persisted) return;
+  if (document.visibilityState === 'visible') legacyVisibilitySuspended = false;
+  resume();
+}
+
+function onPageHide(event: PageTransitionEvent): void {
+  // Retain the same stage/transform on BFCache, after cancelling input and
+  // flushing settled session edits. Only the standalone adapter uses this.
+  if (event.persisted) suspend();
+  else dispose();
 }
 
 function initialize(): boolean {
@@ -4060,13 +4715,14 @@ function initialize(): boolean {
     const initialSize = rememberedState && stageHost.getBoundingClientRect();
     const camera = initialSessionCamera;
     const restored = camera && initialSize && positiveViewport(initialSize) && sessionCameraPosition(camera, initialSize);
-    stage = new Konva.Stage({ container: stageHost, width: initialSize?.width || 1, height: initialSize?.height || 1, draggable: true,
+    stage = new Konva.Stage({ container: stageHost, width: initialSize?.width || 1, height: initialSize?.height || 1, draggable: !previewFrozen,
       ...(camera && restored ? { ...restored, scaleX: camera.scale, scaleY: camera.scale } : {}) });
     // Invalidate synchronously, including native stage drags and direct Konva
     // navigation. Both scene and hit traversals read the same padded window.
     paintWindow = undefined;
     stage.on('xChange yChange scaleXChange scaleYChange widthChange heightChange rotationChange skewXChange skewYChange offsetXChange offsetYChange', () => {
       paintWindow = undefined;
+      invalidateAlignmentView?.();
     });
     stage.on('scaleXChange', scheduleViewPaint);
     edgeNavigation = new EdgeNavigation({
@@ -4083,13 +4739,30 @@ function initialize(): boolean {
         saveCamera();
       }
     });
-    stageHost.addEventListener('pointerleave', () => { if (stage) stage.container().style.cursor = ''; });
+    const signal = rendererEvents.signal;
+    stageHost.addEventListener('pointerleave', () => { if (stage) stage.container().style.cursor = ''; }, { signal });
     wireLayer = new TopologyLayer('wires', true);
     traceLayer = new TopologyLayer('trace-ink', true);
     traceLayer.listening(false);
     cardLayer = new TopologyLayer('cards', localMode);
+    if (previewFrozen) for (const layer of [wireLayer, traceLayer, cardLayer]) layer.setFrozen(true);
     // Only the non-listening inspection overlay sits above cards. A line
     // underneath a card must never steal its click, socket or resize grip.
+    if (rememberedState) {
+      const state = rememberedState;
+      areas = createAreaController(root, stage, {
+        records: () => state.areas,
+        available: () => !state.loading && !state.conflicted && (state.canImport || state.temporaryLayout) && canUseCanvasInput('layout'),
+        change: (before, after) => { changeArea(before, after); },
+        display: () => { bindingChooser?.dismiss(false); },
+        cameraChanged: () => { syncEdgeCamera(); scheduleViewPaint(); saveCamera(); },
+        settled: resumeFootprintWork,
+        notify: message => announceLayoutUndo?.(message)
+      });
+      areas.layer.setFrozen(previewFrozen);
+      stage.add(areas.layer);
+      refreshAreas();
+    }
     stage.add(wireLayer, cardLayer, traceLayer);
     wireLayer.on('draw.direct', () => {
       routeDrawnAt = performance.now();
@@ -4108,7 +4781,8 @@ function initialize(): boolean {
         if (edge) paintWire(context, edge, true);
       }
     } });
-    traceLayer.add(tracePaint);
+    alignmentOverlay = createAlignmentOverlay(() => stage?.scaleX() ?? 1, () => colors.systemCardEdge);
+    traceLayer.add(tracePaint, alignmentOverlay.shape);
     for (const node of nodes) addCardShape(node);
     syncWirePresentation();
     publishRouteStatus();
@@ -4116,13 +4790,14 @@ function initialize(): boolean {
     marqueeShape.hide();
     cardLayer.add(marqueeShape);
     canvasInput = installCanvasInput(beginSelectionMove);
-    const undoButton = document.querySelector<HTMLButtonElement>('[data-canvas-undo]');
-    const moveStatus = document.querySelector<HTMLElement>('[data-move-status]');
+    const undoButton = root.querySelector<HTMLButtonElement>('[data-canvas-undo]');
+    const moveStatus = root.querySelector<HTMLElement>('[data-move-status]');
     let undoPresentation: ReturnType<typeof bindMoveUndo> | undefined;
     const undo = () => {
       const record = layoutUndo;
       if (!record || !canUseCanvasInput() || !viewportDrawable || canvasInput?.hasPress() || canvasGestureBusy() || rememberedState?.conflicted) return false;
       const done = () => undoPresentation?.undone(record.kind);
+      if (record.kind === 'area') return changeArea(record.after, record.before, record, done);
       if (record.kind === 'arrange') return undoArrangement(record, done);
       if (record.kind === 'resize') return undoResize(record, done);
       if (!matchesMovementAfter(record)) { announceLayoutUndo?.('Cannot undo move: the affected cards changed.'); return false; }
@@ -4131,7 +4806,7 @@ function initialize(): boolean {
     if (undoButton && moveStatus) {
       const presentation = undoPresentation = bindMoveUndo(undoButton, moveStatus, undo);
       announceLayoutUndo = presentation.announce;
-      refreshMoveUndo = () => presentation.render(layoutUndo?.members.length ?? 0,
+      refreshMoveUndo = () => presentation.render(layoutUndo?.kind === 'area' ? 1 : layoutUndo?.members.length ?? 0,
         previewFrozen || !!layoutLease || rememberedState?.conflicted === true, layoutUndo?.kind);
       refreshMoveUndo();
       const stop = observeCardMovement(record => {
@@ -4140,7 +4815,7 @@ function initialize(): boolean {
       });
       unbindMoveUndo = () => { stop(); refreshMoveUndo = undefined; announceLayoutUndo = undefined; presentation.dispose(); };
     }
-    const toolbar = findSelectionToolbarElements();
+    const toolbar = findSelectionToolbarElements(root);
     let currentTool = moveSelection.tool;
     if (toolbar) unbindToolbar = bindSelectionToolbar(toolbar, { setTool(tool) {
       if (!canUseCanvasInput()) return;
@@ -4175,8 +4850,8 @@ function initialize(): boolean {
       event.evt.preventDefault();
       const pointer = stage?.getPointerPosition();
       if (!pointer || !stage || !event.evt.deltaY) return;
-      if (!canUseCanvasInput() || canvasInput?.blocksCamera() || activeDrags.size) return;
-      if (!event.evt.ctrlKey && Konva.isDragging()) return;
+      if (!canUseCanvasInput() || areas?.busy || canvasInput?.blocksCamera() || activeDrags.size) return;
+      if (!event.evt.ctrlKey && (stage.isDragging() || activeDrags.size)) return;
       if (scrollPortsAtPointer(event.target, event.evt, pointer)) return;
       finishPortWheel();
       queueWheelZoom(event.evt.deltaY < 0, pointer);
@@ -4226,15 +4901,16 @@ function initialize(): boolean {
         if (stage && origin && (origin.position.x !== stage.x() || origin.position.y !== stage.y())) saveCamera();
       });
     }
-    const preventNativeWheel = (event: WheelEvent) => event.preventDefault();
-    stageHost.addEventListener('wheel', preventNativeWheel, { passive: false });
+    const preventNativeWheel = (event: WheelEvent) => { if (!previewFrozen) event.preventDefault(); };
+    stageHost.addEventListener('wheel', preventNativeWheel, { passive: false, signal });
     const observer = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect;
       if (rect) syncViewport(rect);
     });
-    observer.observe(stageHost);
+    resizeObserver = observer;
+    if (!previewFrozen) observer.observe(stageHost);
     const onEscape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || event.repeat || event.isComposing || document.querySelector('dialog[open]')) return;
+      if (previewFrozen || pageDisposed || event.key !== 'Escape' || event.defaultPrevented || event.repeat || event.isComposing || root.querySelector('dialog[open]')) return;
       if (cancelCanvasInput() || bindingChooser?.dismiss()) { event.preventDefault(); return; }
       if (document.activeElement === stageHost && canUseCanvasInput()) {
         event.preventDefault();
@@ -4242,20 +4918,18 @@ function initialize(): boolean {
         setSelection({});
       }
     };
-    document.addEventListener('keydown', onEscape);
+    // A standalone preview has a whole-page root; hosted shortcuts never
+    // capture keys in a sibling page or control outside their owner.
+    root.addEventListener('keydown', onEscape, { signal });
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || document.activeElement !== stageHost || !canUseCanvasInput()) return;
       if (isMoveUndoShortcut(event)) {
         if (undo()) event.preventDefault();
         return;
       }
-      if (canvasGestureBusy() || Konva.isDragging() || event.ctrlKey || event.altKey || event.metaKey) return;
+      if (canvasGestureBusy() || event.ctrlKey || event.altKey || event.metaKey) return;
       const select = moveSelection.tool === 'select';
-      if (!keyboardCardId && selectedNode) {
-        keyboardCardId = selectedNode;
-        keyboardCardIndex = nodes.findIndex(({ id }) => id === selectedNode);
-        if (wireVisibility === 'selected') syncWirePresentation();
-      }
+      if (!keyboardCardId && inspection.primary) setKeyboardCard(inspection.primary);
       if (select && event.key === ' ' && event.shiftKey) {
         const focused = moveSelection.snapshot.focused ?? nodes[0]?.id;
         if (!focused) return;
@@ -4263,7 +4937,7 @@ function initialize(): boolean {
         if (!event.repeat) {
           moveSelection.setFocus(focused);
           handleSelectionKey(moveSelection, event.key, [], true);
-          setSelection({ nodeId: focused, trace: trace.target }, 'keyboard');
+          setKeyboardCard(focused);
           refreshActiveCardDescription();
         }
         return;
@@ -4278,7 +4952,7 @@ function initialize(): boolean {
         return;
       }
       if (event.key.toLowerCase() === 'p' && !event.repeat) {
-        const nodeId = keyboardCardId ?? selectedNode ?? moveSelection.snapshot.focused ?? nodes[0]?.id;
+        const nodeId = keyboardCardId ?? inspection.primary ?? moveSelection.snapshot.focused ?? nodes[0]?.id;
         if (nodeId) { event.preventDefault(); openBindingInspector({ nodeId }, true); }
         return;
       }
@@ -4290,7 +4964,7 @@ function initialize(): boolean {
           const port = node && logicalVisiblePort(node, activePortId);
           if (port) {
             event.preventDefault();
-            if (!event.repeat && !Konva.isDragging()) {
+            if (!event.repeat) {
               socketGesture.cancel();
               tracePort({ nodeId: keyboardCardId, portId: activePortId }, port.label);
             }
@@ -4316,7 +4990,7 @@ function initialize(): boolean {
       }
       if (event.key === 'Enter' && keyboardCardId) {
         const node = nodeById.get(keyboardCardId);
-        if (node && selectedNode === keyboardCardId && titleDestination(node)) {
+        if (node && titleDestination(node)) {
           event.preventDefault();
           navigateToTitle(node);
         }
@@ -4345,9 +5019,8 @@ function initialize(): boolean {
         const { focusId } = handleSelectionKey(moveSelection, event.key, nodes.filter(node => cardGroups.has(node.id)).map(({ id }) => id));
         if (focusId) {
           event.preventDefault();
-          activePortId = undefined;
-          setSelection({ nodeId: focusId, trace: undefined }, 'keyboard');
-          if (bindingChooser?.inspecting) openBindingInspector({ nodeId: focusId });
+          // Browse keyboard focus without committing a new inspection subject or trace.
+          setKeyboardCard(focusId);
           refreshActiveCardDescription();
         }
         return;
@@ -4358,7 +5031,10 @@ function initialize(): boolean {
       keyboardCardIndex = (keyboardCardIndex + step + nodes.length) % nodes.length;
       const node = nodes[keyboardCardIndex]!;
       const card = cardGroups.get(node.id);
-      if (card) { activePortId = undefined; setSelection({ nodeId: node.id }, 'keyboard'); refreshActiveCardDescription(); }
+      if (card) {
+        setKeyboardCard(node.id);
+        refreshActiveCardDescription();
+      }
     };
     const onKeyUp = (event: KeyboardEvent) => {
       if (event.key !== ' ' || !spacePress) return;
@@ -4372,80 +5048,53 @@ function initialize(): boolean {
         tracePort(target.port, target.label);
       }
     };
-    stageHost.addEventListener('keydown', onKeyDown);
-    stageHost.addEventListener('keyup', onKeyUp);
+    stageHost.addEventListener('keydown', onKeyDown, { signal });
+    stageHost.addEventListener('keyup', onKeyUp, { signal });
     if (localMode) stageHost.addEventListener('focus', () => {
-      if (restoreCardFocus || focusingPointer || socketGesture.isArmed) return;
-      if (keyboardCardIndex < 0 && selectedNode) keyboardCardIndex = nodes.findIndex(({ id }) => id === selectedNode);
+      if (!canUseCanvasInput() || restoreCardFocus || focusingPointer || socketGesture.isArmed) return;
+      if (keyboardCardIndex < 0 && inspection.primary) keyboardCardIndex = nodes.findIndex(({ id }) => id === inspection.primary);
       if (keyboardCardIndex < 0) keyboardCardIndex = 0;
       const node = nodes[keyboardCardIndex];
       const card = node ? cardGroups.get(node.id) : undefined;
-      if (node && card) { setSelection({ nodeId: node.id, trace: trace.target }, 'keyboard'); refreshActiveCardDescription(); }
-    });
+      if (node && card) { setKeyboardCard(node.id); refreshActiveCardDescription(); }
+    }, { signal });
     stageHost.addEventListener('blur', (event) => {
+      if (previewFrozen || pageDisposed) return;
       if (event.relatedTarget === undoButton) return;
       if (event.relatedTarget instanceof Element && event.relatedTarget.closest('.view-controls')) return;
       if (!localMode && !keyboardCardId) return;
       keyboardCardId = undefined;
       if (wireVisibility === 'selected') syncWirePresentation();
+      syncPortsControl();
+      cardLayer?.batchDrawScene();
       refreshActiveCardDescription();
-    });
+    }, { signal });
     if (summary) summary.textContent = localMode ? `${nodes.length} nodes · ${edges.length} configured` : `${nodes.length} nodes · ${edges.length} edges`;
-    const zoomOut = document.querySelector<HTMLButtonElement>('[data-view="zoom-out"]');
-    const zoomIn = document.querySelector<HTMLButtonElement>('[data-view="zoom-in"]');
-    const reset = document.querySelector<HTMLButtonElement>('[data-view="reset"]');
+    const zoomOut = root.querySelector<HTMLButtonElement>('[data-view="zoom-out"]');
+    const zoomIn = root.querySelector<HTMLButtonElement>('[data-view="zoom-in"]');
+    const reset = root.querySelector<HTMLButtonElement>('[data-view="reset"]');
     const onZoomOut = () => { if (applyCameraAction(1 / 1.15)) saveCamera(); };
     const onZoomIn = () => { if (applyCameraAction(1.15)) saveCamera(); };
     const onReset = () => { if (applyCameraAction('reset')) saveCamera(); };
-    zoomOut?.addEventListener('click', onZoomOut);
-    zoomIn?.addEventListener('click', onZoomIn);
-    reset?.addEventListener('click', onReset);
-    const onVisibilityChange = () => {
-      if (document.visibilityState !== 'hidden') return;
-      cancelCanvasInput();
-      finishPortWheel();
-      bindingChooser?.dismissTemporary();
-      sessionLayoutWriter?.flush();
-      rememberedState?.flush();
-    };
-    const onPageShow = (event: PageTransitionEvent) => {
-      if (event.persisted) {
-        if (localMode) updateViewport(stageHost.getBoundingClientRect());
-        bindingChooser?.refresh();
-        publishRouteStatus();
-      }
-    };
-    const onPageHide = (event: PageTransitionEvent) => {
-      cancelCanvasInput();
-      finishPortWheel();
-      bindingChooser?.dismissTemporary();
-      sessionLayoutWriter?.flush();
-      // The browser will revive this same document and stage on a cache hit.
-      if (event.persisted) return;
-      sessionLayoutWriter?.dispose();
+    zoomOut?.addEventListener('click', onZoomOut, { signal });
+    zoomIn?.addEventListener('click', onZoomIn, { signal });
+    reset?.addEventListener('click', onReset, { signal });
+    destroyStage = () => {
       pendingSessionMoveIds.clear();
-      window.removeEventListener('pagehide', onPageHide, true);
-      window.removeEventListener('pageshow', onPageShow);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
       observer.disconnect();
+      resizeObserver = undefined;
       edgeNavigation?.dispose();
       edgeNavigation = undefined;
       canvasInput?.dispose();
       canvasInput = undefined;
+      activeCardMovement?.cancel();
+      alignmentOverlay = undefined;
       unbindToolbar?.();
       unobserveSelection?.();
       unbindMoveUndo?.();
       selectionOutlines.clear();
       marqueeShape = undefined;
-      stageHost.removeEventListener('wheel', preventNativeWheel);
-      stageHost.removeEventListener('keydown', onKeyDown);
-      document.removeEventListener('keydown', onEscape);
-      stageHost.removeEventListener('keyup', onKeyUp);
-      zoomOut?.removeEventListener('click', onZoomOut);
-      zoomIn?.removeEventListener('click', onZoomIn);
-      reset?.removeEventListener('click', onReset);
       bindingChooser?.destroy();
-      portsControl?.remove();
       pageControls?.remove();
       pageButtons.length = 0;
       portIncidentEdges.clear();
@@ -4474,32 +5123,35 @@ function initialize(): boolean {
       resumeRememberedDrain = undefined;
       panOrigin = undefined;
       queuedCameraActions.length = 0;
+      areas?.dispose(); areas = undefined;
       stage?.destroy();
+      wireLayer = undefined;
+      cardLayer = undefined;
       traceLayer = undefined;
       tracePaint = undefined;
       stage = undefined;
     };
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    if (localMode) window.addEventListener('pageshow', onPageShow);
-    // Flush before the startup entry's non-capturing pagehide disposes the renderer.
-    window.addEventListener('pagehide', onPageHide, true);
     if (failure && !localMode) failure.hidden = true;
     return true;
   } catch {
+    resizeObserver?.disconnect();
     canvasInput?.dispose();
     canvasInput = undefined;
+    activeCardMovement?.cancel();
+    alignmentOverlay = undefined;
     unbindToolbar?.();
     unobserveSelection?.();
     unbindMoveUndo?.();
     edgeNavigation?.dispose();
     edgeNavigation = undefined;
     bindingChooser?.destroy();
-    portsControl?.remove();
     pageControls?.remove();
     pageButtons.length = 0;
     stage?.container().removeAttribute('title');
+    areas?.dispose(); areas = undefined;
     stage?.destroy();
     stage = undefined;
+    dispose();
     if (failure) {
       if (localMode) failure.textContent = 'Local topology canvas could not be rendered.';
       failure.hidden = false;
@@ -4507,8 +5159,6 @@ function initialize(): boolean {
     return false;
   }
 }
-
-initializeTheme();
 
 function setAccessibleMessage(message: string): void {
   if (!failure) return;
@@ -4518,15 +5168,16 @@ function setAccessibleMessage(message: string): void {
 }
 
 function installGraph(nextNodes: FixtureNode[], nextEdges: FixtureEdge[], generationActive: () => boolean): boolean {
+  if (pageDisposed || stage || !generationActive()) return false;
+  attachStageHost();
   sceneGenerationActive = generationActive;
-  if (pageDisposed) return false;
   nodes = nextNodes;
   edges = nextEdges;
   for (const node of nodes) nodeById.set(node.id, node);
   for (const edge of edges) rememberWire(edge);
   const mounted = initialize();
   if (!mounted) return false;
-  document.dispatchEvent(new Event('topology-graph-mounted'));
+  (hosted ? root : document).dispatchEvent(new Event('topology-graph-mounted'));
   if (nodes.length) markPlacementDirty();
   function* initialRoutes(): IterableIterator<Curve[]> {
     for (const { curves } of wireGeometry.values()) yield curves;
@@ -4539,6 +5190,7 @@ function installGraph(nextNodes: FixtureNode[], nextEdges: FixtureEdge[], genera
 }
 
 let cancelPreviewDraw: (() => void) | undefined;
+let pausePreviewDraw: (() => void) | undefined;
 let resumePreviewDraw: (() => void) | undefined;
 let cancelPreviewControls: (() => void) | undefined;
 let resumePreviewControls: (() => void) | undefined;
@@ -4569,11 +5221,16 @@ function afterInitialTopologyDraw(drawn: () => void, restoredLayout: boolean): v
     return false;
   }
 
+  function pause() {
+    if (frame !== undefined) window.cancelAnimationFrame(frame);
+    frame = undefined;
+  }
+
   function detach() {
     cards?.off('.firstTopologyDraw');
     wires?.off('.firstTopologyDraw');
-    if (frame !== undefined) window.cancelAnimationFrame(frame);
-    frame = undefined;
+    pause();
+    pausePreviewDraw = undefined;
     cancelPreviewDraw = undefined;
     resumePreviewDraw = undefined;
   }
@@ -4597,6 +5254,7 @@ function afterInitialTopologyDraw(drawn: () => void, restoredLayout: boolean): v
   }
 
   cancelPreviewDraw = detach;
+  pausePreviewDraw = pause;
   resumePreviewDraw = present;
   cards?.on('draw.firstTopologyDraw', () => { if (visible()) { cardDrawn = true; present(); } });
   if (needsWire) wires?.on('draw.firstTopologyDraw', () => { if (visible()) { wireDrawn = true; present(); } });
@@ -4672,20 +5330,26 @@ function durableArrangementPositions(plan: LayoutProposal): Map<string, SessionC
   return positions;
 }
 
-export async function createLocalRenderer(shell: TopologyStartupShell) {
+async function createLocalRenderer(shell: TopologyStartupShell) {
   const generation = shell.generation;
   const active = () => !pageDisposed && generation === shell.generation;
+  if (!active()) throw new DOMException('The renderer mount is no longer current.', 'AbortError');
+  if (stage || startupShell) throw new Error('This canvas renderer already owns a scene or preview.');
+  startupShell = shell;
+  attachStageHost();
   const [placement, projection, views] = await Promise.all([
     import('./local-placement'), import('./local-projection'), import('./local-enrichment-projection')
   ]);
+  if (!active()) throw new DOMException('The renderer mount is no longer current.', 'AbortError');
   if (readablePortsEnabled) rememberedOccupancy = new RememberedOccupancy(footprintObstructionChanged);
   let reportProgress: ((refreshSummary?: boolean) => void) | undefined;
   let live: LocalEnrichmentProjection | undefined;
   let lastPatchedBatch: RemoteEnrichmentBatch<LocalGraph> | undefined;
   let paintConfirmed = false;
   const backupLifetime = new AbortController();
+  disposeView = () => backupLifetime.abort();
   const snapshotLayout = (): RememberedLayout => {
-    const unmountedLayout = stage ? undefined : readSessionLayout(getSessionStorage);
+    const unmountedLayout = stage ? undefined : readSessionLayout(getSessionStorage, storagePathname);
     const camera = stage && viewportDrawable ? captureSessionCamera(panOrigin?.position ?? stage.position(), panOrigin?.scale ?? stage.scaleX(),
       { width: viewportWidth, height: viewportHeight }) : lastValidSessionCamera ?? unmountedLayout?.camera;
     const positions = mergeSessionCardPositions(nodeById, pinnedCardIds, pendingLayoutCards ?? unmountedLayout?.cards,
@@ -4698,6 +5362,7 @@ export async function createLocalRenderer(shell: TopologyStartupShell) {
     return { cards, ...(camera ? { camera } : {}) };
   };
   const progress: PreviewCallbacks['progress'] = (graph, batch) => {
+        if (!active() || deferWhileFrozen(() => progress(graph, batch))) return;
         const { counts, finish, inventory, preview } = batch;
         if (active() && finish === 'complete' && !batch.paused) sessionLayoutWriter?.setDiscovering(false);
         const summaryBatch = { discoveries: [], results: [], paused: batch.paused, counts, inventory,
@@ -4705,7 +5370,7 @@ export async function createLocalRenderer(shell: TopologyStartupShell) {
         const wasPatched = batch === lastPatchedBatch;
         lastPatchedBatch = undefined;
         reportProgress = (refreshSummary = !wasPatched) => {
-          if (!active()) return;
+          if (!active() || previewFrozen) return;
           if (summary && refreshSummary) summary.textContent = live?.summary(summaryBatch) ?? projection.localTopologyProgressSummary(graph, summaryBatch);
           // The coordinator owns the durable terminal no-map status. Attaching
           // after empty discovery may refresh the summary, not the waiting copy.
@@ -4737,31 +5402,31 @@ export async function createLocalRenderer(shell: TopologyStartupShell) {
     };
     const revealAll = () => {
       if (replayAfterLayout(revealAll)) return;
-      if (!live || !active() || !paintConfirmed) return;
+      if (!live || !active() || previewFrozen || !paintConfirmed) return;
       revealRequested = true;
       live.revealAll();
       scheduleReveal();
     };
     const stopReveal = shell.on('show-all-discovered', revealAll);
     let readyArrangePlan: { graph: LocalGraph; plan: LayoutProposal } | undefined;
-    const arrangeDialog = document.querySelector('[data-topology-arrange-dialog]');
-    arrangeDialog?.addEventListener('close', resumeFootprintWork);
+    const arrangeDialog = root.querySelector('[data-topology-arrange-dialog]');
+    arrangeDialog?.addEventListener('close', resumeFootprintWork, { signal: rendererEvents.signal });
     const reservations = () => [...pendingSavedAnchors?.() ?? []];
     const arrangeCurrent = (ready: NonNullable<typeof readyArrangePlan>) => mountedGraph === ready.graph && active() &&
       paintConfirmed && !previewFrozen && !canvasGestureBusy() && !layoutLease && ready.plan.generation === generation &&
       arrangementSignature(ready.graph, reservations()) === ready.plan.signature;
     shell.setArrangePolicy(currentLayoutPolicy);
-    shell.onArrangePolicy(policy => { currentLayoutPolicy = policy; readyArrangePlan = undefined; });
-    shell.onArrangeApplied(policy => { currentLayoutPolicy = policy; saveLayoutPolicy(policy); });
+    shell.onArrangePolicy(policy => { if (active() && !previewFrozen) { currentLayoutPolicy = policy; readyArrangePlan = undefined; } });
+    shell.onArrangeApplied(policy => { if (active() && !previewFrozen) { currentLayoutPolicy = policy; saveLayoutPolicy(policy); } });
     shell.setArrangePreflight(async signal => {
       readyArrangePlan = undefined;
-      if (!mountedGraph || !active() || !paintConfirmed || pageDisposed || !stage || !localFraming || canvasGestureBusy()) return false;
+      if (!mountedGraph || !active() || !paintConfirmed || previewFrozen || !stage || !localFraming || canvasGestureBusy()) return false;
       const graph = mountedGraph;
       const expectedGeneration = generation;
       const policy = currentLayoutPolicy;
       const snapshot = captureArrangement(graph, reservations(), generation);
       const plan = await proposeSceneArrangementProgressive(snapshot, policy, signal, () => mountedGraph === graph &&
-        generation === expectedGeneration && active() && !canvasGestureBusy() &&
+        generation === expectedGeneration && active() && !previewFrozen && !canvasGestureBusy() &&
         viewportWidth === snapshot.viewportWidth && viewportHeight === snapshot.viewportHeight);
       if (signal.aborted || !plan) return false;
       const ready = { graph, plan };
@@ -4795,14 +5460,21 @@ export async function createLocalRenderer(shell: TopologyStartupShell) {
       arrangeDialog?.removeEventListener('close', resumeFootprintWork);
     };
     resumePreviewControls = scheduleReveal;
+    freezeView = frozen => {
+      if (frozen && revealFrame !== undefined) window.cancelAnimationFrame(revealFrame);
+      if (frozen) revealFrame = undefined;
+      else reportProgress?.();
+    };
     const renderer: PreviewRenderer = {
       connected(graph) {
+        if (!active() || previewFrozen) return false;
         const { width, height } = stageHost.getBoundingClientRect();
         return placement.hasReadableLocalConnection(graph, { width, height });
       },
       mount(graph, drawn) {
+        if (!active() || stage) return false;
         mountedGraph = graph;
-        const saved = localMode ? readSessionLayout(getSessionStorage) : undefined;
+        const saved = localMode ? readSessionLayout(getSessionStorage, storagePathname) : undefined;
         pendingLayoutCards = saved?.cards;
         initialSessionCamera = saved?.camera;
         lastValidSessionCamera = saved?.camera;
@@ -4875,6 +5547,7 @@ export async function createLocalRenderer(shell: TopologyStartupShell) {
         return true;
       },
       patch(batch) {
+        if (!active() || deferWhileFrozen(() => renderer.patch(batch))) return;
         if (replayAfterLayout(() => renderer.patch(batch))) return;
         if (live) {
           const cardCount = nodes.length;
@@ -4887,33 +5560,34 @@ export async function createLocalRenderer(shell: TopologyStartupShell) {
     };
     return {
       renderer, progress,
-      backup: {
+       backup: {
+         currentViewAvailable: () => active() && !previewFrozen && !canvasGestureBusy() && !layoutLease && !canvasInput?.hasPress(),
         snapshot() { return { layout: snapshotLayout(), revision: 0, durable: false }; },
         async exportLayout() {
           const { signal } = backupLifetime;
           const { readExistingRememberedLayout } = await import('./remembered-map-store');
-          return readExistingRememberedLayout(location.pathname, signal);
+          return readExistingRememberedLayout(storagePathname, signal);
         },
         apply(): Promise<RememberedCommit> { return Promise.resolve({ status: 'obsolete' }); }
       },
-      painted() { paintConfirmed = true; reportProgress?.(true); },
-      setFrozen(frozen: boolean) {
-        previewFrozen = frozen;
-        refreshMoveUndo?.();
-         if (frozen) { if (layoutLease) { layoutLease.invalid = true; layoutLease.cancelWork?.(); } cancelCanvasInput(); }
-        if (!frozen) { layoutLease?.resume?.(); resumePreviewDraw?.(); resumePreviewControls?.(); publishRouteStatus(); resumeFootprintWork(); }
-      },
-      dispose() { pageDisposed = true; discardLayoutLease(); cancelCanvasInput(); invalidateCardMovement(); backupLifetime.abort(); sessionLayoutWriter?.dispose(); cancelPreviewDraw?.(); cancelPreviewControls?.(); }
+       painted() { if (active()) { paintConfirmed = true; reportProgress?.(true); } },
+       setFrozen: setViewFrozen,
+       dispose
     };
 }
 
-export function createRememberedLocalRenderer(shell: TopologyStartupShell, state: RememberedViewState,
+function createRememberedLocalRenderer(shell: TopologyStartupShell, state: RememberedViewState,
   scan: Pick<RememberedScanEvidence, 'eligibility' | 'permit'>, takeEvidence: () => Iterable<RememberedOwnerEvidence>) {
   const generation = shell.generation;
   const active = () => !pageDisposed && generation === shell.generation;
+  if (!active()) throw new DOMException('The renderer mount is no longer current.', 'AbortError');
+  if (stage || startupShell) throw new Error('This canvas renderer already owns a scene or preview.');
+  startupShell = shell;
+  attachStageHost();
   sessionLayoutWriter?.dispose();
   sessionLayoutWriter = undefined;
   rememberedState = state;
+  state.setFrozen(previewFrozen);
   rememberedScan = scan;
   const occupancy = rememberedOccupancy = new RememberedOccupancy(readablePortsEnabled ? footprintObstructionChanged : undefined);
   pendingAnchorOverlaps = (card, height) => occupancy.pendingOverlaps(card, height);
@@ -4925,9 +5599,10 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
   let installed = false;
   let cleared = false;
   let mutation = false;
-  // Keep the live canvas interactive while reading the baseline. The view
-  // state keeps operator edits apart from provisional positions and framing.
-  guardedMapEdit = () => mutation;
+  // Hosts retire unfinished sessions on suspension. Until readback supplies
+  // a journal revision, only a retained standalone view can buffer edits.
+  const waitingForLayout = () => hosted && state.loading;
+  guardedMapEdit = (intent = 'layout') => mutation || (intent === 'layout' && waitingForLayout());
   let ordinal = 0;
   let historyCount = 0;
   let historicalWires = 0;
@@ -4944,6 +5619,7 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
     return x + 218 >= view.x && y + 420 >= view.y && x <= view.x + view.width / view.scale && y <= view.y + view.height / view.scale;
   };
   const backupLifetime = new AbortController();
+  disposeView = () => { backupLifetime.abort(); state.dispose(); };
   let graphRevision = 0;
   const project = new RememberedProjection(state, near);
   let gridOrigin: Point | undefined;
@@ -5031,7 +5707,7 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
   const message = document.createElement('p');
   message.setAttribute('role', 'status');
   const legend = document.createElement('p');
-  legend.textContent = 'Dashed blue action calls and teal event deliveries are last-known configured connections, not live activity.';
+  legend.textContent = 'Dashed wires are last-known connections, not live activity.';
   legend.hidden = true;
   const clear = document.createElement('button');
   clear.type = 'button';
@@ -5041,29 +5717,35 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
   retrySave.textContent = 'Retry saving device map';
   retrySave.hidden = true;
   const viewCounts = document.createElement('p');
-  controls.append(viewCounts, legend, message, retrySave, clear);
-  document.querySelector('.experiment-header')?.append(controls);
+  clear.className = 'nodel-menu-item';
+  controls.append(message, retrySave);
+  const details = root.querySelector('[data-topology-info]');
+  (details ?? controls).append(viewCounts, legend);
+  (root.querySelector('[data-clear-slot]') ?? controls).append(clear);
+  const deviceMap = root.querySelector('[data-device-map]');
+  const deviceMapHidden = deviceMap?.getAttribute('hidden');
+  deviceMap?.removeAttribute('hidden');
+  (root.querySelector('.experiment-header') ?? root).append(controls);
   const dialog = document.createElement('dialog');
   dialog.dataset.rememberedConfirmation = '';
   const prompt = document.createElement('p');
-  prompt.id = 'remembered-confirmation-text';
-  dialog.setAttribute('aria-labelledby', prompt.id);
   const cancel = document.createElement('button');
   cancel.type = 'button'; cancel.textContent = 'Cancel'; cancel.autofocus = true;
   const confirm = document.createElement('button');
   confirm.type = 'button';
   dialog.append(prompt, cancel, confirm);
-  document.body.append(dialog);
-  cancel.addEventListener('click', () => dialog.close());
-  dialog.addEventListener('close', resumeFootprintWork);
+  root.append(dialog);
+  const signal = rendererEvents.signal;
+  cancel.addEventListener('click', () => dialog.close(), { signal });
+  dialog.addEventListener('close', resumeFootprintWork, { signal });
   let confirmAction: (() => Promise<void>) | undefined;
   let actionMessage = '';
   const savedMapBusy = () => !active() || previewFrozen || state.loading || !!mutation || !!layoutLease ||
     canvasGestureBusy() || !!canvasInput?.hasPress();
   retrySave.addEventListener('click', () => {
-    if (savedMapBusy() || cleared || document.querySelector('dialog[open]')) return;
+    if (savedMapBusy() || cleared || root.querySelector('dialog[open]')) return;
     if (state.retry()) report();
-  });
+  }, { signal });
   confirm.addEventListener('click', () => {
     if (!confirmAction || !dialog.open || savedMapBusy()) return;
     const run = confirmAction;
@@ -5071,24 +5753,26 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
     dialog.close();
     mutation = true;
     void run().finally(() => { mutation = false; report(); resumeFootprintWork(); publishRouteStatus(); });
-  });
+  }, { signal });
   const ask = (copy: string, label: string, act: () => Promise<void>) => {
-    if (savedMapBusy() || document.querySelector('dialog[open]')) return;
+    if (savedMapBusy() || root.querySelector('dialog[open]')) return;
     confirmAction = act;
     prompt.textContent = copy;
+    dialog.setAttribute('aria-label', copy);
     confirm.textContent = label;
     dialog.showModal();
     cancel.focus();
   };
   clear.addEventListener('click', () => {
     if (!state.canWrite || cleared) return;
-    ask('Clear this topology page’s saved cards, wires, layout, pins and camera from this browser profile? Export the layout first if you might need it. No Nodel nodes or configuration will be changed.',
+    ask('Clear this topology page’s saved cards, wires, areas, layout, pins and camera from this browser profile? Export the layout first if you might need it. No Nodel nodes or configuration will be changed.',
       'Clear device map', async () => {
         const result = await state.clear();
         if (!active()) return;
         if (result.status === 'committed') {
           invalidateCardMovement();
           cleared = true;
+          refreshAreas();
           const removed = project.clearHistory();
           syncPendingPins();
           if (readablePortsEnabled) {
@@ -5096,17 +5780,18 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
             for (const card of nodes) if (card.footprint) pendingFootprints.add(card.id);
           }
           drain(false);
+          const removedWires = new Set<string>();
           for (const id of removed) {
-            removeSceneCard(id, edge => { if (edge.historical) historicalWires--; });
+            for (const wire of removeSceneCard(id, edge => { if (edge.historical) historicalWires--; })) removedWires.add(wire);
             if (historyIds.delete(id)) historyCount--;
           }
           schedule();
-          bindingChooser?.refresh();
+          reconcileInspection(new Set(removed), removedWires);
           // Keep the live view usable, but do not repopulate disk in this generation.
           actionMessage = 'Device map cleared. New work in this open view is not saved; reload to start a new saved map.';
         } else actionMessage = 'The device map was not cleared.';
       });
-  });
+  }, { signal });
   requestForget = (node) => {
     if (!canForgetCard(node) || cleared) return;
     const { logicalKey: key, id, name } = node;
@@ -5120,23 +5805,27 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
          if (result.status !== 'committed') { actionMessage = 'The card was not removed.'; return; }
          project.forget(key);
         drain(false);
-        removeSceneCard(id, edge => { if (edge.historical) historicalWires--; });
+         const removedWires = removeSceneCard(id, edge => { if (edge.historical) historicalWires--; });
         if (historyIds.delete(id)) historyCount--;
-        bindingChooser?.refresh();
+         reconcileInspection(new Set([id]), removedWires);
         cardLayer?.batchDraw();
         actionMessage = `${name} removed from the saved map.`;
-        stageHost.focus({ preventScroll: true });
+          if (!previewFrozen) stageHost.focus({ preventScroll: true });
       });
   };
 
   function report() {
-    if (!active()) return;
+    if (!active() || previewFrozen) return;
     const saved = state.message;
     controls.hidden = !installed && !saved && !state.canWrite;
+    // Let the toolbar hand off focus before the successfully cleared action disappears.
+    if (cleared && !clear.hidden) clear.dispatchEvent(new Event('topology-device-map-cleared', { bubbles: true }));
     clear.hidden = !state.canWrite || state.loading || cleared;
     retrySave.hidden = !state.canRetry || cleared;
     legend.hidden = !historicalWires;
-    const text = [actionMessage, saved, installed && state.loading ? 'Layout edits will be saved after the saved layout is checked.' : ''].filter(Boolean).join(' ');
+    const loadingMessage = hosted ? 'Layout edits are paused while the saved layout is checked.'
+      : 'Layout edits will be saved after the saved layout is checked.';
+    const text = [actionMessage, saved, installed && state.loading ? loadingMessage : ''].filter(Boolean).join(' ');
     if (message.textContent !== text) message.textContent = text;
     message.hidden = !text;
     const counts = last?.counts, inventory = last?.inventory;
@@ -5157,7 +5846,7 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
       pending: counts?.pending ?? 0, unsuccessful: counts?.unsuccessful ?? 0, noRoute: counts?.noRoute ?? 0,
       coverage: inventory ? `${inventory.coverage}${inventory.state === 'complete' ? '' : ` · HTTP inventory ${inventory.state}`}` : REMEMBERED_EVIDENCE_SCOPE,
       state: !shell.releaseReason ? 'discovering' : installed ? 'running' : 'waiting' });
-    shell.setControls({ showAll: paintConfirmed && project.deferredCount > 0, arrange: paintConfirmed && nodes.length > 0 });
+    shell.setControls({ showAll: paintConfirmed && project.deferredCount > 0, arrange: paintConfirmed && nodes.length > 0 && !waitingForLayout() });
   }
 
   function prepareCard(card: FixtureNode) {
@@ -5180,33 +5869,18 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
     const added: FixtureEdge[] = [];
     const inspectedCards = new Set(cards.map(({ id }) => id));
     const inspectedWires = new Set<string>();
-    const traceTarget = trace.target;
-    // The wire can disappear one cut before a budgeted card patch removes the
-    // last socket. Recheck the socket after its card patch, even with no wires.
-    let traceDirty = !!traceTarget && 'port' in traceTarget && inspectedCards.has(traceTarget.port.nodeId);
-    const tracedEdge = traceTarget && 'edgeId' in traceTarget ? edgeById.get(traceTarget.edgeId) : undefined;
-    const tracedIdentity = tracedEdge && bindingIdentity(tracedEdge);
     for (const { id, edge } of wires) {
       inspectedWires.add(id);
       const before = edgeById.get(id);
       if (before?.historical) historicalWires--;
       if (edge?.historical) historicalWires++;
-      if (trace.edgeIds.has(id) || (traceTarget && ('edgeId' in traceTarget ? traceTarget.edgeId === id : [before, edge].some(row =>
-        row && [row.from, row.to].some(endpoint => sameSocket(traceTarget.port, endpoint)))))) traceDirty = true;
-      if (before && edge && sameSocket(before.from, edge.from) && sameSocket(before.to, edge.to) &&
-          before.bindingKind === edge.bindingKind && before.ownerId === edge.ownerId) {
+      if (before && edge && bindingIdentity(before) === bindingIdentity(edge)) {
         if (edge.rememberedAssignment) before.rememberedAssignment = edge.rememberedAssignment;
         const restyled = !!before.historical !== !!edge.historical;
         before.historical = edge.historical === true;
         if (restyled) {
           if (!wireOutsideViewport(id)) wireLayer?.batchDrawScene();
           if (paintedTrace.edgeIds.has(id)) traceGeometryDirty = true;
-        }
-        if (before.bindingAlias !== edge.bindingAlias) {
-          dirty.add(id);
-          if (edge.bindingAlias === undefined) delete before.bindingAlias;
-          else before.bindingAlias = edge.bindingAlias;
-          wireShapes.get(id)?.setAttr('bindingAlias', edge.bindingAlias);
         }
         wireShapes.get(id)?.setAttr('historical', before.historical);
         continue;
@@ -5235,48 +5909,26 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
       syncSavedCard(before);
     }
     settleSceneWires(dirty);
-    if (wireVisibility === 'selected' || selectedNode && wires.length) syncWirePresentation();
     for (const edge of added) {
       const shape = makeWire(edge);
       if (wireOutsideViewport(edge.id)) wireLayer?.withoutAutoDraw(() => wireLayer?.add(shape));
       else wireLayer?.add(shape);
     }
-    if (traceDirty && traceTarget) {
-      const edge = 'edgeId' in traceTarget ? edgeById.get(traceTarget.edgeId) : undefined;
-      const target = 'edgeId' in traceTarget ? edge && bindingIdentity(edge) === tracedIdentity : portLabels.get(traceTarget.port.nodeId)?.has(traceTarget.port.portId);
-      setTrace(target ? traceTarget : undefined);
-      if (target && edge && !overlapTrace && 'edgeId' in traceTarget && !traceTarget.preservePortWindows) {
-        const changes = new Map<string, string[]>();
-        const priorLayouts = new Map<string, string>();
-        for (const { nodeId, portId } of [edge.from, edge.to]) {
-          const node = nodeById.get(nodeId);
-          if (node?.footprint && !priorLayouts.has(nodeId)) priorLayouts.set(nodeId, overflowSocketLayout(node.footprint));
-          const moved = node?.footprint?.reveal(portId);
-          if (moved?.length) changes.set(nodeId, [...(changes.get(nodeId) ?? []), ...moved]);
-        }
-        if (changes.size) for (const [nodeId, moved] of changes) {
-          const node = nodeById.get(nodeId);
-          if (node) changes.set(nodeId, portsNeedingWindowGeometry(node, moved, priorLayouts.get(nodeId) ?? ''));
-        }
-        if (changes.size) updatePortWindows(changes, false);
-      }
-    }
     // Resolve the chooser's captured identities before synchronously repainting
     // trace geometry. A replacement may already have reused a captured ID.
-    refreshBindingDetails(inspectedCards, inspectedWires);
+    reconcileInspection(inspectedCards, inspectedWires);
     // Existing shapes may have changed evidence without changing geometry.
     if (wires.length !== added.length || dirty.size) wireLayer?.batchDraw();
     flushTraceGeometry();
     // New groups schedule their own draw only if they affect this viewport.
     if (cards.some(card => nodeById.get(card.id) !== card)) cardLayer?.batchDraw();
-    if (selectedNode) syncPortsControl();
   }
 
   const schedule = () => {
     if (!installed || !active() || previewFrozen || layoutLease || resizeHandoff || frame !== undefined || !project.pending) return;
     frame = window.requestAnimationFrame(() => {
       frame = undefined;
-      if (resizeHandoff) return;
+      if (!active() || previewFrozen || resizeHandoff) return;
       drain(); report();
       schedule();
     });
@@ -5289,6 +5941,8 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
   const syncPendingPins = () => occupancy.syncPendingPins(state.pending, readablePortsEnabled,
     key => readablePortsEnabled ? project.pendingPinHeight(key) : REMEMBERED_PIN_RESERVE_HEIGHT);
   state.onLayoutLoaded((mountedPins, previousPin) => {
+    if (!active()) return;
+    refreshAreas();
     // This is baseline reconciliation, not an operator layout edit; do not
     // move mounted cards, touch camera state, or enqueue a layout write.
     if (mountedPins.size) for (const { id, logicalKey } of nodes) {
@@ -5305,11 +5959,9 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
   });
   syncPendingPins();
   state.onChange(() => {
+    if (!active() || previewFrozen) return;
     if (state.conflicted) { if (!readablePortsEnabled) invalidateCardMovement(); else refreshMoveUndo?.(); }
-    if (active() && !previewFrozen) {
-      report(); refreshHistory(); resumeFootprintWork();
-      bindingChooser?.refreshIf(context => !!context.binding);
-    }
+    report(); refreshHistory(); resumeFootprintWork();
   });
 
   function mount(drawn: () => void, cached: boolean, initialBounds?: ReturnType<typeof graphBounds>) {
@@ -5364,10 +6016,12 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
 
   const renderer: RememberedPreviewRenderer = {
     connected(liveGraph) {
+      if (!active() || previewFrozen) return false;
       const { width, height } = stageHost.getBoundingClientRect();
       return rememberedPlacement.hasReadableLocalConnection(liveGraph, { width, height });
     },
     mountLive(liveGraph, drawn, cache) {
+      if (!active() || stage) return false;
       ++graphRevision;
       graph = liveGraph;
       performance.mark('topology:first-layout-start');
@@ -5384,6 +6038,7 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
       return success;
     },
     mountCached(cache, drawn) {
+      if (!active() || stage) return false;
       performance.mark('topology:first-layout-start');
       initialSessionCamera = cache.layout?.camera;
       priorityViewport = undefined;
@@ -5391,6 +6046,7 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
       return mount(drawn, true);
     },
     catchUp(liveGraph, status) {
+      if (!active() || deferWhileFrozen(() => renderer.catchUp(liveGraph, status))) return;
       ++graphRevision;
       if (replayAfterLayout(() => renderer.catchUp(liveGraph, status))) return;
       graph = liveGraph;
@@ -5400,6 +6056,7 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
       if (paintConfirmed) schedule();
     },
     addHistory(history) {
+      if (!active() || deferWhileFrozen(() => renderer.addHistory(history))) return;
       if (replayAfterLayout(() => renderer.addHistory(history))) return;
       const { observations } = history;
       priorityViewport = undefined;
@@ -5407,6 +6064,7 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
       schedule();
     },
     patch(batch) {
+      if (!active() || deferWhileFrozen(() => renderer.patch(batch))) return;
       if (batch.localSnapshot || batch.discoveries.length || batch.results.length) ++graphRevision;
       if (replayAfterLayout(() => renderer.patch(batch))) return;
       priorityViewport = undefined;
@@ -5417,12 +6075,17 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
   };
   const revealAll = () => {
     if (replayAfterLayout(revealAll)) return;
-    if (paintConfirmed && active()) { project.revealAll(); schedule(); }
+    if (paintConfirmed && active() && !previewFrozen) { project.revealAll(); schedule(); }
   };
   const stopReveal = shell.on('show-all-discovered', revealAll);
   let plan: { sourceGraph: LocalGraph; proposal: LayoutProposal; reviewedBeforeRead: boolean } | undefined;
-  const arrangeDialog = document.querySelector('[data-topology-arrange-dialog]');
-  arrangeDialog?.addEventListener('close', resumeFootprintWork);
+  const arrangeDialog = root.querySelector('[data-topology-arrange-dialog]');
+  arrangeDialog?.addEventListener('close', () => {
+    // The layout lease can finish before the modal closes. Only now is
+    // canvas input available again, including after Retry or temporary apply.
+    refreshAreas();
+    resumeFootprintWork();
+  }, { signal });
   const arrangeReservations = () => {
     const { pending, heights } = pendingGeometry();
     return [...rememberedPlacement.pendingLocalCardReservations(pending, heights)];
@@ -5432,11 +6095,11 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
     !layoutLease && !mutation && !canvasGestureBusy() && ready.proposal.generation === generation &&
     arrangementSignature(project.arrangementGraph(), arrangeReservations()) === ready.proposal.signature;
   shell.setArrangePolicy(currentLayoutPolicy);
-  shell.onArrangePolicy(policy => { currentLayoutPolicy = policy; plan = undefined; });
-  shell.onArrangeApplied(policy => { currentLayoutPolicy = policy; saveLayoutPolicy(policy); });
+  shell.onArrangePolicy(policy => { if (active() && !previewFrozen) { currentLayoutPolicy = policy; plan = undefined; } });
+  shell.onArrangeApplied(policy => { if (active() && !previewFrozen) { currentLayoutPolicy = policy; saveLayoutPolicy(policy); } });
   shell.setArrangePreflight(async signal => {
     plan = undefined;
-    if (!installed || !graph || !active() || !paintConfirmed || canvasGestureBusy() || guardedMapEdit?.() || project.pending) return false;
+    if (!installed || !graph || !active() || !paintConfirmed || previewFrozen || canvasGestureBusy() || guardedMapEdit?.() || project.pending) return false;
     const reservations = arrangeReservations();
     const sourceGraph = graph;
     const arrangementGraph = project.arrangementGraph();
@@ -5445,7 +6108,7 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
     const reviewedBeforeRead = state.loading;
     const snapshot = captureArrangement(arrangementGraph, reservations, generation);
     const next = await proposeSceneArrangementProgressive(snapshot, policy, signal, () => graph === sourceGraph &&
-      generation === expectedGeneration && active() && !project.pending && !canvasGestureBusy() &&
+      generation === expectedGeneration && active() && !previewFrozen && !project.pending && !canvasGestureBusy() &&
       viewportWidth === snapshot.viewportWidth && viewportHeight === snapshot.viewportHeight);
     if (signal.aborted || !next) return false;
     const ready = { sourceGraph, proposal: next, reviewedBeforeRead };
@@ -5487,36 +6150,51 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
     report();
   }
 
+  cancelPreviewControls = () => {
+    if (frame !== undefined) window.cancelAnimationFrame(frame);
+    frame = undefined;
+    stopReveal();
+    stopArrange();
+    controls.remove();
+    viewCounts.remove();
+    legend.remove();
+    clear.remove();
+    if (deviceMapHidden != null) deviceMap?.setAttribute('hidden', deviceMapHidden);
+    dialog.remove();
+  };
+  freezeView = frozen => {
+    // Detach settled standalone edits before pausing. Never await storage or
+    // resume the renderer to finish a save during visibilitychange/pagehide.
+    if (frozen && !hosted) state.flush(active);
+    state.setFrozen(frozen);
+    if (frozen) {
+      if (frame !== undefined) window.cancelAnimationFrame(frame);
+      frame = undefined;
+      if (dialog.open) dialog.close();
+      confirmAction = undefined;
+    } else {
+      if (state.conflicted && !readablePortsEnabled) invalidateCardMovement();
+      refreshHistory();
+      schedule();
+      report();
+    }
+  };
   return {
     renderer,
     progress(accepted: LocalGraph, batch: RemoteEnrichmentBatch<LocalGraph>) {
+      if (!active() || deferWhileFrozen(() => acceptProgress(accepted, batch))) return;
       if (replayAfterLayout(() => acceptProgress(accepted, batch))) return;
       acceptProgress(accepted, batch);
     },
-    painted() { paintConfirmed = true; if (!cleared && state.camera === undefined) saveCamera(false); report(); schedule(); },
-    setFrozen(frozen: boolean) {
-      previewFrozen = frozen;
-      refreshMoveUndo?.();
-      state.setFrozen(frozen);
-      if (frozen) { if (layoutLease) { layoutLease.invalid = true; layoutLease.cancelWork?.(); } cancelCanvasInput(); if (dialog.open) dialog.close(); }
-      else { layoutLease?.resume?.(); resumePreviewDraw?.(); refreshHistory(); schedule(); report(); publishRouteStatus(); resumeFootprintWork(); }
-    },
-    dispose() {
-      pageDisposed = true;
-      discardLayoutLease();
-      cancelCanvasInput();
-      invalidateCardMovement();
-      if (frame !== undefined) window.cancelAnimationFrame(frame);
-      backupLifetime.abort();
-      state.dispose(); stopReveal(); stopArrange(); cancelPreviewDraw?.(); controls.remove(); dialog.remove();
-      arrangeDialog?.removeEventListener('close', resumeFootprintWork);
-    },
+    painted() { if (active() && !previewFrozen) { paintConfirmed = true; if (!cleared && state.camera === undefined) saveCamera(false); report(); schedule(); } },
+    setFrozen: setViewFrozen,
+    dispose,
     backup: {
       currentViewPrimary: true,
-      currentViewAvailable: () => !canvasGestureBusy() && !layoutLease && !canvasInput?.hasPress(),
+      currentViewAvailable: () => active() && !previewFrozen && !canvasGestureBusy() && !layoutLease && !canvasInput?.hasPress(),
       async exportLayout() {
         const { readExistingRememberedLayout } = await import('./remembered-map-store');
-        return readExistingRememberedLayout(location.pathname, backupLifetime.signal);
+        return readExistingRememberedLayout(storagePathname, backupLifetime.signal);
       },
       snapshot() { return { layout: state.snapshot(), revision: state.version, graphRevision, durable: !state.loading && state.canImport && !cleared }; },
       async apply(expected: number, layout: RememberedLayout, evidence = graphRevision): Promise<RememberedCommit> {
@@ -5526,7 +6204,11 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
           if (!current()) return { status: 'obsolete' };
           return state.apply(expected, layout, current);
         }, () => {
+          if (state.version === expected) return;
           invalidateCardMovement();
+          areas?.cancel();
+          refreshAreas();
+          if (!layout.cards.size && !layout.sizes?.size && !layout.camera) return;
           syncPendingPins();
           const dirty = new Set<string>();
           for (const [key, position] of layout.cards) {
@@ -5573,8 +6255,28 @@ export function createRememberedLocalRenderer(shell: TopologyStartupShell, state
   };
 }
 
-export function mountSynthetic(active = () => true) {
+function mountSynthetic(active = () => true) {
+  if (pageDisposed || stage || startupShell || !active()) return false;
   const fixture = createFixture(nodeCount);
   if (readablePortsEnabled && fixture.nodes.some(node => node.footprint)) rememberedOccupancy = new RememberedOccupancy(footprintObstructionChanged);
   return installGraph(fixture.nodes, fixture.edges, active);
 }
+
+const api = { createLocalRenderer, createRememberedLocalRenderer, mountSynthetic, locateDiscoveryNode, replayAfterLayout, setNodeDestinations,
+  wireRoutingStatus, observeCardMovement, canReplayCardMovement, replayCardMovement, resizeCardPorts,
+  suspend, resume, dispose };
+return api;
+}
+
+type CanvasRenderer = ReturnType<typeof createCanvasRenderer>;
+let standalone: CanvasRenderer | undefined;
+const getStandalone = () => standalone ??= createCanvasRenderer(document.documentElement, { hosted: false });
+
+export const createLocalRenderer: CanvasRenderer['createLocalRenderer'] = (...args) => getStandalone().createLocalRenderer(...args);
+export const createRememberedLocalRenderer: CanvasRenderer['createRememberedLocalRenderer'] = (...args) => getStandalone().createRememberedLocalRenderer(...args);
+export const mountSynthetic: CanvasRenderer['mountSynthetic'] = (...args) => getStandalone().mountSynthetic(...args);
+export const wireRoutingStatus: CanvasRenderer['wireRoutingStatus'] = () => getStandalone().wireRoutingStatus();
+export const observeCardMovement: CanvasRenderer['observeCardMovement'] = (...args) => getStandalone().observeCardMovement(...args);
+export const canReplayCardMovement: CanvasRenderer['canReplayCardMovement'] = (...args) => getStandalone().canReplayCardMovement(...args);
+export const replayCardMovement: CanvasRenderer['replayCardMovement'] = (...args) => getStandalone().replayCardMovement(...args);
+export const resizeCardPorts: CanvasRenderer['resizeCardPorts'] = (...args) => getStandalone().resizeCardPorts(...args);

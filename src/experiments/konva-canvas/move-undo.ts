@@ -3,7 +3,7 @@ export function isMoveUndoShortcut(event: KeyboardEvent): boolean {
     event.key.toLowerCase() === 'z' && event.ctrlKey !== event.metaKey && !event.shiftKey && !event.altKey;
 }
 
-type UndoKind = 'move' | 'arrange' | 'resize';
+type UndoKind = 'move' | 'arrange' | 'resize' | 'area';
 
 /** Only presentation lives here. The renderer owns the one replayable scene edit. */
 export function bindMoveUndo(button: HTMLButtonElement, status: HTMLElement, undo: () => boolean) {
@@ -29,15 +29,15 @@ export function bindMoveUndo(button: HTMLButtonElement, status: HTMLElement, und
       if (unavailable) button.setAttribute('aria-disabled', 'true');
       else button.removeAttribute('aria-disabled');
       const label = kind === 'arrange' ? 'Undo last arrangement' : kind === 'resize' ? 'Undo last resize' :
-        'Undo last move';
+        kind === 'area' ? 'Undo last area edit' : 'Undo last move';
       button.setAttribute('aria-label', label);
-      button.title = label;
+      button.dataset.hint = `${label} · Ctrl/⌘ Z`;
       if (!count && previousCount) status.textContent = '';
       previousCount = count;
     },
     moved(count: number) { announce(`Moved ${count} ${count === 1 ? 'node' : 'nodes'} · Undo`); },
     undone(kind: UndoKind = 'move') { announce(kind === 'arrange' ? 'Arrangement undone' : kind === 'resize' ? 'Resize undone' :
-      'Move undone'); },
+      kind === 'area' ? 'Area edit undone' : 'Move undone'); },
     dispose() {
       button.removeEventListener('click', click);
       button.removeEventListener('blur', blur);

@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { BINDINGS_PER_PAGE, BindingChooser, bindingChoices, bindingIdentity, currentBinding } from '../src/experiments/konva-canvas/binding-chooser';
+import { BINDINGS_PER_PAGE, BindingChooser, bindingChoices, bindingIdentity, currentBinding, type ChooserActions } from '../src/experiments/konva-canvas/binding-chooser';
 import { CardFootprint, createCardFootprint } from '../src/experiments/konva-canvas/card-footprint';
 import { NODE_WIDTH, portPoint, type FixtureEdge, type FixtureNode, type FixturePort } from '../src/experiments/konva-canvas/fixture';
+import { bindCanvasHints } from '../src/experiments/konva-canvas/canvas-controls';
 
 function card(id: string, ports: FixturePort[]): FixtureNode {
   return { id, name: id, x: 0, y: 0, width: NODE_WIDTH, ports, footprint: createCardFootprint(ports, true, 650) };
@@ -37,6 +38,62 @@ function overflowScene() {
   };
 }
 
+function control(host: HTMLElement, name: string): HTMLButtonElement {
+  const button = [...host.querySelectorAll('button')].find(button => !button.closest('[hidden]') && (button.getAttribute('aria-label') ?? button.textContent) === name);
+  if (!button) throw new Error(`No visible control: ${name}`);
+  return button;
+}
+
+function key(target: Element | null, key: string): void {
+  target?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+}
+
+function inspector(fixture = scene(), options: Partial<ChooserActions> = {}) {
+  const { nodes, edges } = fixture;
+  const graph = new Map(edges.map(edge => [edge.id, edge]));
+  const host = document.createElement('div');
+  const canvas = document.createElement('div');
+  canvas.tabIndex = 0;
+  document.body.append(canvas, host);
+  const dialog = () => host.querySelector<HTMLElement>('#topology-binding-chooser')!;
+  const body = () => host.querySelector<HTMLElement>('.canvas-binding-body')!;
+  const button = (name: string) => control(host, name);
+  const row = (id: string) => host.querySelector<HTMLButtonElement>(`[data-binding-id="${id}"]`)!;
+  const title = () => host.querySelector('h2')?.textContent;
+  const subject = () => host.querySelector('.canvas-binding-node-name')?.textContent;
+  const camera = { x: 1, y: 2, scale: 0.8 };
+  let trace: { id: string; identity: string } | undefined;
+  const select = vi.fn<ChooserActions['select']>((_context, choice) => { trace = choice; return true; });
+  const navigate = vi.fn<NonNullable<ChooserActions['navigate']>>(() => { camera.x += 10; return true; });
+  const inspectionChanged = vi.fn<NonNullable<ChooserActions['inspectionChanged']>>((context, _userAction, clearTrace?: boolean) => {
+    if (clearTrace || !context) trace = undefined;
+    else if (context.binding) trace = context.binding;
+  });
+  const restoreCamera = vi.fn<NonNullable<ChooserActions['restoreCamera']>>(saved => { Object.assign(camera, saved); });
+  const ui = new BindingChooser(host, {
+    read(context) {
+      const { nodeId, binding, overlap, side } = context;
+      const node = nodes.get(nodeId);
+      if (!node) return;
+      const exact = binding && currentBinding(graph, binding.id, binding.identity);
+      if (binding && (!exact || !nodes.has(exact.from.nodeId) || !nodes.has(exact.to.nodeId))) return;
+      const wires = exact ? [exact] : overlap ? [...overlap].flatMap(([id, identity]) => currentBinding(graph, id, identity) ?? []) : graph.values();
+      return {
+        name: node.name, choices: bindingChoices(exact || overlap ? undefined : node, wires, nodes, context),
+        ...(side ? { overflowPorts: node.footprint?.overflowCount(side) ?? 0, overflowDirections: { above: 1, below: 0 }, overflowRoles: { alias: 0, local: 1 } } : {}),
+        overflowBySide: { left: node.footprint?.overflowCount('left') ?? 0, right: node.footprint?.overflowCount('right') ?? 0 },
+        canExpand: false, canCompact: false
+      };
+    },
+    select, navigate, camera: () => camera, restoreCamera, inspectionChanged,
+    bindingUnavailable: ({ id }) => graph.has(id) ? 'Binding reassigned.' : 'Binding removed.',
+    isTraced: ({ id, identity }) => !!currentBinding(graph, id, identity) && trace?.id === id && trace.identity === identity,
+    resize: () => '', restoreFocus: previous => (previous ?? canvas).focus(), ...options
+  });
+  canvas.focus();
+  return { ...fixture, graph, host, canvas, dialog, body, row, title, subject, button, camera, select, navigate, inspectionChanged, restoreCamera, trace: () => trace, ui };
+}
+
 afterEach(() => document.body.replaceChildren());
 
 describe('Konva overflow binding chooser', () => {
@@ -54,11 +111,11 @@ describe('Konva overflow binding chooser', () => {
     });
     ui.inspect({ nodeId: publisher.id, binding: { id: edges[0]!.id, identity: bindingIdentity(edges[0]!) } });
     expect(host.textContent).toContain('Binding evidence remains available.');
-    expect([...host.querySelectorAll('button')].map(button => button.textContent)).toEqual(expect.arrayContaining([
-      'Go to source', 'Go to destination', 'Hide connection'
-    ]));
-    expect(host.querySelector('select, [class*="representation"]')).toBeNull();
-    host.querySelector<HTMLButtonElement>('button')?.click();
+    control(host, 'Go to source').click();
+    control(host, 'Go to destination').click();
+    control(host, 'Hide connection').click();
+    expect([source, destination, toggle].every(action => action.mock.calls.length === 1)).toBe(true);
+    expect(host.querySelector('[class*="representation"]')).toBeNull();
     ui.destroy();
   });
 
@@ -83,6 +140,8 @@ describe('Konva overflow binding chooser', () => {
       select: () => true, isTraced: () => false, restoreFocus: () => undefined, resize: () => '', resizeFootprint
     });
     ui.inspect({ nodeId: publisher.id });
+    control(host, 'Node menu').click();
+    control(host, 'Card size').click();
     const input = host.querySelector<HTMLInputElement>('input[aria-label="Custom physical port rows"]')!;
     expect(input.value).toBe('24');
     input.value = '25';
@@ -93,20 +152,22 @@ describe('Konva overflow binding chooser', () => {
   });
 
   it('keeps the Custom numeric label visually hidden in exact-binding details', () => {
-    const { publisher } = scene();
+    const { publisher, edges, nodes } = scene();
     const host = document.createElement('div');
     const style = document.createElement('style');
     style.textContent = readFileSync('src/experiments/konva-canvas/binding-chooser.css', 'utf8');
     document.head.append(style);
     document.body.append(host);
     const ui = new BindingChooser(host, {
-      read: () => ({ name: publisher.name, choices: [], overflowBySide: { left: 0, right: 0 }, canExpand: false, canCompact: false }),
+      read: () => ({ name: publisher.name, choices: bindingChoices(publisher, edges.slice(0, 1), nodes), overflowBySide: { left: 0, right: 0 }, canExpand: false, canCompact: false,
+        footprintMode: 'custom', footprintRows: 24 }),
       select: () => true, isTraced: () => true, restoreFocus: () => undefined, resize: () => ''
     });
-    ui.inspect({ nodeId: publisher.id, binding: { id: 'exact', identity: 'exact' } });
+    ui.inspect({ nodeId: publisher.id, binding: { id: edges[0]!.id, identity: bindingIdentity(edges[0]!) } });
+    expect(host.querySelector('h2')?.textContent).toBe('Binding details');
     const label = host.querySelector<HTMLLabelElement>('label')!;
-    expect(label.hidden).toBe(true);
-    expect(getComputedStyle(label).display).toBe('none');
+    expect(label.closest('[hidden]')).not.toBeNull();
+    expect(getComputedStyle(label.closest('[hidden]')!).display).toBe('none');
     ui.destroy();
     style.remove();
   });
@@ -121,6 +182,8 @@ describe('Konva overflow binding chooser', () => {
       select: () => true, isTraced: () => false, restoreFocus: () => undefined, resize: () => ''
     });
     ui.inspect({ nodeId: publisher.id });
+    control(host, 'Node menu').click();
+    control(host, 'Card size').click();
     const input = host.querySelector<HTMLInputElement>('input[type="number"]')!;
     input.focus();
     for (const key of ['ArrowUp', 'ArrowDown']) {
@@ -159,19 +222,20 @@ describe('Konva overflow binding chooser', () => {
     ui.inspect({ nodeId: publisher.id });
     const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!;
     const button = dialog.querySelector<HTMLButtonElement>('[data-binding-id="listen-0"]')!;
-    expect(dialog.querySelector('h2')?.textContent).toBe('Connection details');
+    expect(dialog.querySelector('h2')?.textContent).toBe('Bindings');
     expect(dialog.querySelector('.canvas-binding-node-name')?.textContent).toBe('A very long <b>Publisher</b> node');
+    expect(dialog.querySelector('.canvas-binding-node-name')?.getAttribute('aria-label')).toBe('A very long <b>Publisher</b> node');
+    expect(dialog.querySelector('.canvas-binding-node-name')?.getAttribute('title')).toBe('A very long <b>Publisher</b> node');
     const labelledBy = dialog.getAttribute('aria-labelledby')!.split(/\s+/);
     expect(labelledBy).toContain('topology-binding-heading');
     expect(labelledBy).toContain('topology-binding-node-name');
-    expect(labelledBy.map(id => dialog.querySelector(`#${id}`)?.textContent).join(' ')).toBe('Connection details A very long <b>Publisher</b> node');
-    expect(dialog.querySelector('#topology-binding-count')?.textContent).toBe('ports and bindings · 1 binding');
+    expect(labelledBy.map(id => dialog.querySelector(`#${id}`)?.textContent).join(' ')).toBe('Bindings A very long <b>Publisher</b> node');
+    expect(dialog.querySelector('#topology-binding-count')?.textContent).toBe('1 binding');
     expect(button.getAttribute('aria-label')).toBe('Event delivery: Publisher, <script>now</script> to Subscriber, Alias 0, Owner');
-    expect(button.textContent).toContain('Event delivery');
-    expect(button.querySelectorAll('.canvas-binding-endpoint')).toHaveLength(2);
-    expect(button.querySelector('.canvas-binding-symbol-local')?.textContent).toBe('●');
-    expect(button.querySelector('.canvas-binding-symbol-remote')?.textContent).toBe('○');
-    expect(button.querySelector('.canvas-binding-owner')?.textContent).toBe('Owner');
+    expect(dialog.querySelector('ul[role="list"]')).not.toBeNull();
+    expect(dialog.querySelector('ol')).toBeNull();
+    expect(button.querySelector('.canvas-binding-kind-event svg')).not.toBeNull();
+    expect(button.textContent).toBe('Alias 0→ Subscriber');
     expect(button.querySelector('script, b')).toBeNull();
     ui.destroy();
   });
@@ -202,7 +266,7 @@ describe('Konva overflow binding chooser', () => {
     });
   });
 
-  it('renders a self-loop owner tag only on the remote alias endpoint', () => {
+  it('renders self-loop ownership only on the remote alias endpoint', () => {
     const node = card('Loop owner', [
       { id: 'alias', label: 'Loop alias', direction: 'out', side: 'right', localKind: 'remote-action' },
       { id: 'endpoint', label: 'Loop endpoint', direction: 'in', side: 'left', localKind: 'local-action' }
@@ -217,11 +281,26 @@ describe('Konva overflow binding chooser', () => {
       read: () => ({ name: node.name, choices: bindingChoices(node, [edge], new Map([[node.id, node]])), overflowBySide: { left: 0, right: 0 }, canExpand: false, canCompact: false }),
       select: () => true, isTraced: () => false, restoreFocus: () => undefined, resize: () => ''
     });
-    ui.inspect({ nodeId: node.id });
-    const button = host.querySelector<HTMLButtonElement>('[data-binding-id="self-loop"]')!;
-    expect(button.querySelectorAll('.canvas-binding-owner')).toHaveLength(1);
-    expect(button.querySelector('.canvas-binding-endpoint:first-child .canvas-binding-owner')?.textContent).toBe('Owner');
-    expect(button.querySelector('.canvas-binding-endpoint:last-child .canvas-binding-owner')).toBeNull();
+    ui.inspect({ nodeId: node.id, binding: { id: edge.id, identity: bindingIdentity(edge) } });
+    const endpoints = host.querySelectorAll('.canvas-binding-endpoint');
+    expect(endpoints[0]?.textContent).toContain('Loop alias · Owner');
+    expect(endpoints[1]?.textContent).toContain('Loop endpoint');
+    expect(endpoints[1]?.textContent).not.toContain('· Owner');
+    ui.destroy();
+  });
+
+  it('shows the subscriber alias and publisher endpoint in a self-event row', () => {
+    const fixture = scene();
+    const { subscriber, edges } = fixture;
+    const published = { id: 'inner', label: 'InnerEvent', direction: 'out', side: 'right', localKind: 'local-event' } as const;
+    subscriber.ports = [...subscriber.ports, published];
+    const edge = { ...edges[0]!, bindingAlias: 'SelfSub', from: { nodeId: subscriber.id, portId: published.id } };
+    edges.splice(0, edges.length, edge);
+    const { ui, row } = inspector(fixture);
+    ui.inspect({ nodeId: subscriber.id });
+    expect(row(edge.id).querySelector('.canvas-binding-row-title')?.textContent).toBe('SelfSub');
+    expect(row(edge.id).querySelector('.canvas-binding-row-peer')?.textContent).toBe('↻ InnerEvent');
+    expect(row(edge.id).getAttribute('aria-label')).toBe('Event delivery: Subscriber, InnerEvent to Subscriber, SelfSub, Owner');
     ui.destroy();
   });
 
@@ -245,22 +324,225 @@ describe('Konva overflow binding chooser', () => {
     }];
 
     ui.refresh();
-    expect(dialog.querySelector('#topology-binding-page')?.textContent).toBe('Page 2 of 2');
+    expect(dialog.querySelector('#topology-binding-page')?.textContent).toBe('9–11 of 11');
     expect((document.activeElement as HTMLElement).dataset.bindingId).toBe('listen-7');
 
-    [...dialog.querySelectorAll('button')].find(button => button.textContent === 'Previous page')!.click();
-    expect(dialog.querySelector('#topology-binding-page')?.textContent).toBe('Page 1 of 2');
+    control(dialog, 'Previous page').click();
+    expect(dialog.querySelector('#topology-binding-page')?.textContent).toBe('1–8 of 11');
     expect((document.activeElement as HTMLElement).dataset.bindingId).not.toBe('listen-7');
     ui.destroy();
   });
 
-  it('opens exact details with native row activation and restores the original Ports button without renderer actions', () => {
+  it('changes pages without forcing row hints, while preserving hover and deliberate keyboard focus hints', () => {
+    const { ui, publisher, host, row, button, title } = inspector();
+    const unbindHints = bindCanvasHints(host);
+    try {
+      ui.inspect({ nodeId: publisher.id }, true);
+      expect(document.activeElement).toBe(host.querySelector('h2'));
+      expect(host.querySelector('[role="tooltip"]')).toBeNull();
+
+      button('Next page').click();
+      expect(title()).toBe('Bindings');
+      expect(host.querySelector('#topology-binding-page')?.textContent).toBe('9–10 of 10');
+      expect(document.activeElement).toBe(host.querySelector('h2'));
+    expect(host.querySelector('[role="tooltip"]')).toBeNull();
+
+    const first = row('listen-8');
+    first.dispatchEvent(new Event('pointerover', { bubbles: true }));
+    expect(host.querySelector('[role="tooltip"]')?.textContent).toContain('Alias 8');
+    first.dispatchEvent(new Event('pointerout', { bubbles: true }));
+    expect(host.querySelector('[role="tooltip"]')).toBeNull();
+
+    key(document.activeElement, 'ArrowDown');
+    expect(document.activeElement).toBe(first);
+    expect(host.querySelector('[role="tooltip"]')?.textContent).toContain('Alias 8');
+    } finally {
+      unbindHints();
+      ui.destroy();
+    }
+  });
+
+  it('keeps the pressed row, its hit target and focus through evidence promotion, then activates the current choice', () => {
+    const fixture = scene();
+    const first = { ...fixture.edges[0]!, bindingAlias: 'Power', historical: true };
+    const sameName = { ...fixture.edges[1]!, bindingAlias: 'Power' };
+    fixture.edges.splice(0, fixture.edges.length, first, sameName);
+    const { ui, subscriber, row, host, graph, select, title } = inspector(fixture);
+    ui.inspect({ nodeId: subscriber.id }, true);
+    const button = row(first.id);
+    const neighbor = row(sameName.id);
+    const hit = button.querySelector('.canvas-binding-row-title')!;
+    const order = () => [...host.querySelectorAll('[data-binding-id]')].map(row => row.getAttribute('data-binding-id'));
+    expect(order()).toEqual([first.id, sameName.id]);
+    expect(button.getAttribute('aria-label')).toContain('Last-known, unconfirmed');
+    hit.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    button.focus();
+    graph.set(first.id, { ...first, historical: false });
+    ui.refresh();
+    expect(order()).toEqual([first.id, sameName.id]);
+    expect(row(first.id)).toBe(button);
+    expect(row(sameName.id)).toBe(neighbor);
+    expect(button.querySelector('.canvas-binding-row-title')).toBe(hit);
+    expect(document.activeElement).toBe(button);
+    expect(button.getAttribute('aria-label')).not.toContain('Last-known, unconfirmed');
+    expect(button.textContent).not.toContain('Last-known, unconfirmed');
+    hit.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+    hit.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    expect(select).toHaveBeenCalledExactlyOnceWith({ nodeId: subscriber.id }, expect.objectContaining({ id: first.id, identity: bindingIdentity(first) }), false);
+    expect(select.mock.calls[0]?.[1].historical).toBeUndefined();
+    expect(title()).toBe('Binding details');
+    ui.destroy();
+  });
+
+  it('places one accessible Follow target on the peer endpoint and shows only historical evidence', () => {
+    const { ui, subscriber, host, button } = inspector();
+    ui.inspect({ nodeId: subscriber.id }, true);
+    const edge = host.querySelector<HTMLButtonElement>('[data-binding-id="listen-0"]')!;
+    edge.click();
+    const follow = button('Follow Publisher');
+    const from = host.querySelectorAll('.canvas-binding-endpoint')[0]!;
+    const to = host.querySelectorAll('.canvas-binding-endpoint')[1]!;
+    expect(follow.parentElement).toBe(from);
+    expect(follow.querySelector('svg')).not.toBeNull();
+    expect(follow.dataset.hint).toBe('Follow Publisher');
+    expect(follow.classList.contains('nodel-button-primary')).toBe(false);
+    expect(from.querySelector('[aria-label^="Locate source"]')?.closest('[hidden]')).not.toBeNull();
+    expect(from.querySelectorAll('button:not([hidden])')).toHaveLength(1);
+    expect(to.querySelector('[aria-label^="Locate destination"]')?.closest('[hidden]')).not.toBeNull();
+    const targets = () => [...host.querySelectorAll<HTMLButtonElement>('button[aria-label^="Follow "], button[aria-label^="Locate "]')]
+      .filter(target => !target.closest('[hidden]'));
+    expect(targets()).toEqual([follow]);
+    const fromNodeName = from.querySelector('.canvas-binding-endpoint-node-name')!;
+    const fromDescription = from.querySelector<HTMLElement>('.canvas-binding-endpoint-description')!;
+    expect(fromNodeName.textContent).toBe('Publisher');
+    expect(fromDescription.textContent).toBe('<script>now</script>');
+    expect(from.querySelector('.canvas-binding-names')?.getAttribute('data-hint')).toBe('Publisher / <script>now</script>');
+    expect(fromDescription.dataset.hint).toBe('Publisher / <script>now</script>');
+    expect(host.querySelector('.canvas-binding-evidence')?.hasAttribute('hidden')).toBe(true);
+
+    follow.click();
+    expect(host.querySelector('.canvas-binding-node-name')?.textContent).toBe('Publisher');
+    expect(targets()).toHaveLength(1);
+    expect(targets()[0]?.getAttribute('aria-label')).toBe('Follow Subscriber');
+
+    const historicalFixture = scene();
+    const historical = { ...historicalFixture.edges[0]!, historical: true };
+    historicalFixture.edges[0] = historical;
+    // Historical wording remains available only when the selected binding is historical.
+    const evidenceChooser = inspector(historicalFixture);
+    evidenceChooser.ui.inspect({ nodeId: evidenceChooser.subscriber.id, binding: { id: historical.id, identity: bindingIdentity(historical) } });
+    expect(evidenceChooser.host.querySelector('.canvas-binding-evidence')?.textContent).toBe('Last-known, unconfirmed');
+    ui.destroy();
+    evidenceChooser.ui.destroy();
+  });
+
+  it('renders safe native node navigation anchors and refreshes destinations without resetting inspector state', () => {
+    const { ui, subscriber, host, button, graph } = inspector(scene(), {
+      nodeDestination: nodeId => nodeId === 'Subscriber'
+        ? { href: '/node-ui/subscriber', fallback: false }
+        : { href: `/network?search=${encodeURIComponent(nodeId)}`, fallback: true }
+    });
+    ui.inspect({ nodeId: subscriber.id }, true);
+    const header = host.querySelector<HTMLAnchorElement>('.canvas-binding-headings a')!;
+    expect(header.tagName).toBe('A');
+    expect(header.href).toBe(new URL('/node-ui/subscriber', document.baseURI).href);
+    expect(header.target).toBe('_blank');
+    expect(header.rel).toBe('noopener noreferrer');
+    expect(header.getAttribute('aria-label')).toBe('Open Subscriber in new tab');
+    expect(header.dataset.hint).toBe('Open Subscriber in new tab');
+    expect(header.querySelector('svg')?.getAttribute('data-icon')).toBe('arrow-up-right-from-square');
+
+    host.querySelector<HTMLButtonElement>('[data-binding-id="listen-0"]')!.click();
+    const endpoints = [...host.querySelectorAll<HTMLAnchorElement>('.canvas-binding-endpoint a')]
+      .filter(anchor => !anchor.hidden);
+    expect(endpoints).toHaveLength(2);
+    expect(endpoints.map(anchor => anchor.getAttribute('aria-label'))).toEqual([
+      'Find Publisher in Network', 'Open Subscriber in new tab'
+    ]);
+    expect(endpoints[0]?.querySelector('svg')?.getAttribute('data-icon')).toBe('magnifying-glass');
+    expect(host.querySelectorAll('.canvas-binding-endpoint button[aria-label^="Follow "]')).toHaveLength(1);
+
+    button('Bindings').click();
+    button('Filter').click();
+    const search = host.querySelector<HTMLInputElement>('[aria-label="Filter bindings"]')!;
+    search.value = 'Alias';
+    search.dispatchEvent(new Event('input'));
+    const row = host.querySelector('[data-binding-id="listen-0"]');
+    const reads = vi.spyOn(ui as unknown as { refresh: () => void }, 'refresh');
+    ui.refreshNavigation();
+    expect(host.querySelector('[data-binding-id="listen-0"]')).toBe(row);
+    expect(search.value).toBe('Alias');
+    expect(reads).not.toHaveBeenCalled();
+    ui.destroy();
+    expect(graph.has('listen-0')).toBe(true);
+  });
+
+  it('omits duplicate self-link endpoint navigation and rejects a held link after evidence or identity changes', () => {
+    const node = card('Self', [
+      { id: 'remote', label: 'Remote', direction: 'out', side: 'right', localKind: 'remote-action' },
+      { id: 'local', label: 'Local', direction: 'in', side: 'left', localKind: 'local-action' }
+    ]);
+    const edge: FixtureEdge = { id: 'self', ownerId: node.id, bindingKind: 'action', bindingAlias: 'Alias',
+      from: { nodeId: node.id, portId: 'remote' }, to: { nodeId: node.id, portId: 'local' } };
+    const fixture = { publisher: node, subscriber: node, edges: [edge], nodes: new Map([[node.id, node]]) };
+    let href = '/node-ui/self';
+    let available = true;
+    const { ui, host, graph } = inspector(fixture, { nodeDestination: () => available ? { href, fallback: false } : undefined });
+    ui.inspect({ nodeId: node.id, binding: { id: edge.id, identity: bindingIdentity(edge) } });
+    const anchors = [...host.querySelectorAll<HTMLAnchorElement>('.canvas-binding-endpoint a')].filter(anchor => !anchor.hidden);
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0]?.getAttribute('aria-label')).toBe('Open Self in new tab');
+
+    const header = host.querySelector<HTMLAnchorElement>('.canvas-binding-headings a')!;
+    header.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    href = '/node-ui/revoked';
+    ui.refreshNavigation();
+    const stale = new MouseEvent('click', { bubbles: true, cancelable: true });
+    header.dispatchEvent(stale);
+    expect(stale.defaultPrevented).toBe(true);
+
+    href = '/node-ui/self';
+    ui.refreshNavigation();
+    for (const modifier of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }]) {
+      header.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+      const modified = new MouseEvent('click', { bubbles: true, cancelable: true, ...modifier });
+      header.dispatchEvent(modified);
+      expect(modified.defaultPrevented).toBe(false);
+    }
+
+    header.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    available = false; // Current evidence is revoked between press and middle activation.
+    ui.refreshNavigation();
+    const middle = new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 });
+    header.dispatchEvent(middle);
+    expect(middle.defaultPrevented).toBe(true);
+
+    available = true;
+    ui.refreshNavigation();
+    header.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    available = false;
+    ui.refreshNavigation();
+    const modifiedStale = new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true });
+    header.dispatchEvent(modifiedStale);
+    expect(modifiedStale.defaultPrevented).toBe(true);
+
+    const heldEndpoint = anchors[0]!;
+    heldEndpoint.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    graph.set(edge.id, { ...edge, to: { ...edge.to, portId: 'replacement' } });
+    ui.refresh();
+    const reassigned = new MouseEvent('click', { bubbles: true, cancelable: true });
+    heldEndpoint.dispatchEvent(reassigned);
+    expect(reassigned.defaultPrevented).toBe(true);
+    ui.destroy();
+  });
+
+  it('opens exact details with native row activation and restores focus to the canvas', () => {
     const { publisher, edges, nodes } = scene();
     const edge = edges[0]!;
     const host = document.createElement('div');
-    const ports = document.createElement('button');
-    ports.textContent = 'Ports and bindings';
-    document.body.append(ports, host);
+    const canvas = document.createElement('div');
+    canvas.tabIndex = 0;
+    document.body.append(canvas, host);
     const select = vi.fn(() => true);
     const restoreFocus = vi.fn((previous: HTMLElement | undefined) => previous?.focus());
     const ui = new BindingChooser(host, {
@@ -268,20 +550,20 @@ describe('Konva overflow binding chooser', () => {
         : bindingChoices(publisher, edges, nodes), overflowBySide: { left: 0, right: 0 }, canExpand: false, canCompact: false }),
       select, isTraced: () => true, restoreFocus, resize: () => ''
     });
-    ports.focus();
+    canvas.focus();
     ui.inspect({ nodeId: publisher.id }, true);
     const row = host.querySelector<HTMLButtonElement>('[data-binding-id]')!;
     row.focus();
     row.click(); // Pointer, Enter and Space all activate the same native button.
     expect(select).toHaveBeenCalledExactlyOnceWith({ nodeId: publisher.id }, expect.objectContaining({ id: edge.id }), false);
     expect(row.isConnected).toBe(false);
-    expect(host.querySelector('#topology-binding-count')?.textContent).toBe('Exact binding');
-    expect(host.querySelector('.canvas-binding-detail')?.textContent).toContain('Alias: Alias 0');
-    expect([...host.querySelectorAll('button')].some(button => button.textContent === 'Back to all bindings' && !button.hidden)).toBe(true);
+    expect(host.querySelector('h2')?.textContent).toBe('Binding details');
+    expect(host.querySelector('.canvas-binding-detail')?.textContent).toContain('Alias 0');
+    expect(control(host, 'Bindings')).toBeDefined();
     expect(document.activeElement).toBe(host.querySelector('h2'));
     ui.dismiss();
-    expect(restoreFocus).toHaveBeenCalledExactlyOnceWith(ports);
-    expect(document.activeElement).toBe(ports);
+    expect(restoreFocus).toHaveBeenCalledExactlyOnceWith(canvas);
+    expect(document.activeElement).toBe(canvas);
     ui.destroy();
   });
 
@@ -321,50 +603,53 @@ describe('Konva overflow binding chooser', () => {
       }), select: selected, isTraced: ({ id }) => id === traced, restoreFocus, resize: () => 'Not enough room to expand.'
     });
     const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!;
-    const button = (label: string) => [...dialog.querySelectorAll('button')].find(button => button.textContent === label)!;
-    const key = (target: Element | null, key: string) => target?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
     cardControl.focus();
     ui.inspect({ nodeId: publisher.id });
     expect(document.activeElement).toBe(cardControl);
     ui.inspect({ nodeId: publisher.id }, true);
-    expect(document.activeElement?.textContent).toBe('Connection details');
+    expect(document.activeElement?.textContent).toBe('Bindings');
     expect(dialog.querySelectorAll('[data-binding-id]')).toHaveLength(BINDINGS_PER_PAGE);
     expect(dialog.querySelector('script')).toBeNull();
-    button('Right overflow (+1)').click();
-    expect(dialog.textContent).toContain('right overflow · 1 hidden port · 10 bindings');
+    control(dialog, 'Filter').click();
+    control(dialog, 'Right overflow: 1 hidden port').click();
+    expect(dialog.querySelector('#topology-binding-count')?.textContent).toBe('Right overflow · 10 bindings · 1 hidden port');
+    key(document.activeElement, 'Escape');
     key(document.activeElement, 'PageDown');
-    expect(dialog.textContent).toContain('Page 2 of 2');
+    expect(dialog.querySelector('#topology-binding-page')?.textContent).toBe('9–10 of 10');
     expect(dialog.querySelectorAll('[data-binding-id]')).toHaveLength(2);
     key(document.activeElement, 'ArrowDown');
-    expect((document.activeElement as HTMLElement).dataset.bindingId).toBe('listen-9');
+    expect((document.activeElement as HTMLElement).dataset.bindingId).toBe('listen-8');
     // Commit a temporary choice while keeping the existing paged inspector.
     ui.choose({ nodeId: publisher.id, side: 'right' }, true);
+    expect(dialog.querySelector('h2')?.textContent).toBe('Choose binding');
     key(document.activeElement, 'PageDown');
     key(document.activeElement, 'ArrowDown');
     (document.activeElement as HTMLButtonElement).click();
-    expect(selected).toHaveBeenLastCalledWith({ nodeId: publisher.id, side: 'right' }, expect.objectContaining({ id: 'listen-9' }), true);
+    expect(selected).toHaveBeenLastCalledWith({ nodeId: publisher.id, side: 'right' }, expect.objectContaining({ id: 'listen-8' }), true);
     expect(dialog.hidden).toBe(false);
-    expect(document.activeElement?.getAttribute('data-binding-id')).toBe('listen-9');
-    expect(dialog.querySelector('[aria-pressed="true"][data-binding-id]')?.textContent).toContain('Alias 9');
-    expect(dialog.textContent).toContain('Owner: Subscriber');
-    button('Fit all ports').click();
+    expect(document.activeElement?.getAttribute('data-binding-id')).toBe('listen-8');
+    expect(dialog.querySelector('[aria-pressed="true"][data-binding-id]')?.textContent).toContain('Alias 8');
+    control(dialog, 'Node menu').click();
+    control(dialog, 'Card size').click();
+    control(dialog, 'Fit all ports').click();
     expect(dialog.querySelector('[role="status"]')?.textContent).toBe('Not enough room to expand.');
+    key(document.activeElement, 'Escape');
+    key(document.activeElement, 'Escape');
     ui.choose({ nodeId: publisher.id, side: 'right' }, true);
     ui.dismiss();
-    expect(dialog.querySelector('[aria-pressed="true"][data-binding-id]')?.textContent).toContain('Alias 9');
+    expect(dialog.querySelector('[aria-pressed="true"][data-binding-id]')?.textContent).toContain('Alias 8');
     ui.choose({ nodeId: publisher.id, side: 'right' }, true);
     (dialog.querySelector('[data-binding-id="listen-0"]') as HTMLButtonElement).click();
     expect(selected).toHaveBeenLastCalledWith({ nodeId: publisher.id, side: 'right' }, expect.objectContaining({ id: 'listen-0' }), true);
     expect(dialog.querySelector('[aria-pressed="true"][data-binding-id]')).toBeNull();
-    expect(dialog.querySelector('.canvas-binding-detail')?.textContent).toContain('Alias: Alias 0');
-    expect(dialog.textContent).toContain('Page 2 of 2');
+    expect(dialog.querySelector('#topology-binding-page')?.textContent).toBe('9–10 of 10');
     key(document.activeElement, 'PageUp');
     expect(dialog.querySelector('[aria-pressed="true"][data-binding-id]')?.textContent).toContain('Alias 0');
     ui.choose({ nodeId: publisher.id, side: 'right' }, true);
     traced = undefined;
     ui.dismiss();
     expect(dialog.querySelector('[aria-pressed="true"][data-binding-id]')).toBeNull();
-    expect(dialog.querySelector('.canvas-binding-detail')?.textContent).toBe('');
+    expect(dialog.querySelector('.canvas-binding-detail')?.hasAttribute('hidden')).toBe(true);
     ui.dismiss();
     expect(selected).toHaveBeenCalledTimes(2);
     expect(restoreFocus).toHaveBeenCalledExactlyOnceWith(cardControl);
@@ -379,9 +664,10 @@ describe('Konva overflow binding chooser', () => {
     let choices = bindingChoices(publisher, [edge], nodes);
     const host = document.createElement('div');
     document.body.append(host);
+    const select = vi.fn(() => true);
     const ui = new BindingChooser(host, {
       read: () => ({ name: publisher.name, choices, overflowBySide: { left: 0, right: 0 }, canExpand: false, canCompact: false }),
-      select: () => true, isTraced: () => true, restoreFocus: () => undefined, resize: () => ''
+      select, isTraced: () => true, restoreFocus: () => undefined, resize: () => ''
     });
     ui.inspect({ nodeId: publisher.id }, true);
     host.querySelector<HTMLButtonElement>('[data-binding-id]')!.focus();
@@ -389,11 +675,16 @@ describe('Konva overflow binding chooser', () => {
     host.querySelector<HTMLButtonElement>('[data-binding-id]')!.click();
     const row = host.querySelector<HTMLButtonElement>('[data-binding-id]')!;
     row.focus();
+    select.mockClear();
     expect(row.getAttribute('aria-pressed')).toBe('true');
     choices = bindingChoices(publisher, [{ ...edge, to: { ...edge.to, portId: 'replacement' } }], nodes);
     ui.refresh();
     expect(document.activeElement).toBe(host.querySelector('h2'));
-    expect(host.querySelector('[data-binding-id]')?.getAttribute('aria-pressed')).toBe('false');
+    const replacement = host.querySelector('[data-binding-id]');
+    expect(replacement).not.toBe(row);
+    expect(replacement?.getAttribute('aria-pressed')).toBe('false');
+    row.click();
+    expect(select).not.toHaveBeenCalled();
     ui.destroy();
     host.remove();
   });
@@ -411,7 +702,7 @@ describe('Konva overflow binding chooser', () => {
     const ui = new BindingChooser(host, {
       read({ overlap, binding }) {
         const selected = overlap ? [...overlap].flatMap(([id, identity]) => currentBinding(graph, id, identity) ?? [])
-          : binding ? [currentBinding(graph, binding.id, binding.identity)!] : [...graph.values()];
+          : binding ? [currentBinding(graph, binding.id, binding.identity)].filter((edge): edge is FixtureEdge => !!edge) : [...graph.values()];
         if (!selected.length) return;
         return { name: publisher.name, choices: bindingChoices(undefined, selected, nodes),
           overflowBySide: { left: 0, right: 0 }, canExpand: false, canCompact: false };
@@ -425,10 +716,12 @@ describe('Konva overflow binding chooser', () => {
     });
     const context = { nodeId: publisher.id };
     const count = () => host.querySelector('#topology-binding-count')!.textContent;
+    const title = () => host.querySelector('h2')?.textContent;
     ui.inspect({ ...context, binding: saved });
     ui.choose({ ...context, overlap }, true);
     expect(preview).toEqual(candidates.map(({ id }) => id));
-    expect(count()).toBe('overlapping wire targets · 9 bindings');
+    expect(title()).toBe('Choose binding');
+    expect(count()).toBe('9 bindings');
     expect(host.querySelectorAll('[data-binding-id]')).toHaveLength(8);
 
     const [retarget, removed, promoted] = candidates;
@@ -439,21 +732,22 @@ describe('Konva overflow binding chooser', () => {
     graph.set(promoted!.id, { ...promoted!, historical: true });
     ui.refresh();
     expect(preview).toEqual(candidates.slice(2).map(({ id }) => id));
-    expect(count()).toBe('overlapping wire targets · 7 bindings');
+    expect(count()).toBe('7 bindings');
     expect(document.activeElement).toBe(host.querySelector('h2'));
     stale.click();
     expect(select).not.toHaveBeenCalled();
 
     ui.dismiss();
     expect(preview).toBeUndefined();
-    expect(count()).toBe('Exact binding');
+    expect(title()).toBe('Binding details');
     ui.choose({ ...context, overlap }, true);
     graph.delete(saved.id);
     for (const candidate of candidates) graph.delete(candidate.id);
     graph.set('unrelated', { ...prior!, id: 'unrelated' });
     ui.refresh();
     expect(preview).toBeUndefined();
-    expect(count()).toBe('ports and bindings · 1 binding');
+    expect(title()).toBe('Bindings');
+    expect(count()).toBe('1 binding');
     ui.destroy();
   });
 
@@ -485,22 +779,21 @@ describe('Konva overflow binding chooser', () => {
     ui.choose({ nodeId: publisher.id, overlap }, true);
     ui.dismiss();
     expect(dialog.hidden).toBe(false);
-    expect(dialog.querySelector('#topology-binding-count')?.textContent).toBe('Exact binding');
-    expect(dialog.querySelector('.canvas-binding-detail')?.textContent).toContain('Alias: Alias 0');
-    expect(dialog.querySelector('.canvas-binding-detail')?.textContent).toContain('Owner: Subscriber');
+    expect(dialog.querySelector('h2')?.textContent).toBe('Binding details');
+    expect(dialog.querySelector('.canvas-binding-detail')?.textContent).toContain('Alias 0 · Owner');
     ui.choose({ nodeId: publisher.id, overlap }, true);
-    [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'Close')?.click();
+    control(dialog, 'Close').click();
     expect(dialog.hidden).toBe(false);
-    expect(dialog.querySelector('#topology-binding-count')?.textContent).toBe('Exact binding');
-    expect(dialog.querySelector('.canvas-binding-detail')?.textContent).toContain('Alias: Alias 0');
+    expect(dialog.querySelector('h2')?.textContent).toBe('Binding details');
+    expect(dialog.querySelector('.canvas-binding-detail')?.textContent).toContain('Alias 0');
 
     ui.choose({ nodeId: publisher.id, overlap }, true);
     (dialog.querySelector(`[data-binding-id="${chosen!.id}"]`) as HTMLButtonElement).click();
     expect(preview).toBeUndefined();
     expect(dialog.hidden).toBe(false);
-    expect(dialog.querySelector('#topology-binding-count')?.textContent).toBe('Exact binding');
+    expect(dialog.querySelector('h2')?.textContent).toBe('Binding details');
     expect(dialog.querySelector('.canvas-binding-node-name')?.textContent).toBe('Subscriber');
-    expect(dialog.querySelector('.canvas-binding-detail')?.textContent).toContain('Event delivery: Publisher, <script>now</script> to Subscriber, Alias 1, Owner');
+    expect(dialog.querySelector('.canvas-binding-detail')?.textContent).toContain('Alias 1 · Owner');
     expect(dialog.querySelectorAll('[data-binding-id]')).toHaveLength(0);
     ui.destroy();
   });
@@ -529,9 +822,9 @@ describe('Konva overflow binding chooser', () => {
       resize: () => '', restoreFocus: () => undefined
     });
     ui.choose({ nodeId: publisher.id, overlap }, true);
-    expect(host.querySelector('#topology-binding-page')?.textContent).toBe('Page 1 of 3');
-    [...host.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'Next page')?.click();
-    expect(host.querySelector('#topology-binding-page')?.textContent).toBe('Page 2 of 3');
+    expect(host.querySelector('#topology-binding-page')?.textContent).toBe('1–8 of 20');
+    control(host, 'Next page').click();
+    expect(host.querySelector('#topology-binding-page')?.textContent).toBe('9–16 of 20');
     const chosen = host.querySelector<HTMLButtonElement>('[data-binding-id]')!;
     const chosenId = chosen.dataset.bindingId!;
     const chosenAlias = graph.get(chosenId)!.bindingAlias!;
@@ -539,12 +832,249 @@ describe('Konva overflow binding chooser', () => {
     chosen.click();
     const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!;
     expect(dialog.hidden).toBe(false);
-    expect(dialog.querySelector('#topology-binding-count')?.textContent).toBe('Exact binding');
+    expect(dialog.querySelector('h2')?.textContent).toBe('Binding details');
     expect(dialog.querySelector('.canvas-binding-node-name')?.textContent).toBe('Subscriber');
     expect(dialog.querySelector('.canvas-binding-detail')?.textContent).toContain(chosenAlias);
-    expect(dialog.querySelector('.canvas-binding-detail')?.textContent).toContain('Owner: Subscriber');
+    expect(dialog.querySelector('.canvas-binding-detail')?.textContent).toContain('· Owner');
     expect(dialog.querySelectorAll('[data-binding-id]')).toHaveLength(0);
     expect(document.activeElement).toBe(dialog.querySelector('h2'));
+    ui.destroy();
+  });
+
+  it('keeps scope and filter on Back and focuses the current binding across pages', () => {
+    const { ui, publisher, host, row, button, body, title, graph, select, dialog } = inspector(overflowScene());
+    ui.inspect({ nodeId: publisher.id }, true);
+    button('Filter').click();
+    button('Right overflow: 1 hidden port').click();
+    button('Local endpoints: 1 hidden ports').click();
+    const search = host.querySelector<HTMLInputElement>('[aria-label="Filter bindings"]')!;
+    search.value = 'Alias';
+    search.dispatchEvent(new Event('input'));
+    key(search, 'Escape');
+    const edge = graph.get('listen-7')!;
+    const first = row(edge.id);
+    first.focus();
+    body().scrollTop = 43;
+    first.click();
+    expect(title()).toBe('Binding details');
+    graph.set(edge.id, { ...edge, historical: true });
+    ui.refresh();
+    expect(host.querySelector('.canvas-binding-evidence')?.textContent).toBe('Last-known, unconfirmed');
+    button('Next binding').focus();
+    button('Next binding').click();
+    expect(select).toHaveBeenLastCalledWith({ nodeId: publisher.id, side: 'right', role: 'local' }, expect.objectContaining({ id: 'listen-8' }), false);
+    expect(document.activeElement).toBe(button('Next binding'));
+    button('Bindings').click();
+    expect(dialog().dataset.view).toBe('list');
+    expect(search.value).toBe('Alias');
+    expect(host.querySelector('#topology-binding-page')?.textContent).toBe('9–10 of 10');
+    expect(body().scrollTop).toBe(0);
+    expect(document.activeElement).toBe(row('listen-8'));
+    expect(row('listen-8').getAttribute('aria-pressed')).toBe('true');
+
+    body().scrollTop = 43;
+    row('listen-8').click();
+    button('Next binding').click();
+    button('Bindings').click();
+    expect(body().scrollTop).toBe(43);
+    expect(document.activeElement).toBe(row('listen-9'));
+    expect(row('listen-9').getAttribute('aria-pressed')).toBe('true');
+    ui.destroy();
+  });
+
+  it('can browse a revealed overflow fan-out without selecting a retargeted wire from the old list', () => {
+    const fixture = overflowScene();
+    const { publisher, edges } = fixture;
+    const reveal = vi.fn<ChooserActions['select']>(() => { publisher.footprint!.reveal(edges[0]!.from.portId); return true; });
+    const { ui, graph, row, title, button, host } = inspector(fixture, { select: reveal });
+    ui.inspect({ nodeId: publisher.id, side: 'right' }, true);
+    row('listen-7').click();
+    expect(bindingChoices(publisher, graph.values(), fixture.nodes, 'right')).toHaveLength(0);
+    const reassigned = graph.get('listen-8')!;
+    graph.set(reassigned.id, { ...reassigned, to: { ...reassigned.to, portId: 'replacement' } });
+    ui.refresh();
+    button('Next binding').click();
+    expect(reveal).toHaveBeenLastCalledWith({ nodeId: publisher.id }, expect.objectContaining({ id: 'listen-9' }), false);
+    button('Bindings').click();
+    expect(title()).toBe('Bindings');
+    expect(host.querySelector('#topology-binding-count')?.textContent).toContain('Right overflow · 0 bindings');
+    expect(document.activeElement).toBe(host.querySelector('h2'));
+    ui.destroy();
+  });
+
+  it('falls back to the original list when an active exact binding is replaced before an endpoint can be located', () => {
+    const { ui, subscriber, host, graph, row, title, button, navigate, inspectionChanged } = inspector();
+    const original = graph.get('listen-0')!;
+    ui.inspect({ nodeId: subscriber.id }, true);
+    row('listen-0').focus();
+    row('listen-0').click();
+    const staleControl = button('Follow Publisher');
+    staleControl.focus();
+    graph.set(original.id, { ...original, from: { ...original.from, portId: 'replacement' } });
+    staleControl.click(); // The publication may not have refreshed this DOM yet.
+    expect(navigate).not.toHaveBeenCalled();
+    expect(title()).toBe('Bindings');
+    expect(host.querySelector('[role="status"]')?.textContent).toBe('Binding reassigned.');
+    expect(document.activeElement).toBe(host.querySelector('h2'));
+    expect(inspectionChanged).toHaveBeenLastCalledWith({ nodeId: subscriber.id }, false);
+    ui.destroy();
+  });
+
+  it('follows an event to its publisher and restores the owner, exact wire and camera after a different row is chosen', () => {
+    const { ui, publisher, subscriber, row, button, subject, camera, select, navigate, inspectionChanged, restoreCamera } = inspector();
+    ui.inspect({ nodeId: subscriber.id }, true);
+    row('listen-0').click();
+    button(`Follow ${publisher.name}`).click();
+    expect(navigate).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'listen-0' }), 'from');
+    expect(subject()).toBe(publisher.id);
+    const back = button(`Back to ${subscriber.name}`);
+    expect(back.title).toBe(`Back to ${subscriber.name}`);
+    expect(back.getAttribute('aria-label')).toBe(`Back to ${subscriber.name}`);
+    expect(back.dataset.hint).toBe(`Back to ${subscriber.name}`);
+    button('Bindings').click();
+    expect(document.activeElement).toBe(row('listen-0'));
+    row('listen-1').click();
+    button(`Back to ${subscriber.name}`).click();
+    expect(select).toHaveBeenLastCalledWith({ nodeId: subscriber.id }, expect.objectContaining({ id: 'listen-0' }), false);
+    expect(inspectionChanged).toHaveBeenLastCalledWith({ nodeId: subscriber.id, binding: expect.objectContaining({ id: 'listen-0' }) }, true);
+    expect(restoreCamera).toHaveBeenCalledExactlyOnceWith({ x: 1, y: 2, scale: 0.8 });
+    expect(camera.x).toBe(1);
+    expect(subject()).toBe(subscriber.id);
+    button('Bindings').click();
+    expect(document.activeElement).toBe(row('listen-0'));
+    expect(row('listen-0').getAttribute('aria-pressed')).toBe('true');
+    ui.destroy();
+  });
+
+  it.each(['details', 'list'])('clears another binding trace when Back from %s falls back after a Follow history reassignment', view => {
+    const { ui, publisher, subscriber, row, button, subject, title, graph, host, select, restoreCamera, trace } = inspector();
+    ui.inspect({ nodeId: subscriber.id }, true);
+    row('listen-0').click();
+    button(`Follow ${publisher.name}`).click();
+    button('Bindings').click();
+    row('listen-1').click();
+    if (view === 'list') button('Bindings').click();
+    // Ordinary Bindings Back preserves a valid trace, even though the list has no exact context.
+    expect(trace()?.id).toBe('listen-1');
+    select.mockClear();
+    const old = graph.get('listen-0')!;
+    graph.set(old.id, { ...old, to: { ...old.to, portId: 'replacement' } });
+    button(`Back to ${subscriber.name}`).click();
+    expect(subject()).toBe(subscriber.id);
+    expect(title()).toBe('Bindings');
+    expect(trace()).toBeUndefined();
+    expect(restoreCamera).toHaveBeenCalledOnce();
+    expect(select).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(host.querySelector('h2'));
+    expect(host.querySelector('[data-binding-id][aria-pressed="true"]')).toBeNull();
+    button('Next page').click();
+    expect(row(old.id).getAttribute('aria-pressed')).toBe('false');
+    expect(host.querySelector('[role="status"]')?.textContent).toBe('Binding reassigned.');
+    ui.destroy();
+  });
+
+  it('does not replay a saved view or camera if selection synchronously closes the inspector', () => {
+    const duringSelect: { close?: () => void } = {};
+    const { ui, subscriber, row, button, dialog, restoreCamera } = inspector(scene(), {
+      select: () => { duringSelect.close?.(); return true; }
+    });
+    ui.inspect({ nodeId: subscriber.id }, true);
+    row('listen-0').click();
+    button('Follow Publisher').click();
+    duringSelect.close = () => ui.close();
+    button('Back to Subscriber').click();
+    expect(dialog().hidden).toBe(true);
+    expect(restoreCamera).not.toHaveBeenCalled();
+    ui.destroy();
+  });
+
+  it('keeps the exact binding while a peer is absent and enables both peer controls without auto-following', () => {
+    const { ui, subscriber, publisher, nodes, graph, host, button, subject, title, navigate } = inspector();
+    const edge = graph.get('listen-9')!;
+    nodes.delete(publisher.id);
+    ui.inspect({ nodeId: subscriber.id, binding: { id: edge.id, identity: bindingIdentity(edge) } }, true);
+    expect(title()).toBe('Binding details');
+    expect(button('Follow Publisher').disabled).toBe(true);
+    expect([...host.querySelectorAll('button[aria-label^="Locate "]')].filter(control => !control.closest('[hidden]'))).toHaveLength(0);
+    expect([...host.querySelectorAll('button[aria-label^="Follow "]')].filter(control => !control.closest('[hidden]'))).toHaveLength(1);
+    expect(host.querySelector('#topology-binding-unavailable')?.textContent).toContain('Publisher not yet on the map');
+    nodes.set(publisher.id, publisher);
+    ui.refreshIf(context => context.binding?.id === edge.id);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(subject()).toBe(subscriber.id);
+    expect(button('Follow Publisher').disabled).toBe(false);
+    button('Follow Publisher').click();
+    expect(navigate).toHaveBeenLastCalledWith(expect.objectContaining({ id: edge.id }), 'from');
+    expect(subject()).toBe(publisher.id);
+    button('Bindings').click();
+    expect(document.activeElement).toBe(host.querySelector('[data-binding-id="listen-9"]'));
+    expect(host.querySelector('#topology-binding-page')?.textContent).toBe('9–10 of 10');
+    ui.destroy();
+  });
+
+  it('restores the visited self-link socket on repeated Follow and uses the initial fallback on the second Back', () => {
+    const fixture = scene();
+    const owner = fixture.publisher;
+    owner.ports = [
+      { id: 'alias', label: 'SelfCall', direction: 'out', side: 'right', localKind: 'remote-action' },
+      { id: 'action', label: 'InnerAction', direction: 'in', side: 'left', localKind: 'local-action' }
+    ];
+    const edge: FixtureEdge = {
+      id: 'self', ownerId: owner.id, bindingKind: 'action', bindingAlias: 'SelfCall',
+      from: { nodeId: owner.id, portId: 'alias' }, to: { nodeId: owner.id, portId: 'action' }
+    };
+    fixture.edges.splice(0, fixture.edges.length, edge);
+    const { ui, button, restoreCamera } = inspector(fixture);
+    ui.inspect({ nodeId: owner.id, binding: { id: edge.id, identity: bindingIdentity(edge) } }, true);
+    button('Follow to InnerAction').click();
+    button('Follow to SelfCall').click();
+    button('Back to Publisher').click();
+    expect(restoreCamera).toHaveBeenLastCalledWith({ x: 11, y: 2, scale: 0.8 }, 'to');
+    button('Back to Publisher').click();
+    expect(restoreCamera).toHaveBeenLastCalledWith({ x: 1, y: 2, scale: 0.8 });
+    ui.destroy();
+  });
+
+  it('follows a self-link to the other socket and retains only bounded Follow history', () => {
+    const { ui, publisher, graph, nodes, button, navigate, restoreCamera, host } = inspector();
+    const alias = { id: 'alias', label: 'Loop alias', direction: 'out', side: 'right', localKind: 'remote-action' } as const;
+    const target = { id: 'target', label: 'Target', direction: 'in', side: 'left', localKind: 'local-action' } as const;
+    publisher.ports = [alias, target];
+    nodes.set(publisher.id, publisher);
+    const edge = { id: 'loop', ownerId: publisher.id, bindingKind: 'action', bindingAlias: alias.label,
+      from: { nodeId: publisher.id, portId: alias.id }, to: { nodeId: publisher.id, portId: target.id } } as const;
+    graph.set(edge.id, edge);
+    ui.inspect({ nodeId: publisher.id, binding: { id: edge.id, identity: bindingIdentity(edge) } }, true);
+    for (let i = 0; i < 14; i++) button(`Follow to ${i % 2 ? alias.label : target.label}`).click();
+    expect(navigate.mock.calls.map(([, end]) => end)).toEqual(Array.from({ length: 14 }, (_, i) => i % 2 ? 'from' : 'to'));
+    for (let i = 0; i < 12; i++) button('Back to Publisher').click();
+    expect(restoreCamera).toHaveBeenCalledTimes(12);
+    expect(restoreCamera).toHaveBeenLastCalledWith({ x: 21, y: 2, scale: 0.8 }, 'from');
+    expect([...host.querySelectorAll('button:not([hidden])')].some(button => button.textContent === 'Back to Publisher')).toBe(false);
+    ui.destroy();
+  });
+
+  it('dismisses temporary controls first and does not reopen an inspector closed during discovery', () => {
+    const { ui, publisher, subscriber, host, canvas, row, button, dialog, title, graph, inspectionChanged } = inspector();
+    ui.inspect({ nodeId: publisher.id }, true);
+    button('Filter').click();
+    key(document.activeElement, 'Escape');
+    expect(document.activeElement).toBe(button('Filter'));
+    row('listen-0').focus();
+    const overlap = new Map([...graph.values()].slice(1, 3).map(edge => [edge.id, bindingIdentity(edge)]));
+    ui.choose({ nodeId: publisher.id, overlap }, true);
+    expect(title()).toBe('Choose binding');
+    key(document.activeElement, 'Escape');
+    expect(title()).toBe('Bindings');
+    expect(document.activeElement).toBe(row('listen-0'));
+    ui.inspect({ nodeId: subscriber.id }, true);
+    key(document.activeElement, 'Escape');
+    expect(document.activeElement).toBe(canvas);
+    graph.delete('listen-0');
+    ui.refresh();
+    expect(dialog().hidden).toBe(true);
+    expect(host.querySelector('h2')?.textContent).toBe('Bindings');
+    expect(inspectionChanged).toHaveBeenLastCalledWith(undefined, true);
     ui.destroy();
   });
 });

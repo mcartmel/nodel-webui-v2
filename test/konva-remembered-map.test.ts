@@ -4,7 +4,7 @@ import { directCurves } from '../src/experiments/konva-canvas/direct-wires';
 import { createIndexedDbRememberedAdapter, createMemoryRememberedAdapter, RememberedAdapterError, rememberedRowBytes } from '../src/experiments/konva-canvas/remembered-map-adapter';
 import { rememberedOwnerEvidence, RememberedScanEvidence, rememberedScanWarnings, startRememberedScanStream, type RememberedScanBatch } from '../src/experiments/konva-canvas/remembered-map-evidence';
 import { assignmentKey, canonicalRouteIdentity, decodeRememberedRoute, rememberedMapScope, rememberRepresentation, routeFingerprintInput,
-  REMEMBERED_MAP_LIMITS, type RememberedAssignment, type RememberedLayoutDelta } from '../src/experiments/konva-canvas/remembered-map-model';
+  incompleteHistory, REMEMBERED_MAP_LIMITS, type RememberedAssignment, type RememberedLayoutDelta } from '../src/experiments/konva-canvas/remembered-map-model';
 import { decodeRememberedRouteGeometry, type RememberedRouteGeometry } from '../src/experiments/konva-canvas/remembered-route-geometry';
 import { RememberedOverlay } from '../src/experiments/konva-canvas/remembered-map-overlay';
 import { RememberedProjection } from '../src/experiments/konva-canvas/remembered-projection';
@@ -622,6 +622,18 @@ describe('live evidence and history overlay', () => {
     expect(permit.signal?.aborted).toBe(true);
   });
 
+  it('keeps incomplete-history warnings separate from state messages and deduplicates them', () => {
+    const state = new RememberedViewState();
+    state.warn(incompleteHistory('scan-limited'));
+    state.warn(incompleteHistory('assignment-not-cacheable'));
+    state.warn(incompleteHistory('scan-limited'));
+    expect(state.message).toBe('');
+    expect(state.incompleteHistoryWarnings.map(({ reason }) => reason)).toEqual(['scan-limited', 'assignment-not-cacheable']);
+    state.warn({ section: 'layout', code: 'limit' });
+    expect(state.message).toContain('Saved layout: limit reached');
+    expect(state.incompleteHistoryWarnings).toHaveLength(2);
+  });
+
   it('reports accepted overlength cards and both alias/endpoint omissions without deleting unverified history', () => {
     const longName = 'x'.repeat(REMEMBERED_MAP_LIMITS.nameUnits + 1);
     const owner = { id: JSON.stringify(['node', a.key]), key: a.key, name: a.name };
@@ -717,6 +729,63 @@ describe('settled writes', () => {
     expect(results).toHaveBeenCalledWith({ status: 'committed', revision: 2 }, 'layout', { positions: new Map([[a.key, pin(25)]]) });
     expect(results).toHaveBeenLastCalledWith({ status: 'failed', warning: { section: 'observations', code: 'limit' } }, 'history', undefined);
     expect(await store.read()).toMatchObject({ revision: 2, layout: { cards: new Map([[a.key, pin(25)]]) }, observations: { cards: [a] } });
+    writer.dispose();
+  });
+
+  it('commits only the detached freeze snapshot and still enforces its original CAS revision', async () => {
+    const adapter = createMemoryRememberedAdapter();
+    const store = new RememberedMapStore(scope, adapter);
+    const other = new RememberedMapStore(scope, adapter);
+    const writer = new RememberedMapWriter(store, rev(await store.read()), vi.fn());
+    const epoch = writer.source.capture();
+    writer.stage(epoch, { camera, cards: cards(a) });
+    const saving = writer.flush(() => true);
+    writer.setPaused(true);
+    writer.stage(epoch, { camera: { ...camera, cx: 77 } });
+    await saving;
+    await writer.flush(() => true);
+    expect(await other.read()).toMatchObject({ revision: 2, layout: { camera }, observations: { cards: [a] } });
+
+    const replacement = { ...camera, cx: 9 };
+    expect(await other.commit(2, { camera: replacement })).toMatchObject({ status: 'committed' });
+    writer.setPaused(false);
+    const stale = writer.flush(() => true);
+    writer.setPaused(true);
+    await stale;
+    expect(writer.conflicted).toBe(true);
+    expect(await other.read()).toMatchObject({ revision: 3, layout: { camera: replacement } });
+    writer.dispose();
+  });
+
+  it.each(['dispose', 'replace generation', 'gesture', 'host pause'])('cancels stale saves on %s', async reason => {
+    const store = new RememberedMapStore(scope, createMemoryRememberedAdapter());
+    const results = vi.fn();
+    const writer = new RememberedMapWriter(store, rev(await store.read()), results);
+    let generation = 1;
+    writer.stage(writer.source.capture(), { camera, cards: cards(a) });
+    const saving = reason === 'host pause' ? writer.flush() : writer.flush(() => generation === 1);
+    writer.setPaused(true);
+    if (reason === 'dispose') writer.dispose();
+    if (reason === 'replace generation') generation++;
+    if (reason === 'gesture') writer.setGestureActive(true);
+    await saving;
+    expect(rev(await store.read())).toBe(0);
+    if (reason === 'dispose') expect(results).not.toHaveBeenCalled();
+    writer.dispose();
+  });
+
+  it('seals the hide snapshot behind an in-flight save, without including edits staged while paused', async () => {
+    const store = new RememberedMapStore(scope, createMemoryRememberedAdapter());
+    const writer = new RememberedMapWriter(store, rev(await store.read()), vi.fn());
+    const epoch = writer.source.capture();
+    writer.stage(epoch, { positions: new Map([[a.key, pin(1)]]), camera: { ...camera, cx: 1 } });
+    const first = writer.flush();
+    writer.stage(epoch, { camera });
+    const hiding = writer.flush(() => true);
+    writer.setPaused(true);
+    writer.stage(epoch, { camera: { ...camera, cx: 70 }, positions: new Map([[a.key, pin(9)]]) });
+    await Promise.all([first, hiding]);
+    expect((await store.read()).layout).toEqual({ camera, cards: new Map([[a.key, pin(1)]]) });
     writer.dispose();
   });
 

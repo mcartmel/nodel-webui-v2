@@ -7,7 +7,7 @@ import {
 import { maxEnrichmentOwners, maxEnrichmentResponseBytes, ownerFromName, type RemoteInventory, type RemoteLookup } from '../src/experiments/konva-canvas/enrichment-transport';
 import { applyRemoteDiscovery, applyRemoteEnrichmentResult, buildLocalGraph, prepareRemoteOwnerInspection, type LocalGraph } from '../src/experiments/konva-canvas/local-graph';
 import { localTopologyProgressSummary, projectLocalGraph } from '../src/experiments/konva-canvas/local-projection';
-import { loadLocalSnapshot } from '../src/experiments/konva-canvas/local-snapshot';
+import { loadLocalSnapshot, type LocalSnapshot } from '../src/experiments/konva-canvas/local-snapshot';
 
 const page = 'https://serving.test';
 const other = 'https://remote.test';
@@ -70,6 +70,7 @@ describe('HTTP route inventory and narrow transport', () => {
       ]);
       const found = inventory.advertisements[0]!;
       expect(found).toMatchObject({ hostEvidence: 'remote.test', issues: ['identity-conflict'], routes: [{ url: `${other}/nodes/ALPHA/REST/remote` }] });
+      expect(inventory.advertisements.every(({ uiDestination }) => uiDestination === null)).toBe(true);
       expect(inventory.advertisements[1]).toMatchObject({ routes: [], issues: ['identity-conflict'] });
       expect(inventory.advertisements[5]).toMatchObject({ routes: [], issues: [] });
       await expect(readers.inventory(signal())).rejects.toThrow('already requested');
@@ -169,6 +170,184 @@ describe('HTTP route inventory and narrow transport', () => {
     expect(run.results()).toMatchObject([{ owner: alpha, reason: 'no-route' }]);
     expect(fetcher.mock.calls.map(([url]) => url)).toEqual([`${page}/REST/nodeURLs`, `${page}/REST/nodeURLsForNode`]);
     expect(run.discoveries()).toEqual([]);
+  });
+});
+
+describe('current scan UI destinations', () => {
+  const completeLocal: LocalSnapshot = { owners: [], inventory: { state: 'complete', discardedRows: 0 } };
+
+  it('deduplicates equivalent bulk URLs, independent of binding reachability, with no new requests', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(json([
+      ad('Alpha'), { node: 'A lpha (description)', address: 'https://REMOTE.test:443/nodes/%41lpha' }
+    ])).mockResolvedValueOnce(new Response('denied', { status: 403 }));
+    const run = start(createRemoteEnrichmentReaders(page, fetcher), { localSnapshot: completeLocal });
+    await vi.runAllTimersAsync();
+
+    expect(run.results()).toMatchObject([{ owner: { key: alpha.key }, reason: 'transport' }]);
+    const view = run.batches.at(-1)?.uiDestinations;
+    expect([...view!]).toEqual([[alpha.key, `${other}/nodes/Alpha/`]]);
+    expect(view!.get(alpha.id)).toBeUndefined();
+    expect(JSON.stringify(run.batches)).not.toContain('/nodes/Alpha/');
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([`${page}/REST/nodeURLs`, `${other}/nodes/%41lpha/REST/remote`]);
+  });
+
+  it('checks distinct destinations before preference, route-key folding and truncation', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(json([
+      ad('Alpha', page), ad('Alpha', other), ad('Alpha', 'https://third.test'), ad('Beta'), ad('BETA')
+    ]));
+    const { advertisements: [a, b] } = await createRemoteEnrichmentReaders(page, fetcher).inventory(signal());
+    expect(a).toMatchObject({ uiDestination: null });
+    expect(a?.routes.map(({ origin }) => origin)).toEqual([page, other]);
+    expect(b).toMatchObject({ uiDestination: null });
+    expect(b?.routes).toHaveLength(1);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses the page protocol policy, not host evidence or a preferred transport route', async () => {
+    const rows = [ad('Alpha', 'http://remote.test'), ad('Alpha'), ad('Beta', 'http://remote.test'), { node: 'Name only' }];
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async () => json(rows));
+    const { advertisements: [secure, mixed, missing] } = await createRemoteEnrichmentReaders(page, fetcher).inventory(signal());
+    expect(secure?.uiDestination?.()).toBe(`${other}/nodes/Alpha/`);
+    expect(mixed).toMatchObject({ uiDestination: null, issues: ['mixed-content'] });
+    expect(missing?.uiDestination).toBeUndefined();
+
+    const { advertisements: [ambiguous, plain] } = await createRemoteEnrichmentReaders('http://serving.test', fetcher).inventory(signal());
+    expect(ambiguous?.uiDestination).toBeNull();
+    expect(plain?.uiDestination?.()).toBe('http://remote.test/nodes/Beta/');
+  });
+
+  it.each([
+    [null, `${other}/nodes/Alpha/`],
+    [ad('Alpha', other, '%41lpha'), `${other}/nodes/Alpha/`],
+    [ad('Alpha', page), undefined]
+  ] as const)('combines an early exact response with bulk evidence (%j)', async (bulk, expected) => {
+    const inventory = deferred<Response>();
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async (url) => {
+      if (String(url) === `${page}/REST/nodeURLs`) return inventory.promise;
+      if (String(url) === `${page}/REST/nodeURLsForNode`) return json([ad('Alpha')]);
+      return new Response('denied', { status: 403 });
+    });
+    const run = start(createRemoteEnrichmentReaders(page, fetcher), { owners: [alpha], readLocalInventory: async () => completeLocal });
+    await vi.advanceTimersByTimeAsync(64);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([`${page}/REST/nodeURLs`, `${page}/REST/nodeURLsForNode`]);
+    const early = run.batches.at(-1)!.uiDestinations!;
+    expect(early.get(alpha.key)).toBeUndefined();
+
+    inventory.resolve(json(bulk ? [bulk] : [{ node: 'Alpha' }]));
+    await vi.runAllTimersAsync();
+    expect(run.batches.at(-1)?.uiDestinations).toBe(early);
+    expect(early.get(alpha.key)).toBe(expected);
+    expect(run.results()).toMatchObject([{ owner: alpha, outcome: 'unsuccessful' }]);
+  });
+
+  it.each([
+    [[]], [[null, ad('Alpha')]], [[ad('Alpha', 'http://remote.test')]]
+  ])('does not resurrect a bulk address after a negative, incomplete or blocked exact result (%j)', async (exact) => {
+    const inventory = deferred<Response>();
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async (url) => {
+      if (String(url) === `${page}/REST/nodeURLs`) return inventory.promise;
+      return json(String(url) === `${page}/REST/nodeURLsForNode` ? exact : {});
+    });
+    const run = start(createRemoteEnrichmentReaders(page, fetcher), { owners: [alpha], readLocalInventory: async () => completeLocal });
+    await vi.advanceTimersByTimeAsync(64);
+    inventory.resolve(json([ad('Alpha')]));
+    await vi.runAllTimersAsync();
+    expect(run.results()).toMatchObject([{ owner: alpha, outcome: 'read' }]);
+    expect(run.batches.at(-1)?.uiDestinations?.has(alpha.key)).toBe(false);
+  });
+
+  it('does not use incomplete inventory evidence even when the binding read succeeds', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(json([null, ad('Alpha')])).mockResolvedValueOnce(json({}));
+    const run = start(createRemoteEnrichmentReaders(page, fetcher), { localSnapshot: completeLocal });
+    await vi.runAllTimersAsync();
+    expect(run.results()).toMatchObject([{ owner: alpha, outcome: 'read' }]);
+    expect(run.batches.at(-1)?.uiDestinations?.has(alpha.key)).toBe(false);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['absent', 'unknown'], ['failed', 'unknown'], ['limited', 'limited'], ['unqualified', 'known']
+  ] as const)('withholds bulk and exact UI addresses when local ownership is %s', async (local, state) => {
+    const readLocalInventory = vi.fn(async (): Promise<LocalSnapshot> => {
+      if (local === 'failed') throw new Error('Local inventory unavailable');
+      if (local === 'limited') return { owners: [], inventory: { state: 'limited', discardedRows: 1 } };
+      return { owners: [] };
+    });
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async (url) => {
+      if (String(url) === `${page}/REST/nodeURLs`) return json([ad('Alpha')]);
+      if (String(url) === `${page}/REST/nodeURLsForNode`) return json([ad('Beta')]);
+      return json({});
+    });
+    const run = start(createRemoteEnrichmentReaders(page, fetcher), { owners: [beta], ...(local === 'absent' ? {} : { readLocalInventory }) });
+    await vi.runAllTimersAsync();
+
+    expect(run.batches.at(-1)).toMatchObject({ finish: 'complete', inventory: { state: 'complete', local: state } });
+    expect([...run.batches.at(-1)!.uiDestinations!]).toEqual([]);
+    expect(run.results().map(({ outcome }) => outcome)).toEqual(['read', 'read']);
+    expect(readLocalInventory).toHaveBeenCalledTimes(local === 'absent' ? 0 : 1);
+    expect(fetcher.mock.calls.map(([url]) => url).sort()).toEqual([
+      `${page}/REST/nodeURLs`, `${page}/REST/nodeURLsForNode`, `${other}/nodes/Alpha/REST/remote`, `${other}/nodes/Beta/REST/remote`
+    ].sort());
+  });
+
+  it('quarantines a URL already published in older batches even after its bindings settled', async () => {
+    const lookup = deferred<Response>();
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async (url) => {
+      if (String(url) === `${page}/REST/nodeURLs`) return json([ad('Alpha')]);
+      if (String(url) === `${page}/REST/nodeURLsForNode`) return lookup.promise;
+      return json({});
+    });
+    const run = start(createRemoteEnrichmentReaders(page, fetcher), { owners: [beta], localSnapshot: completeLocal });
+    await vi.advanceTimersByTimeAsync(64);
+    expect(run.results()).toMatchObject([{ owner: alpha, outcome: 'read' }]);
+    const previouslyPublished = run.batches.at(-1)!.uiDestinations!;
+    expect(previouslyPublished.get(alpha.key)).toBe(`${other}/nodes/Alpha/`);
+
+    lookup.resolve(json([ad('Beta', other, '%41lpha'), ad('Beta')]));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(previouslyPublished.has(alpha.key)).toBe(false);
+    await vi.runAllTimersAsync();
+    expect(previouslyPublished.size).toBe(0); // Beta's own exact response was dirty.
+    expect(run.batches.at(-1)?.uiDestinations).toBe(previouslyPublished);
+    expect(fetcher.mock.calls.map(([url]) => url).sort()).toEqual([
+      `${page}/REST/nodeURLs`, `${page}/REST/nodeURLsForNode`, `${other}/nodes/Alpha/REST/remote`, `${other}/nodes/Beta/REST/remote`
+    ].sort());
+  });
+
+  it('does not publish a remote address for a canonical key owned by the serving runtime', async () => {
+    const local = deferred<LocalSnapshot>();
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(json([ad('Alpha'), ad('Beta')])).mockResolvedValueOnce(json({}));
+    const run = start(createRemoteEnrichmentReaders(page, fetcher), { readLocalInventory: () => local.promise });
+    await vi.advanceTimersByTimeAsync(64);
+    const view = run.batches.at(-1)!.uiDestinations!;
+    expect(view.size).toBe(0);
+    local.resolve({ ...completeLocal, owners: [{ name: 'ALPHA', key: 'alpha', status: 'unread', reason: 'ambiguous' }] });
+    await vi.runAllTimersAsync();
+    expect([...view]).toEqual([[beta.key, `${other}/nodes/Beta/`]]);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([`${page}/REST/nodeURLs`, `${other}/nodes/Beta/REST/remote`]);
+  });
+
+  it('retains a complete scan only until cancel or abort and never repopulates an old view', async () => {
+    const scan = (origin: string, signal?: AbortSignal) => {
+      const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(json([ad('Alpha', origin)])).mockResolvedValueOnce(json({}));
+      return start(createRemoteEnrichmentReaders(page, fetcher), { localSnapshot: completeLocal, ...(signal ? { signal } : {}) });
+    };
+    const first = scan(other);
+    await vi.runAllTimersAsync();
+    const old = first.batches.at(-1)!.uiDestinations!;
+    expect(first.batches.at(-1)?.finish).toBe('complete');
+    expect(old.get(alpha.key)).toBe(`${other}/nodes/Alpha/`);
+    first.handle.cancel();
+    expect(old.has(alpha.key)).toBe(false);
+
+    const lifetime = new AbortController();
+    const next = scan('https://replacement.test', lifetime.signal);
+    await vi.runAllTimersAsync();
+    const current = next.batches.at(-1)!.uiDestinations!;
+    expect(current.get(alpha.key)).toBe('https://replacement.test/nodes/Alpha/');
+    expect(old.size).toBe(0);
+    lifetime.abort();
+    expect(current.size).toBe(0);
   });
 });
 

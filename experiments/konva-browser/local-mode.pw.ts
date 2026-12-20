@@ -782,15 +782,15 @@ async function installLocalFixture(page: Page, options: { stalledOwners?: string
   return requests;
 }
 
-test('synthetic graph remains network-silent and unchanged', async ({ page }) => {
+test('synthetic graph remains network-silent and unchanged with no source selector', async ({ page }) => {
   const requests = await installGuard(page, async (route, request) => {
     await route.abort('blockedbyclient');
     throw new Error(`Synthetic source attempted API access: ${request.method} ${request.pathname}`);
   });
-  await page.goto('/topology-canvas.html?nodes=9');
+  await page.goto('/topology-canvas.html?source=synthetic&nodes=9');
   await expect(page.locator('[data-fixture-summary]')).toHaveText('9 nodes · 14 edges');
   await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
-  await expect(page.getByLabel('Graph source')).toHaveValue('9');
+  await expect(page.getByLabel('Graph source')).toHaveCount(0);
   expect(requests).toEqual([]);
   const syntheticTitles = await page.evaluate(() => {
     type Shape = { text(): string; listening(): boolean; name(): string; find(selector: string): Shape[] };
@@ -893,8 +893,11 @@ test('opposing long endpoint labels stay disjoint through late rows, overflow re
     return { x: rect.left + stage.x() + (position.x + cardWidth / 2) * stage.scaleX(), y: rect.top + stage.y() + (position.y + 70) * stage.scaleY() };
   });
   await page.mouse.click(clickPoint.x, clickPoint.y);
-  const portsButton = page.getByRole('button', { name: 'Ports and bindings' });
-  await expect(portsButton).toBeVisible();
+  const inspector = page.locator('#topology-binding-chooser');
+  await expect(inspector).toBeVisible();
+  await inspector.getByRole('button', { name: 'Close' }).click();
+  await expect(inspector).toBeHidden();
+  await expect(page.locator('.canvas-stage')).toBeFocused();
   const hoverPointFor = async (name: string) => page.evaluate((labelName) => {
     type Ref = { find(selector: string): Ref[]; text(): string; getAbsolutePosition(top?: Ref): { x: number; y: number }; container(): HTMLElement; x(): number; y(): number; scaleX(): number; scaleY(): number };
     const stage = (window as Window & { Konva?: { stages?: Ref[] } }).Konva?.stages?.[0];
@@ -911,8 +914,12 @@ test('opposing long endpoint labels stay disjoint through late rows, overflow re
   await page.mouse.move(hoverLeft.x, hoverLeft.y);
   await expect(page.locator('.canvas-stage')).toHaveAttribute('aria-label', new RegExp(opposingLeft.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 
-  await portsButton.click();
-  await page.getByRole('button', { name: 'Fit all ports' }).click();
+  await page.locator('.canvas-stage').focus();
+  await page.keyboard.press('p');
+  await expect(inspector).toBeVisible();
+  await inspector.getByRole('button', { name: 'Node menu' }).click();
+  await inspector.getByRole('button', { name: 'Card size' }).click();
+  await inspector.getByRole('button', { name: 'Fit all ports' }).click();
   const expandedHeight = await page.evaluate(() => {
     type Shape = { find(selector: string): Shape[]; width(): number; height(): number; text(): string };
     const stage = (window as Window & { Konva?: { stages?: Array<{ find(selector: string): Shape[] }> } }).Konva?.stages?.[0];
@@ -921,7 +928,7 @@ test('opposing long endpoint labels stay disjoint through late rows, overflow re
   });
   // Fit all is allowed to be a no-op when the current layout already fits.
   expect(expandedHeight).toBeGreaterThanOrEqual(enriched.card.height);
-  await page.getByRole('button', { name: 'Compact', exact: true }).click();
+  await inspector.getByRole('button', { name: 'Compact', exact: true }).click();
   const readResized = () => page.evaluate((names) => {
     type Shape = { name(): string; find(selector: string): Shape[]; width(): number; height(): number; x(): number; y(): number; text(): string };
     const stage = (window as Window & { Konva?: { stages?: Array<{ find(selector: string): Shape[] }> } }).Konva?.stages?.[0];
@@ -937,7 +944,7 @@ test('opposing long endpoint labels stay disjoint through late rows, overflow re
     expect(compacted.height).toBe(initial.cardHeight);
     // A card first mounted without ports may deliberately compact back to
     // zero rows. Auto must restore the actual labels and their socket seats.
-    await page.getByRole('button', { name: 'Auto', exact: true }).click();
+    await inspector.getByRole('button', { name: 'Auto', exact: true }).click();
     await expect.poll(async () => (await readResized()).height).toBe(enriched.card.height);
   } else expect(compacted.height).toBe(enriched.card.height);
   const restored = await readResized();
@@ -947,7 +954,7 @@ test('opposing long endpoint labels stay disjoint through late rows, overflow re
   const sortSockets = (sockets: typeof enriched.sockets) => [...sockets].sort((a, b) => a.x - b.x || a.y - b.y);
   expect(sortSockets(restored.sockets)).toEqual(sortSockets(enriched.sockets));
   expect(compacted.wires).toBe(enriched.wires.length);
-  await page.getByRole('button', { name: 'Close' }).click();
+  await inspector.getByRole('button', { name: 'Close' }).click();
 
   await page.getByRole('button', { name: 'View', exact: true }).click();
   const themeSelect = page.getByRole('combobox', { name: 'Theme' });
@@ -1067,7 +1074,10 @@ test('late singleton ports keep compact label, socket, wire, and accessible hit 
   await page.locator('.canvas-stage').focus();
   await page.keyboard.press('p');
   await expect(page.locator('#topology-binding-chooser')).toBeVisible();
-  await page.getByRole('button', { name: 'Fit all ports' }).click();
+  const inspector = page.locator('#topology-binding-chooser');
+  await inspector.getByRole('button', { name: 'Node menu' }).click();
+  await inspector.getByRole('button', { name: 'Card size' }).click();
+  await inspector.getByRole('button', { name: 'Fit all ports' }).click();
   await expect.poll(async () => (await snapshot()).height).toBe(136);
   const expanded = await snapshot();
   expect(expanded.labels).toHaveLength(2);
@@ -1148,7 +1158,7 @@ test('pointer inspection survives blank-stage panning and a late opposite slot n
     return card?.find('Rect').find(rect => rect.width() > 100)?.strokeWidth();
   });
   expect(selectedStrokeWidth).toBe(2.2);
-  const inspector = page.getByRole('dialog', { name: 'Connection details Controller' });
+  const inspector = page.locator('#topology-binding-chooser');
   await expect(inspector).toBeVisible();
   expect(await controllerView()).toEqual(initialView);
   const overlay = (await inspector.boundingBox())!;
@@ -1757,6 +1767,7 @@ test('Arrange by connections treats a physically dragged card as a fixed anchor'
   await expect.poll(() => readCardPosition(page, 'Controller')).not.toEqual(before.position);
   const pinned = await readCardPosition(page, 'Controller');
   await expect(page.getByRole('button', { name: 'Undo last move' })).toBeEnabled();
+  await page.getByRole('button', { name: 'More', exact: true }).click();
   await page.getByText('Layout backup', { exact: true }).click();
   const download = page.waitForEvent('download');
   await page.getByRole('button', { name: 'Export layout', exact: true }).click();
@@ -1764,11 +1775,14 @@ test('Arrange by connections treats a physically dragged card as a fixed anchor'
   expect(exported.cards).toContainEqual({ key: 'simple:controller', ...pinned, pinned: true });
   const afterDrag = await inspectKonvaScene(page, true);
   const savedBeforeCancel = await page.evaluate(() => [...Array(sessionStorage.length).keys()].map(index => sessionStorage.key(index)!).filter(key => key.startsWith('nodel.topology-canvas.layout.v1:')).map(key => [key, sessionStorage.getItem(key)]));
-  await page.getByRole('combobox', { name: 'Choose Arrange policy' }).selectOption('balanced');
-  await expect(page.getByRole('dialog', { name: 'Arrange cards?' })).toBeHidden();
+  const dialog = page.getByRole('dialog', { name: 'Arrange cards?' });
+  await arrange.click();
+  await expect(dialog).toBeVisible();
+  await dialog.getByLabel('Layout policy').selectOption('balanced');
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  await expect(dialog).toBeHidden();
   expect(await page.evaluate(() => localStorage.getItem(`nodel.konva.layout-policy.v1:${location.origin}${location.pathname}`))).toBeNull();
   await arrange.click();
-  const dialog = page.getByRole('dialog', { name: 'Arrange cards?' });
   await expect(dialog).toBeVisible();
   await expect(dialog).toContainText('Reposition automatically placed cards using Balanced. Manually pinned cards will stay where they are.');
   await page.getByRole('button', { name: 'Cancel' }).click();
@@ -1877,13 +1891,12 @@ for (const [mode, query] of [['remembered', ''], ['rollback', '&rememberedMap=of
     await expect.poll(() => readDirectWires(page)).toHaveLength(24);
 
     const arrange = page.getByRole('button', { name: 'Arrange by connections' });
-    const picker = page.getByRole('combobox', { name: 'Choose Arrange policy' });
     const dialog = page.getByRole('dialog', { name: 'Arrange cards?' });
     const confirm = dialog.getByRole('button', { name: 'Confirm' });
     const policyPreference = () => page.evaluate(() => localStorage.getItem(`nodel.konva.layout-policy.v1:${location.origin}${location.pathname}`));
     const apply = async (policy: 'directional' | 'balanced') => {
-      await picker.selectOption(policy);
       await arrange.click();
+      await dialog.getByLabel('Layout policy').selectOption(policy);
       await expect(confirm, `${policy} proposal is available for review`).toBeEnabled();
       await confirm.click();
       await expect(dialog).toBeHidden();
@@ -2062,7 +2075,7 @@ test('painted local map returns from BFCache with the same scene, camera, and no
   expect(before.wireCount).toBeGreaterThan(0);
   expect(before.camera[2]).not.toBe(1);
   const requestCount = requests.length;
-  await page.goto('/topology-canvas.html?nodes=9');
+  await page.goto('/topology-canvas.html?source=synthetic&nodes=9');
   await expect(page.locator('[data-fixture-summary]')).toHaveText('9 nodes · 14 edges');
   await page.goBack({ waitUntil: 'commit' });
   await expect.poll(() => page.evaluate(() => (window as Window & { __topologyBfCacheReturn?: boolean }).__topologyBfCacheReturn)).toBe(true);
@@ -2260,18 +2273,16 @@ test('mouse card selection synchronizes Enter and Escape clears its target', asy
   await expect.poll(() => new URL(page.url()).pathname).toBe('/topology-canvas.html');
 });
 
-test('local source is selected during pending inventory and can return to synthetic 9', async ({ page }) => {
+test('local source is active during pending inventory and can navigate to synthetic 9', async ({ page }) => {
   const requests = await installGuard(page, async () => new Promise<void>(() => {}));
   await page.goto('/topology-canvas.html?source=local', { waitUntil: 'commit' });
-  await expect(page.getByLabel('Graph source')).toHaveValue('local');
+  await expect(page.getByLabel('Graph source')).toHaveCount(0);
   await expect(page.locator('[data-topology-scrim]')).toBeVisible();
   await page.waitForFunction(() => Boolean(window.topologyStartupShell));
   await expect(page.locator('[data-topology-show-now]')).toHaveJSProperty('hidden', await page.evaluate(() => window.topologyStartupShell!.released));
   await expect(page.locator('[data-fixture-summary]')).not.toContainText('9 nodes');
   await expect.poll(() => requests.length).toBeGreaterThan(0);
-  await page.getByLabel('Graph source').selectOption('9');
-  await expect(page).toHaveURL(/nodes=9/);
-  await expect(page).not.toHaveURL(/source=local/);
+  await page.goto('/topology-canvas.html?source=synthetic&nodes=9');
   await expect(page.locator('[data-fixture-summary]')).toHaveText('9 nodes · 14 edges');
   await expect(page.locator('.canvas-failure')).toBeHidden();
   expect(requests).toEqual([{ method: 'GET', pathname: '/REST', search: '' }]);
@@ -2299,7 +2310,7 @@ test('local mode uses scoped GETs, renders local/reference cards and direct wire
   await waitForCanvasPaint(page);
   await expect(page.locator('[data-fixture-summary]')).toContainText('5 nodes');
   await expect(page.locator('[data-fixture-summary]')).toContainText('1 no-route');
-  await expect(page.locator('.experiment-header h1')).toHaveText('Local network topology');
+  await expect(page.locator('.experiment-header h1')).toHaveText('Topology');
   const initialHeaderScene = await page.evaluate(() => {
     type Shape = {
       name(): string; text(): string; x(): number; y(): number; width(): number; height(): number;
@@ -2813,7 +2824,7 @@ async function assertLocalLoopFitsViewport(page: Page): Promise<void> {
   expect(top, JSON.stringify({ bounds, top })).toBeLessThan(bounds.height - 16);
 }
 
-test('confirmed empty inventory differs from denied inventory failure', async ({ page }) => {
+test('confirmed empty inventory differs from denied inventory failure and can navigate to synthetic', async ({ page }) => {
   const requests = await installLocalFixture(page, { emptyInventory: true });
   await page.goto('/topology-canvas.html?source=local');
   await expect(page.locator('[data-topology-status]')).toHaveText('No nodes found');
@@ -2827,20 +2838,18 @@ test('confirmed empty inventory differs from denied inventory failure', async ({
   await expect(page.locator('[data-topology-status]')).toHaveText('No nodes found · coverage incomplete');
   await expect(page.locator('[data-topology-activity]')).toBeHidden();
   await expect(page.locator('.canvas-stage canvas')).toHaveCount(0);
-  await expect(page.getByLabel('Graph source')).toHaveValue('local');
+  await expect(page.getByLabel('Graph source')).toHaveCount(0);
   await expect(page.locator('[data-fixture-summary]')).toContainText('local inventory unavailable');
   await expect(page.locator('[data-fixture-summary]')).not.toContainText('9 nodes');
   expect(deniedRequests).toEqual([{ method: 'GET', pathname: '/REST', search: '' }]);
 
-  await page.getByLabel('Graph source').selectOption('9');
-  await expect(page).toHaveURL(/nodes=9/);
-  await expect(page).not.toHaveURL(/source=local/);
+  await page.goto('/topology-canvas.html?source=synthetic&nodes=9');
   await expect(page.locator('[data-fixture-summary]')).toHaveText('9 nodes · 14 edges');
   await expect(page.locator('.canvas-failure')).toBeHidden();
   expect(deniedRequests).toEqual([{ method: 'GET', pathname: '/REST', search: '' }]);
 });
 
-test('local stage mount failure remains visible and selector still returns to synthetic 9', async ({ page }) => {
+test('local stage mount failure remains visible and explicit navigation returns to synthetic 9', async ({ page }) => {
   const requests = await installLocalFixture(page);
   await page.addInitScript(() => {
     if (new URLSearchParams(window.location.search).get('source') !== 'local') return;
@@ -2855,7 +2864,7 @@ test('local stage mount failure remains visible and selector still returns to sy
   await expect(page.locator('.canvas-failure')).toContainText('Local topology canvas could not be rendered.');
   await expect(page.locator('.canvas-failure')).toBeVisible();
   await expect(page.locator('.canvas-stage canvas')).toHaveCount(0);
-  await expect(page.getByLabel('Graph source')).toHaveValue('local');
+  await expect(page.getByLabel('Graph source')).toHaveCount(0);
   await expect(page.locator('[data-fixture-summary]')).not.toContainText('9 nodes');
   await expect(page.locator('[data-fixture-summary]')).not.toContainText('4 local');
   // A zero-delay mount failure can abort discovery before all owners start.
@@ -2864,9 +2873,7 @@ test('local stage mount failure remains visible and selector still returns to sy
   if (budget === 3000) expect(requests).toHaveLength(6);
 
   const requestsAtSwitch = [...requests];
-  await page.getByLabel('Graph source').selectOption('9');
-  await expect(page).toHaveURL(/nodes=9/);
-  await expect(page).not.toHaveURL(/source=local/);
+  await page.goto('/topology-canvas.html?source=synthetic&nodes=9');
   await expect(page.locator('[data-fixture-summary]')).toHaveText('9 nodes · 14 edges');
   await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
   await expect.poll(() => readDirectWires(page)).toHaveLength(14);
@@ -2982,7 +2989,7 @@ test('a true source close unload aborts local bootstrap before it can publish', 
   await started;
   await page.close();
   const statePage = await context.newPage();
-  await statePage.goto('/topology-canvas.html?nodes=9');
+  await statePage.goto('/topology-canvas.html?source=synthetic&nodes=9');
   await expect.poll(() => statePage.evaluate(() => ({
     unloaded: localStorage.getItem('__konvaLocalPageHidePersisted'),
     aborted: localStorage.getItem('__konvaLocalOwnerAbort')
@@ -3089,7 +3096,7 @@ test('zero-budget startup paints a progressive event map and selects native and 
     // The transform updates before the native hit canvas finishes its frame.
     await expect.poll(async () => (await pointFor('Example Frontend', 'overflow')).hit).toBe('overflow-rail-hit');
     await page.mouse.click(overflow.x, overflow.y);
-    const chooser = page.getByRole('dialog', { name: /^Connection details/ });
+    const chooser = page.locator('#topology-binding-chooser');
     await expect(chooser).toBeVisible();
     await expect(chooser.locator('.canvas-binding-node-name')).toHaveText('Example Frontend');
     const hidden = chooser.getByRole('button', { name: 'Event delivery: Example 2, LogLevel to Example Frontend, Preset 19, Owner', exact: true });
@@ -3204,8 +3211,8 @@ test('event binding keeps Example 2.LogLevel directed to Example Frontend.Preset
   expect(edge.arrowHits).toBeGreaterThan(0);
   const pick = await directBindingPoint(page, path!);
   await page.mouse.click(pick.x, pick.y);
-  await expect(page.locator('#topology-binding-count')).toHaveText('Exact binding');
-  await expect(page.locator('.canvas-binding-detail')).toContainText('Alias: Preset');
+  await expect(page.locator('#topology-binding-chooser').getByRole('heading', { name: 'Binding details' })).toBeVisible();
+  await expect(page.locator('.canvas-binding-alias')).toContainText('Preset');
   expect(requests).toEqual([
     { method: 'GET', pathname: '/REST', search: '' },
     { method: 'GET', pathname: '/nodes/Example2/REST/remote', search: '' },
@@ -3324,7 +3331,7 @@ test('Room Controller action and event aliases keep typed direction and paint th
   await page.mouse.click(eventClick.x, eventClick.y);
   let selected = await inspect();
   expect(selected.links.projectorEvent.color).toBe(selected.colors.event);
-  await expect(page.locator('.canvas-binding-detail')).toContainText('Alias: Room Ready');
+  await expect(page.locator('.canvas-binding-alias')).toContainText('Room Ready');
   expect(selected.links.projectorEvent.target.fill).toBe(selected.colors.surface);
   expect(selected.links.projectorEvent.target.stroke).toBe(selected.colors.event);
   expect(selected.links.action.color).toBe(selected.colors.action);
@@ -3396,12 +3403,12 @@ test('cold BFCache preserves the in-flight local request and accepts its binding
   if (comparison) await expect(page.locator('.canvas-stage canvas')).toHaveCount(0);
   else await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
   await expect(page.locator('[data-fixture-summary]')).not.toContainText('1 live wire');
-  await page.goto('/topology-canvas.html?nodes=9');
+  await page.goto('/topology-canvas.html?source=synthetic&nodes=9');
   await expect(page.locator('[data-fixture-summary]')).toHaveText('9 nodes · 14 edges');
   await page.goBack({ waitUntil: 'commit' });
   await expect.poll(() => page.evaluate(() => (window as Window & { __restoredFromBfCache?: boolean }).__restoredFromBfCache)).toBe(true);
   owner.release();
-  await expect(page).toHaveTitle(/Local network topology/);
+  await expect(page).toHaveTitle('Topology');
   await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount, { timeout: 5_000 });
   await expect(page.locator('[data-fixture-summary]')).toContainText('scheduler settled');
   await expect.poll(() => page.evaluate(() => (window as Window & { Konva?: { stages?: Array<{ find(selector: string): unknown[] }> } }).Konva?.stages?.[0]?.find('.topology-wire').length)).toBe(1);
@@ -3410,11 +3417,11 @@ test('cold BFCache preserves the in-flight local request and accepts its binding
   ]);
 });
 
-test('source selector restores a still-discovering local generation through BFCache', async ({ page }) => {
+test('explicit source navigation restores a still-discovering local generation through BFCache', async ({ page }) => {
   const requests: RequestRecord[] = [];
   await page.addInitScript(() => {
     window.addEventListener('pageshow', (event) => {
-      (window as Window & { __sourceSelectorBfCacheRestore?: boolean }).__sourceSelectorBfCacheRestore = event.persisted;
+      (window as Window & { __explicitSourceBfCacheRestore?: boolean }).__explicitSourceBfCacheRestore = event.persisted;
     });
   });
   const started = waitGate();
@@ -3424,7 +3431,7 @@ test('source selector restores a still-discovering local generation through BFCa
     const url = new URL(request.url());
     if (url.origin !== experimentOrigin) {
       await route.abort('blockedbyclient');
-      throw new Error(`Source-selector BFCache fixture blocked unplanned origin ${url.origin}`);
+      throw new Error(`BFCache source-navigation fixture blocked unplanned origin ${url.origin}`);
     }
     if (!apiPath(url.pathname)) return route.continue();
     requests.push({ method: request.method(), pathname: url.pathname, search: url.search });
@@ -3440,14 +3447,14 @@ test('source selector restores a still-discovering local generation through BFCa
   });
   await page.goto('/topology-canvas.html?source=local');
   await started.promise;
-  // The real UI selector navigates while Stage A's owner fetch is outstanding.
-  await page.getByLabel('Graph source').selectOption('9');
-  await expect(page).toHaveURL(/nodes=9/);
+  // Explicit source navigation occurs while Stage A's owner fetch is outstanding.
+  await expect(page.getByLabel('Graph source')).toHaveCount(0);
+  await page.goto('/topology-canvas.html?source=synthetic&nodes=9');
   await expect(page.locator('[data-fixture-summary]')).toHaveText('9 nodes · 14 edges');
   await page.goBack({ waitUntil: 'commit' });
-  await expect.poll(() => page.evaluate(() => (window as Window & { __sourceSelectorBfCacheRestore?: boolean }).__sourceSelectorBfCacheRestore)).toBe(true);
+  await expect.poll(() => page.evaluate(() => (window as Window & { __explicitSourceBfCacheRestore?: boolean }).__explicitSourceBfCacheRestore)).toBe(true);
   owner.release();
-  await expect(page).toHaveTitle(/Local network topology/);
+  await expect(page).toHaveTitle('Topology');
   await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount, { timeout: 8_000 });
   await expect(page.locator('[data-fixture-summary]')).toContainText('scheduler settled');
   expect(requests).toEqual([
@@ -3890,37 +3897,30 @@ test('advertised binding discovery crosses shared cycles once without a depth cu
     const stageHost = page.locator('.canvas-stage');
     for (const owner of ['Owner', 'Alpha', 'Beta']) {
       await stageHost.focus();
-      const ports = page.getByRole('button', { name: `${owner}: Ports and bindings`, exact: false });
-      for (let step = 0; step < scene.cards.length && !await ports.isVisible(); step++) await page.keyboard.press('ArrowRight');
-      await expect(ports).toBeVisible();
+      const focusedCard = async () => (await stageHost.getAttribute('aria-label'))?.startsWith(`${owner}.`) ?? false;
+      for (let step = 0; step < scene.cards.length && !await focusedCard(); step++) await page.keyboard.press('ArrowRight');
+      await expect.poll(focusedCard).toBe(true);
       await page.keyboard.press('p');
-      const chooser = page.getByRole('dialog', { name: `Connection details ${owner}`, exact: true });
+      const chooser = page.locator('#topology-binding-chooser');
       await expect(chooser).toBeVisible();
-      const rows = await chooser.locator('[data-binding-id]').evaluateAll(buttons => buttons.map(button => {
-        const kind = button.querySelector('.canvas-binding-kind-action') ? 'action'
-          : button.querySelector('.canvas-binding-kind-event') ? 'event' : 'untyped';
-        const endpoints = [...button.querySelectorAll('.canvas-binding-endpoint')].map(row => {
-          const locality = row.querySelector('.canvas-binding-symbol-remote') ? 'remote'
-            : row.querySelector('.canvas-binding-symbol-local') ? 'local' : 'unknown';
-          return [row.querySelector('.canvas-binding-endpoint-node')?.textContent, `${locality}-${kind}`,
-            row.querySelector('.canvas-binding-endpoint-name')?.textContent].join(' / ');
-        });
-        return { id: button.getAttribute('data-binding-id')!, endpoints: endpoints.join(' → ') };
-      }));
-      for (const { id, endpoints } of rows) {
-        if (typedEndpoints.has(id)) expect(endpoints).toBe(typedEndpoints.get(id));
-        typedEndpoints.set(id, endpoints);
+      await expect(chooser.getByRole('heading', { name: 'Bindings' })).toBeVisible();
+      const rows = await chooser.getByRole('list').getByRole('button').evaluateAll(buttons => buttons.map(button => ({
+        id: button.getAttribute('data-binding-id')!, accessibleName: button.getAttribute('aria-label')!
+      })));
+      for (const { id, accessibleName } of rows) {
+        if (typedEndpoints.has(id)) expect(accessibleName).toBe(typedEndpoints.get(id));
+        typedEndpoints.set(id, accessibleName);
       }
       await chooser.getByRole('button', { name: 'Close' }).click();
     }
     expect([...typedEndpoints.keys()].sort()).toEqual(bindings.map(({ id }) => id).sort());
     expect([...typedEndpoints.values()].sort()).toEqual([
-      'Alpha / remote-action / Call Gamma → Gamma / local-action / Activate',
-      'Alpha / remote-action / Cycle to Beta → Beta / local-action / Back',
-      'Beta / remote-action / Cycle to Alpha → Alpha / local-action / Back',
-      'Beta / remote-action / Share Gamma → Gamma / local-action / Start',
-      'Owner / remote-action / Call Alpha → Alpha / local-action / Prepare',
-      'Owner / remote-action / Call Beta → Beta / local-action / Prepare'
+      'Action call: Alpha, Call Gamma to Gamma, Activate',
+      'Action call: Alpha, Cycle to Beta to Beta, Back',
+      'Action call: Beta, Cycle to Alpha to Alpha, Back',
+      'Action call: Beta, Share Gamma to Gamma, Start',
+      'Action call: Owner, Call Alpha, Owner to Alpha, Prepare',
+      'Action call: Owner, Call Beta, Owner to Beta, Prepare'
     ]);
     const evidence = {
       fixture: 'advertised binding discovery: shared target and reciprocal cycles across discovery depth',
@@ -4395,7 +4395,7 @@ test('450-advertisement browser workload records physical concurrency, token-buc
     const midCounts = parseCounts(midProgress);
     const settledCounts = parseCounts(summary);
     const nativeTooltip = await summaryElement.getAttribute('title');
-    const inventoryScopeTooltip = await page.locator('[data-inventory-scope]').getAttribute('title');
+    const inventoryScopeTooltip = await page.locator('[data-inventory-scope]').getAttribute('data-hint');
     await expect(summaryElement).toHaveAttribute('aria-live', 'off');
     await page.screenshot({ path: resolve(artifactDir, 'discovery-450-settled.png'), animations: 'disabled' });
     expect(maxActive).toBeGreaterThan(0);
@@ -4556,7 +4556,7 @@ test('selected real wire survives enrichment under native pan and zoom', async (
     // Native pan must settle before reading the reprojected canvas geometry.
     const unselectedWire = await readDirectWireBetween(page, ['Owner', 'Alpha']);
     await page.mouse.click(unselectedWire.screen.x, unselectedWire.screen.y);
-    await expect(page.locator('#topology-binding-count')).toHaveText('Exact binding');
+    await expect(page.locator('#topology-binding-chooser').getByRole('heading', { name: 'Binding details' })).toBeVisible();
     await expect(page.locator('.canvas-binding-detail')).toContainText('Alpha');
     const selectedWire = await readDirectWireBetween(page, ['Owner', 'Alpha']);
     expect(selectedWire.wireId).toBe(unselectedWire.wireId);
@@ -4819,16 +4819,14 @@ test('late loopback events grow Dense from 2 to 22 ports on one side and preserv
       return { x: rect.left + stage.x() + (position.x + title.width() / 2) * stage.scaleX(), y: rect.top + stage.y() + (position.y + title.height() / 2) * stage.scaleY() };
     });
     await page.mouse.click(denseCenter.x, denseCenter.y);
-    await page.locator('.canvas-stage').focus();
-    await page.keyboard.press('p');
-    const denseButton = page.getByRole('button', { name: /Dense: Ports and bindings/ });
-    await expect(denseButton).toHaveAccessibleName(/17 hidden ports/);
-    await denseButton.click();
-    const chooser = page.getByRole('dialog', { name: /^Connection details/ });
+    const chooser = page.locator('#topology-binding-chooser');
     await expect(chooser).toBeVisible();
     await expect(chooser.locator('.canvas-binding-node-name')).toHaveText('Dense');
     await expect(chooser.getByText('22 bindings')).toBeVisible();
+    await chooser.getByRole('button', { name: 'Filter' }).click();
     await expect(chooser.getByRole('button', { name: 'Right overflow: 17 hidden ports' })).toBeVisible();
+    await chooser.getByRole('button', { name: 'Node menu' }).click();
+    await chooser.getByRole('button', { name: 'Card size' }).click();
     await chooser.getByRole('button', { name: 'Fit all ports' }).click();
     await expect(chooser.getByText(/Requested .* rows; fitted .*\. Empty rows are reserved space; hidden ports remain available in overflow\./)).toBeVisible();
     const after = await snapshot();
@@ -4998,8 +4996,7 @@ for (const theme of ['light', 'dark'] as const) {
         card: [card.x(), card.y(), card.find('Rect')[0]?.height()],
         sockets: card.find('Circle').filter(socket => socket.name().startsWith('socket-')).length,
         bottomRail: rail.visible(),
-        wireCount: wires.length,
-         selected: document.querySelector('.canvas-failure')?.textContent ?? ''
+        wireCount: wires.length
       };
     });
     await expect.poll(async () => (await snapshot())?.wireCount).toBe(24);
@@ -5014,34 +5011,38 @@ for (const theme of ['light', 'dark'] as const) {
     expect(initial.bottomRail).toBe(true);
     expect(initial.sockets).toBeLessThan(16);
     expect(initial.pointerShape).toBe('overflow-rail-hit');
-    const chooser = page.getByRole('dialog', { name: /^Connection details/ });
-    const count = chooser.locator('#topology-binding-count');
+    const chooser = page.locator('#topology-binding-chooser');
+    const heading = chooser.locator('.canvas-binding-heading');
+    const count = chooser.locator('.canvas-binding-count');
     const detail = chooser.locator('.canvas-binding-detail');
-    const portsButton = page.getByRole('button', { name: /^Dense: Ports and bindings/ });
+    const stage = page.locator('.canvas-stage');
+    const announcement = page.locator('.canvas-failure');
     await page.mouse.click(initial.body.x, initial.body.y);
+    await expect(chooser).toBeVisible();
     await chooser.getByRole('button', { name: /Action call: Dense, Alias 01,/ }).click();
-    await expect(count).toHaveText('Exact binding');
+    await expect(heading).toHaveText('Binding details');
     await page.mouse.click(initial.pointer.x, initial.pointer.y);
-    await expect(chooser.getByText(/Choose an exact binding/)).toBeVisible();
+    await expect(heading).toHaveText('Choose binding');
     await page.keyboard.press('Escape');
-    await expect(count).toHaveText('Exact binding');
-    await expect(detail).toContainText('Alias: Alias 01');
-    await expect.poll(async () => (await snapshot())?.selected).toContain('Alias 01');
+    await expect(heading).toHaveText('Binding details');
+    await expect(chooser.locator('.canvas-binding-alias')).toHaveText('Alias 01');
+    await expect(announcement).toContainText('via Alias 01.');
     await page.mouse.click(initial.pointer.x, initial.pointer.y);
     await expect(chooser).toBeVisible();
     await expect(chooser.locator('.canvas-binding-node-name')).toHaveText('Dense');
-    await expect(chooser.getByText(/hidden ports · \d+ bindings/)).toBeVisible();
-    const first = chooser.locator('[data-binding-id]').first();
+    await expect(count).toHaveText(/\d+ bindings · \d+ hidden ports/);
+    const rows = chooser.getByRole('list').getByRole('button');
+    const first = rows.first();
     const firstId = await first.getAttribute('data-binding-id');
-    const firstAlias = await first.locator('.canvas-binding-endpoint-name').first().textContent();
+    const firstAlias = await first.locator('.canvas-binding-row-title').textContent();
     const firstHiddenOrdinal = initial.sockets + 1;
     expect(firstAlias?.trim()).toBe(`Alias ${String(firstHiddenOrdinal).padStart(2, '0')}`);
     await first.click();
-    await expect.poll(async () => (await snapshot())?.selected).toContain(firstAlias);
-    await expect(detail).toContainText(`Alias: ${firstAlias}`);
-    await expect(count).toHaveText('ports and bindings · 24 bindings');
+    await expect(announcement).toContainText(`via ${firstAlias}.`);
+    await expect(heading).toHaveText('Bindings');
+    await expect(detail).toBeHidden();
+    await expect(count).toHaveText('24 bindings');
     expect((await readDirectWires(page)).map(({ id }) => id)).toContain(firstId);
-    await chooser.getByRole('button', { name: 'Close' }).click();
 
     const dragStart = { x: initial.pointer.x - 85, y: initial.pointer.y - 20 };
     await page.mouse.move(dragStart.x, dragStart.y);
@@ -5051,51 +5052,62 @@ for (const theme of ['light', 'dark'] as const) {
     const dragged = (await snapshot())!;
     expect(dragged.card.slice(0, 2)).not.toEqual(initial.card.slice(0, 2));
     expect(dragged.card[2]).toBe(initial.card[2]);
-    expect(dragged.selected).toContain(firstAlias);
-
+    await expect(announcement).toContainText(`via ${firstAlias}.`);
     await expect(page.getByRole('button', { name: 'Undo last move' })).toBeEnabled();
-    await portsButton.press('Enter');
-    const keyboardChooser = page.getByRole('dialog', { name: /^Connection details/ });
-    await expect(keyboardChooser).toBeVisible();
-    await keyboardChooser.getByRole('button', { name: /Right overflow/ }).focus();
-    await page.keyboard.press('Enter');
+    await chooser.getByRole('button', { name: 'Close' }).click();
+    await expect(chooser).toBeHidden();
+    await expect(stage).toBeFocused();
+    await expect(announcement).not.toContainText('Action call selected:');
+    await page.keyboard.press('p');
     await expect(chooser).toBeVisible();
-    const firstPageSize = await chooser.locator('[data-binding-id]').count();
+    await chooser.getByRole('button', { name: 'Filter' }).press('Enter');
+    await chooser.getByRole('button', { name: /^Right overflow: \d+ hidden ports$/ }).press('Enter');
+    await expect(count).toHaveText(/Right overflow · \d+ bindings · \d+ hidden ports/);
+    const firstPageSize = await chooser.getByRole('list').getByRole('button').count();
     await page.keyboard.press('PageDown');
-    await expect(chooser.getByText(/Page 2 of [23]/)).toBeVisible();
-    const secondId = await chooser.locator('[data-binding-id]').first().getAttribute('data-binding-id');
-    const secondAlias = await chooser.locator('[data-binding-id]').first().locator('.canvas-binding-endpoint-name').first().textContent();
+    await expect(chooser.locator('.canvas-binding-pagination p')).toHaveText(/9–\d+ of \d+/);
+    const secondRow = chooser.getByRole('list').getByRole('button').first();
+    await expect(secondRow).toBeFocused();
+    const secondId = await secondRow.getAttribute('data-binding-id');
+    const secondAlias = await secondRow.locator('.canvas-binding-row-title').textContent();
+    const secondTrace = `via ${secondAlias}.`;
     expect(secondId).not.toBe(firstId);
     expect(secondAlias?.trim()).toBe(`Alias ${String(firstHiddenOrdinal + firstPageSize).padStart(2, '0')}`);
     await page.keyboard.press('Enter');
-    await expect.poll(async () => (await snapshot())?.selected).toContain(secondAlias);
+    await expect(announcement).toContainText(secondTrace);
     const after = (await snapshot())!;
     expect(after.camera).toEqual(initial.camera);
     expect(after.card).toEqual(dragged.card);
-    await expect(count).toHaveText('Exact binding');
-    await expect(detail).toContainText(`Alias: ${secondAlias}`);
+    await expect(heading).toHaveText('Binding details');
+    await expect(chooser.locator('.canvas-binding-alias')).toHaveText(secondAlias?.trim() ?? '');
     expect((await readDirectWires(page)).map(({ id }) => id)).toContain(secondId);
-    await expect(keyboardChooser.getByRole('heading')).toBeFocused();
 
     // Sizing is a card operation, not an exact-connection inspector action.
-    await keyboardChooser.getByRole('button', { name: 'Back to all bindings' }).press('Enter');
-    await expect(count).toHaveText('ports and bindings · 24 bindings');
+    await chooser.getByRole('button', { name: 'Bindings', exact: true }).press('Enter');
+    await expect(count).toHaveText(/Right overflow · \d+ bindings · \d+ hidden ports/);
     await expect(detail).toBeHidden();
-    await expect.poll(async () => (await snapshot())?.selected).toContain(`via ${secondAlias}.`);
-    const fit = keyboardChooser.getByRole('button', { name: 'Fit all ports' });
+    await expect(announcement).toContainText(secondTrace);
+    const menu = chooser.getByRole('button', { name: 'Node menu' });
+    const size = chooser.getByRole('button', { name: 'Card size' });
+    await menu.press('Enter');
+    await size.press('Enter');
+    const fit = chooser.getByRole('button', { name: 'Fit all ports' });
     await fit.press('Enter');
     await expect(fit).toHaveAttribute('aria-pressed', 'true');
-    await expect(keyboardChooser).toContainText('Requested 24 rows; fitted 24.');
+    await expect(chooser).toContainText('Requested 24 rows; fitted 24.');
     expect((await snapshot())?.card[2]).toBe(110 + 24 * 26);
     expect((await snapshot())?.bottomRail).toBe(false);
-    const compactButton = keyboardChooser.getByRole('button', { name: 'Compact', exact: true });
+    // The resize announcement can replace the live text. Refocus the canvas
+    // while the inspector is still open to read the committed exact trace.
+    await stage.focus();
+    await expect(announcement).toContainText(secondTrace);
+    await expect(chooser).toBeVisible();
+
+    const compactButton = chooser.getByRole('button', { name: 'Compact', exact: true });
     await compactButton.press('Enter');
     await expect(compactButton).toHaveAttribute('aria-pressed', 'true');
     await expect(detail).toBeHidden();
-    await expect(page.locator('.canvas-failure')).toHaveText('Ports compacted.');
-    await page.keyboard.press('Escape');
-    await expect(keyboardChooser).toBeHidden();
-    await expect(portsButton).toBeFocused();
+    await expect(announcement).toHaveText('Ports compacted.');
     const compact = (await snapshot())!;
     expect(compact.card.slice(0, 2)).toEqual(dragged.card.slice(0, 2));
     if (readablePortsEnabled) {
@@ -5104,17 +5116,34 @@ for (const theme of ['light', 'dark'] as const) {
     } else expect(compact.card[2]).toBe(dragged.card[2]);
     expect(compact.camera).toEqual(initial.camera);
 
-    // Refocusing the canvas describes its committed trace after the sizing announcement.
-    await page.locator('.canvas-stage').focus();
-    await expect.poll(async () => (await snapshot())?.selected).toContain(`via ${secondAlias}.`);
-    await portsButton.press('Space');
+    // Escape unwinds Card size and Node menu before dismissing the inspector.
+    await page.keyboard.press('Escape');
+    await expect(chooser).toBeVisible();
+    await expect(compactButton).toBeHidden();
+    await expect(size).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(heading).toHaveText('Bindings');
+    await expect(menu).toBeFocused();
+    await expect(menu).toHaveAttribute('aria-expanded', 'false');
+    await stage.focus();
+    await expect(announcement).toContainText(secondTrace);
+    await heading.press('Escape');
+    await expect(chooser).toBeHidden();
+    await expect(stage).toBeFocused();
+    await expect(announcement).toContainText('P opens ports and bindings.');
+    await expect(announcement).not.toContainText('Action call selected:');
+
+    await page.keyboard.press('p');
+    await expect(heading).toHaveText('Bindings');
     await chooser.getByRole('button', { name: /Action call: Dense, Alias 01,/ }).press('Space');
-    await expect(count).toHaveText('Exact binding');
-    await expect(detail).toContainText('Alias: Alias 01');
-    await expect(chooser.getByRole('heading')).toBeFocused();
+    await expect(heading).toHaveText('Binding details');
+    await expect(chooser.locator('.canvas-binding-alias')).toHaveText('Alias 01');
+    await expect(announcement).toContainText('via Alias 01.');
+    await expect(heading).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(chooser).toBeHidden();
-    await expect(portsButton).toBeFocused();
+    await expect(stage).toBeFocused();
+    await expect(announcement).not.toContainText('Action call selected:');
   });
 }
 
@@ -5211,10 +5240,10 @@ test('arbitrates wheel zoom and preserves camera and layout during dense port pa
 
       const count = paged.openBelow!;
       await page.touchscreen.tap(count.x, count.y);
-      const chooser = page.getByRole('dialog', { name: /^Connection details/ });
+      const chooser = page.locator('#topology-binding-chooser');
       await expect(chooser).toBeVisible();
-      const first = chooser.locator('[data-binding-id]').first();
-      const name = await first.locator('.canvas-binding-endpoint-name').first().textContent();
+      const first = chooser.getByRole('list').getByRole('button').first();
+      const name = await first.locator('.canvas-binding-row-title').textContent();
       expect(name).toBeTruthy();
       await first.focus();
       await page.keyboard.press('Enter');
@@ -5261,10 +5290,10 @@ test('arbitrates wheel zoom and preserves camera and layout during dense port pa
     expect((await snapshot())?.right).toEqual(initial.right);
     const point = (await snapshot())!.openBelow!;
     await page.mouse.click(point.x, point.y);
-    const chooser = page.getByRole('dialog', { name: /^Connection details/ });
+    const chooser = page.locator('#topology-binding-chooser');
     await expect(chooser).toBeVisible();
-    const first = chooser.locator('[data-binding-id]').first();
-    const name = (await first.locator('.canvas-binding-endpoint-name').first().textContent())?.trim();
+    const first = chooser.getByRole('list').getByRole('button').first();
+    const name = (await first.locator('.canvas-binding-row-title').textContent())?.trim();
     expect(name).toMatch(/^Outbound \d+$/);
     await first.click();
     await expect.poll(async () => (await snapshot())?.selected).toContain(name);

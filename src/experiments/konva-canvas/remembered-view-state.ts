@@ -1,12 +1,13 @@
-import { createIndexedDbRememberedAdapter, type RememberedAdapter } from './remembered-map-adapter';
+import { createIndexedDbRememberedAdapter, rememberedRowBytes, type RememberedAdapter } from './remembered-map-adapter';
 import { decodeRouteAssignmentKey, decodeRepresentationKey, isRememberedKey, rememberedExtraTables, rememberedLayoutDelta,
-  rememberedMapScope, sameRememberedRow, type PendingRoutePreference,
+  rememberedMapScope, REMEMBERED_MAP_LIMITS, sameRememberedRow, type PendingRoutePreference,
   type RememberedRepresentation, type PendingRepresentation,
   type RememberedHistoryWarning, type RememberedLayout, type RememberedLayoutDelta, type RememberedRoutePreference, type RememberedSize } from './remembered-map-model';
 import { previewCacheFromRead, RememberedMapStore, snapshotRememberedDelta, type RememberedCommit, type RememberedDelta, type RememberedWarning } from './remembered-map-store';
 import { RememberedMapSource, RememberedMapWriter, type RememberedSourceEpoch, type RememberedWriteFlight } from './remembered-map-writer';
 import type { SessionCamera, SessionCardPosition } from './session-layout';
 import { fitsRememberedLayoutJournal, RememberedEditJournal } from './remembered-edit-journal';
+import type { LayoutArea } from './layout-area';
 
 const samePosition = (a: SessionCardPosition | undefined, b: SessionCardPosition) => a?.x === b.x && a.y === b.y && a.pinned === b.pinned;
 const sameCamera = (a: SessionCamera | undefined, b: SessionCamera) => a?.cx === b.cx && a.cy === b.cy && a.scale === b.scale;
@@ -22,11 +23,20 @@ const preserve = <T>(target: Map<string, T>, recovered: ReadonlyMap<string, T> |
 const hasLayoutDelta = (delta: RememberedLayoutDelta) => delta.positions?.size || delta.camera !== undefined ||
   rememberedExtraTables.some(table => delta[table]?.size);
 type ExtraRows = { routes: RememberedRoutePreference; pendingRoutes: PendingRoutePreference; sizes: RememberedSize;
-  representations: RememberedRepresentation; pendingRepresentations: PendingRepresentation };
+  representations: RememberedRepresentation; pendingRepresentations: PendingRepresentation; areas: LayoutArea };
 type ExtraMaps = { [K in keyof ExtraRows]?: ReadonlyMap<string, ExtraRows[K]> };
 type ExtraPatches = { [K in keyof ExtraRows]?: ReadonlyMap<string, ExtraRows[K] | null> };
 const extras = <Nullable extends null = never>(): { [K in keyof ExtraRows]: Map<string, ExtraRows[K] | Nullable> } =>
-  ({ routes: new Map(), pendingRoutes: new Map(), sizes: new Map(), representations: new Map(), pendingRepresentations: new Map() });
+  ({ routes: new Map(), pendingRoutes: new Map(), sizes: new Map(), representations: new Map(), pendingRepresentations: new Map(), areas: new Map() });
+
+function fitsAreas(saved: ReadonlyMap<string, LayoutArea> | undefined, patch: NonNullable<RememberedLayoutDelta['areas']>): boolean {
+  const merged = new Map(saved);
+  applyRows(merged, patch);
+  if (merged.size > REMEMBERED_MAP_LIMITS.areas) return false;
+  let bytes = 0;
+  for (const [id, row] of merged) bytes += rememberedRowBytes(id, JSON.stringify(row));
+  return bytes <= REMEMBERED_MAP_LIMITS.areaBytes;
+}
 
 /** One real-page generation. Scene state is retained for layout-only export even on storage failure. */
 export class RememberedViewState {
@@ -55,12 +65,14 @@ export class RememberedViewState {
   private layoutInvalid = false;
   private temporary = false;
   private readonly warnings = new Map<string, string>();
+  private readonly historyWarnings = new Map<string, RememberedHistoryWarning>();
   private changed: (() => void) | undefined;
   private layoutLoaded: ((mountedPins: ReadonlyMap<string, boolean>, previousPin: ((key: string) => boolean | undefined) | undefined) => void) | undefined;
   private revision = 0;
   camera: SessionCamera | undefined;
 
   get message() { return [...this.warnings.values()].join(' '); }
+  get incompleteHistoryWarnings(): readonly RememberedHistoryWarning[] { return [...this.historyWarnings.values()]; }
   get version() { return this.revision; }
   get loading() { return !this.ready; }
   get conflicted() { return this.writer?.conflicted === true; }
@@ -70,6 +82,7 @@ export class RememberedViewState {
   get canImport() { return this.canWrite && !this.layoutInvalid && !this.paused; }
   get canRetry() { return this.canWrite && !this.layoutInvalid && !this.paused && this.writer?.needsRetry === true; }
   get sizes(): ReadonlyMap<string, RememberedSize> { return this.extra.sizes; }
+  get areas(): ReadonlyMap<string, LayoutArea> { return this.extra.areas; }
   footprintPreference(key: string): RememberedSize { return this.sizes.get(key) ?? { mode: 'auto' }; }
   captureSource(): RememberedSourceEpoch { return this.source.capture(); }
   onChange(callback: () => void) { this.changed = callback; }
@@ -96,7 +109,13 @@ export class RememberedViewState {
         this.writer.setGestureActive(this.gesture);
         this.writer.setPaused(this.paused);
       }
-      const recovered = read.revision !== undefined && !this.layoutInvalid ? this.journal.recoverDelta(read.revision, read.receipt) : undefined;
+      let recovered = read.revision !== undefined && !this.layoutInvalid ? this.journal.recoverDelta(read.revision, read.receipt) : undefined;
+      if (recovered?.areas?.size && (read.warnings.some(({ section }) => section === 'areas') || !fitsAreas(read.layout?.areas, recovered.areas))) {
+        const { areas: rejectedAreas, ...rest } = recovered;
+        void rejectedAreas;
+        recovered = rest;
+        this.warn({ section: 'areas', code: 'invalid' });
+      }
       const previousPin = read.revision === undefined || this.layoutInvalid ? undefined :
         (key: string) => recovered?.positions?.has(key) ? recovered.positions.get(key)?.pinned : read.layout?.cards.get(key)?.pinned;
       if (previousPin) for (const [key, position] of this.awaitingPin) {
@@ -197,6 +216,7 @@ export class RememberedViewState {
     const delta = this.ownLayout(input);
     if (!delta) return false;
     if (!hasLayoutDelta(delta)) return true;
+    if (delta.areas?.size && (this.loading || !fitsAreas(this.areas, delta.areas))) return false;
     if (this.needsLayoutTransaction(delta)) return false;
     const { positions, camera } = delta;
     const changed = new Map<string, SessionCardPosition>();
@@ -235,6 +255,9 @@ export class RememberedViewState {
 
   needsLayoutTransaction(delta: RememberedLayoutDelta): boolean {
     if (this.temporary || this.retired) return false;
+    // These annotations have no live-first placement dependencies; save before
+    // exposing an accepted edit, including on a same-document hosted remount.
+    if (delta.areas?.size) return true;
     const camera = delta.camera === undefined ? this.cameraEdit : delta.camera;
     const edits = this.withPlacementDependencies({
       positions: new Map([...this.edits, ...(delta.positions ?? [])]), ...(camera === undefined ? {} : { camera }),
@@ -242,7 +265,8 @@ export class RememberedViewState {
       pendingRoutes: new Map([...this.extraEdits.pendingRoutes, ...(delta.pendingRoutes ?? [])]),
       representations: new Map([...this.extraEdits.representations, ...(delta.representations ?? [])]),
       pendingRepresentations: new Map([...this.extraEdits.pendingRepresentations, ...(delta.pendingRepresentations ?? [])]),
-      sizes: new Map([...this.extraEdits.sizes, ...(delta.sizes ?? [])])
+      sizes: new Map([...this.extraEdits.sizes, ...(delta.sizes ?? [])]),
+      areas: this.extraEdits.areas
     });
     const revision = this.writer?.revision ?? 0;
     return !fitsRememberedLayoutJournal(revision, edits) || (this.flight !== undefined && !fitsRememberedLayoutJournal(revision, edits, this.flight));
@@ -270,10 +294,24 @@ export class RememberedViewState {
     this.publishLayout({ positions }, temporary);
   }
 
-  publishLayout(input: RememberedLayoutDelta, temporary: boolean): void {
-    if (this.retired) return;
+  /** Temporary recovery skips IndexedDB, not layout validation. */
+  validateTemporaryLayout(input: RememberedLayoutDelta) {
+    const prepared = this.preparePublication(input);
+    return prepared.status === 'ready' ? { status: 'temporary' } as const : prepared;
+  }
+
+  private preparePublication(input: RememberedLayoutDelta) {
+    if (this.retired || (this.loading && input.areas?.size)) return { status: 'obsolete' } as const;
     const delta = this.ownLayout(input);
-    if (!delta) return;
+    if (!delta) return { status: 'failed', warning: { section: input.areas?.size ? 'areas' : 'layout', code: 'invalid' } } as const;
+    if (delta.areas?.size && !fitsAreas(this.areas, delta.areas)) return { status: 'failed', warning: { section: 'areas', code: 'limit' } } as const;
+    return { status: 'ready', delta } as const;
+  }
+
+  publishLayout(input: RememberedLayoutDelta, temporary: boolean) {
+    const prepared = this.preparePublication(input);
+    if (prepared.status !== 'ready') return prepared;
+    const { delta } = prepared;
     if (temporary) {
       // Older independent queued edits may still finish. This geometry and any
       // derived camera/placement must never be added to their durable batch.
@@ -288,19 +326,22 @@ export class RememberedViewState {
     if (delta.camera !== undefined) this.camera = delta.camera ?? undefined;
     this.revision++;
     this.changed?.();
+    return { status: 'published' } as const;
   }
 
   snapshot(): RememberedLayout {
     const copy = new Map<string, SessionCardPosition>();
     for (const source of [this.pending, this.positions]) for (const [key, position] of source) copy.set(key, { ...position });
-    const { routes, pendingRoutes, sizes, representations, pendingRepresentations } = snapshotRememberedDelta(this.extra);
+    const { areas, ...extra } = this.extra;
+    const { routes, pendingRoutes, sizes, representations, pendingRepresentations } = snapshotRememberedDelta(extra);
     // The snapshot above only copies non-null values from the scene maps.
     return { cards: copy, ...(this.camera ? { camera: { ...this.camera } } : {}),
       ...(routes?.size ? { routes: routes as ReadonlyMap<string, RememberedRoutePreference> } : {}),
       ...(pendingRoutes?.size ? { pendingRoutes: pendingRoutes as ReadonlyMap<string, PendingRoutePreference> } : {}),
       ...(representations?.size ? { representations: representations as ReadonlyMap<string, RememberedRepresentation> } : {}),
       ...(pendingRepresentations?.size ? { pendingRepresentations: pendingRepresentations as ReadonlyMap<string, PendingRepresentation> } : {}),
-      ...(sizes?.size ? { sizes: sizes as ReadonlyMap<string, RememberedSize> } : {}) };
+      ...(sizes?.size ? { sizes: sizes as ReadonlyMap<string, RememberedSize> } : {}),
+      ...(areas.size ? { areas: new Map(areas) } : {}) };
   }
 
   async apply(expected: number, layout: RememberedLayout, check = () => true): Promise<RememberedCommit> {
@@ -312,14 +353,26 @@ export class RememberedViewState {
     const result = await writer.mergeLayoutDelta(writer.revision, delta, () => !this.retired && expected === this.revision && check());
     if (result.status === 'committed' && !this.retired) {
       this.noteDurablePlacements(delta);
+      let changed = false;
       for (const [key, value] of delta.positions ?? []) if (!this.edits.has(key)) {
-        if (this.positions.has(key)) applyRows(this.positions, new Map([[key, value]]));
-        else applyRows(this.pending, new Map([[key, value]]));
+        const target = this.positions.has(key) ? this.positions : this.pending;
+        if (sameRememberedRow(target.get(key) ?? null, value)) continue;
+        changed = true;
+        if (value === null) target.delete(key);
+        else target.set(key, value);
       }
-      if (delta.camera !== undefined && this.cameraEdit === undefined) this.camera = delta.camera ?? undefined;
-      this.applyExtra(delta, false, true);
-      if (result.coalescedHints) this.applyExtra(result.coalescedHints, false, true);
-      this.revision++;
+      if (delta.camera !== undefined && this.cameraEdit === undefined && !sameRememberedRow(this.camera ?? null, delta.camera)) {
+        this.camera = delta.camera ?? undefined;
+        changed = true;
+      }
+      // Compare the final rows to the current view. Adding an imported hint
+      // and then coalescing it away must not invalidate Undo on a no-op.
+      const { pendingRoutes, pendingRepresentations } = result.coalescedHints ?? {};
+      const finalExtras = { ...delta,
+        ...(pendingRoutes ? { pendingRoutes: new Map([...(delta.pendingRoutes ?? []), ...pendingRoutes]) } : {}),
+        ...(pendingRepresentations ? { pendingRepresentations: new Map([...(delta.pendingRepresentations ?? []), ...pendingRepresentations]) } : {}) };
+      if (this.applyExtra(finalExtras, false, true)) changed = true;
+      if (changed) this.revision++;
       this.checkpoint();
     }
     return result;
@@ -363,7 +416,7 @@ export class RememberedViewState {
   }
   setGesture(value: boolean) { this.gesture = value; this.writer?.setGestureActive(value); }
   setFrozen(value: boolean) { this.paused = value; this.writer?.setPaused(value); }
-  flush() { void this.writer?.flush(); }
+  flush(freezeOwner?: () => boolean) { void this.writer?.flush(freezeOwner); }
   retry(): boolean {
     if (!this.canRetry || this.gesture || !this.writer?.retry()) return false;
     this.changed?.();
@@ -374,11 +427,18 @@ export class RememberedViewState {
   warn(warning: RememberedWarning | RememberedHistoryWarning): void {
     const { section, code } = warning;
     const label = section === 'observations' ? 'Saved history' : section === 'layout' ? 'Saved layout' :
-      section === 'sizes' ? 'Saved card sizes' : section === 'routes' || section === 'pendingRoutes' ? 'Saved routes' :
+      section === 'areas' ? 'Saved areas' : section === 'sizes' ? 'Saved card sizes' : section === 'routes' || section === 'pendingRoutes' ? 'Saved routes' :
         section === 'representations' || section === 'pendingRepresentations' ? 'Saved connection representations' : 'Saved map storage';
+    if (warning.code === 'incomplete-history') {
+      const reason = warning.reason;
+      const key = `history:${reason}`;
+      if (this.historyWarnings.has(key)) return;
+      this.historyWarnings.set(key, warning);
+      this.changed?.();
+      return;
+    }
     const message = code === 'conflict' ? `${label} changed in another page. Reload before saving; export this layout first if needed.`
-      : code === 'incomplete-history' ? 'Some discoveries could not be retained in saved history.'
-        : `${label}: ${code === 'limit' ? 'limit reached' : code}. The live canvas remains available; you can export its layout.`;
+      : `${label}: ${code === 'limit' ? 'limit reached' : code}. The live canvas remains available; you can export its layout.`;
     const key = `${section}:${code}`;
     if (this.warnings.has(key)) return;
     this.warnings.set(key, message);
@@ -447,16 +507,21 @@ export class RememberedViewState {
   }
 
   private applyExtra(delta: RememberedLayoutDelta, edit: boolean, preserveUnacked = false) {
+    let changed = false;
     const apply = <K extends keyof ExtraRows>(table: K) => {
       const rows = (delta as ExtraPatches)[table];
       for (const [key, row] of rows ?? []) {
         if (preserveUnacked && this.extraEdits[table].has(key)) continue;
-        if (row === null) this.extra[table].delete(key);
-        else (this.extra[table] as Map<string, ExtraRows[K]>).set(key, row);
+        if (!sameRememberedRow(this.extra[table].get(key) ?? null, row)) {
+          changed = true;
+          if (row === null) this.extra[table].delete(key);
+          else (this.extra[table] as Map<string, ExtraRows[K]>).set(key, row);
+        }
         if (edit) (this.extraEdits[table] as Map<string, ExtraRows[K] | null>).set(key, row);
       }
     };
     for (const table of rememberedExtraTables) apply(table);
+    return changed;
   }
 
   private ackUnchanged(delta: RememberedDelta) {

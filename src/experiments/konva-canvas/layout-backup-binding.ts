@@ -3,21 +3,15 @@ import { createPortableLayoutControls } from './portable-layout-controls';
 import type { PortableLayoutControlHost } from './portable-layout-controls';
 
 /** Attach backup controls in a disposable root without coupling renderer or experiment markup to them. */
-export function bindLayoutBackup(controller: PortableLayoutControlHost): () => void {
-  const root = document.createElement('details');
+export function bindLayoutBackup(controller: PortableLayoutControlHost, canvas: ParentNode = document): () => void {
+  const root = document.createElement('div');
   root.dataset.topologyLayoutBackupRoot = 'true';
   root.className = 'topology-layout-backup-root';
-  const summary = document.createElement('summary');
-  summary.textContent = 'Layout backup';
-  const panel = document.createElement('div');
-  panel.className = 'topology-layout-backup-panel';
-  root.append(summary, panel);
-  const mount = document.querySelector<HTMLElement>('.view-controls') ?? document.body;
+  const group = canvas.querySelector<HTMLElement>('[data-device-map]');
+  if (group) group.hidden = false;
+  const mount = canvas.querySelector<HTMLElement>('[data-backup-slot]') ?? canvas.querySelector('.view-controls') ?? canvas;
   mount.append(root);
-  const controls = createPortableLayoutControls(panel, {
-    ...controller,
-    sourcePage: window.location.pathname
-  });
+  const controls = createPortableLayoutControls(root, controller);
   return () => {
     controls.dispose();
     root.remove();

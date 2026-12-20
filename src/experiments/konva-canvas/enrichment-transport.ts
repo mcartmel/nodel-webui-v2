@@ -20,6 +20,9 @@ export interface RemoteRoute {
 /** Null explicitly revokes a previously unambiguous advertised host. */
 export type RemoteHostEvidence = string | null;
 
+/** A validated base URL whose route key can still be quarantined by a later reply. */
+export type RemoteUiDestination = () => string | undefined;
+
 export interface RemoteLookup {
   readonly routes: readonly RemoteRoute[];
   readonly hostEvidence?: RemoteHostEvidence;
@@ -28,6 +31,8 @@ export interface RemoteLookup {
   readonly advertisedName?: string;
   /** The response cannot establish a negative result. */
   readonly limited?: boolean;
+  /** Undefined: no claim. Null: an incomplete, blocked or ambiguous claim. */
+  readonly uiDestination?: RemoteUiDestination | null;
 }
 
 export interface RemoteAdvertisement extends RemoteLookup {
@@ -144,6 +149,7 @@ interface Claims {
   name: string;
   choices: Map<string, Candidate>;
   issues: Set<PolicyIssue>;
+  uiBase?: { key: string; href: string } | null;
 }
 
 /** Partition the whole raw envelope before any route is exposed to a reader. */
@@ -180,7 +186,7 @@ function partition(value: unknown, page: URL, expectedKey?: string) {
     } else if (row.address == null || row.address === '') {
       // The logical name is still positive; there is no asserted route.
       if (row.host != null && row.host !== '') { group.issues.add('unsafe-route'); discardedRows += 1; }
-    } else if (!base || !key || !/^\/nodes\/[^/]+\/$/.test(base.pathname) ||
+    } else if (!pathName || !base || !key || !/^\/nodes\/[^/]+\/$/.test(base.pathname) ||
       (row.host != null && row.host !== '' && (typeof row.host !== 'string' || !hostMatchesRemoteNodeUrl(row.host, base.href)))) {
       if (key && base) conflicts.add(key);
       group.issues.add('unsafe-route');
@@ -194,6 +200,12 @@ function partition(value: unknown, page: URL, expectedKey?: string) {
       const old = group.choices.get(key);
       const priority = base.origin === page.origin ? 0 : base.protocol === 'https:' ? 1 : 2;
       if (!old || url < old.url) group.choices.set(key, { key, url, origin: base.origin, host: base.host, priority });
+      // Normalize equivalent escape spellings of the validated segment, not
+      // different spellings of the logical name. REST may prefer one route;
+      // navigation must not silently choose between different destinations.
+      const href = new URL(`/nodes/${encodeURIComponent(pathName)}/`, base).href;
+      if (group.uiBase === undefined) group.uiBase = { key, href };
+      else if (group.uiBase?.href !== href) group.uiBase = null;
     }
   }
   return { rows, discardedRows, groups, conflicts, overLimit: false };
@@ -237,7 +249,7 @@ export function createRemoteEnrichmentReaders(origin: string, fetcher: typeof fe
     return authorization?.ownerKey === owner.key && validOwner(owner) && !routeBlocked(authorization.routeKey);
   }
 
-  function allowGroup(ownerKey: string, group: Claims): RemoteLookup {
+  function allowGroup(ownerKey: string, group: Claims, limited: boolean): RemoteLookup {
     const choices = [...group.choices.values()].filter(({ key }) => {
       if (!routeBlocked(key)) return true;
       group.issues.add('identity-conflict');
@@ -245,12 +257,16 @@ export function createRemoteEnrichmentReaders(origin: string, fetcher: typeof fe
     });
     const hosts = new Set(choices.map(({ host }) => host));
     const host = hosts.size === 1 ? choices[0]?.host : undefined;
+    const uiBase = group.uiBase;
+    const uiDestination = limited || group.issues.has('identity-conflict') || group.issues.has('unsafe-route') || uiBase === null
+      ? null : uiBase ? () => routeBlocked(uiBase.key) ? undefined : uiBase.href : group.issues.size ? null : undefined;
     const routes = choices.sort((a, b) => a.priority - b.priority || compare(a.url, b.url)).slice(0, routeLimit).map((choice) => {
       const route = Object.freeze({ url: choice.url, origin: choice.origin });
       authority.set(route, { ownerKey, routeKey: choice.key });
       return route;
     });
     return { advertised: true, advertisedName: group.name, routes, issues: [...group.issues].sort(compare),
+      ...(uiDestination !== undefined ? { uiDestination } : {}),
       ...(hosts.size > 1 ? { hostEvidence: null } : host && host !== page.host ? { hostEvidence: host } : {}) };
   }
 
@@ -263,10 +279,10 @@ export function createRemoteEnrichmentReaders(origin: string, fetcher: typeof fe
       signal.throwIfAborted();
       const { groups, conflicts, rows, discardedRows, overLimit } = partition(value, page);
       retainConflicts(conflicts);
-      const advertisements = [...groups].sort(([a], [b]) => compare(a, b)).map(([key, group]) => ({
-        owner: ownerFromName(group.name, key), ...allowGroup(key, group)
-      }));
       const limited = overLimit ? 'rows' : discardedRows || quarantineOverflow ? 'malformed-rows' : undefined;
+      const advertisements = [...groups].sort(([a], [b]) => compare(a, b)).map(([key, group]) => ({
+        owner: ownerFromName(group.name, key), ...allowGroup(key, group, limited !== undefined)
+      }));
       return { advertisements, rows, discardedRows, ...(limited ? { limited } : {}) };
     },
     async lookup(owner, signal) {
@@ -278,8 +294,9 @@ export function createRemoteEnrichmentReaders(origin: string, fetcher: typeof fe
       retainConflicts(conflicts);
       const group = groups.get(owner.key);
       if (!overLimit && discardedRows > 0 && !group) throw new InvalidEnrichmentJson();
-      const lookup = group ? allowGroup(owner.key, group) : { advertised: false, routes: [], issues: [] };
-      return { ...lookup, ...(overLimit || discardedRows > 0 || quarantineOverflow ? { limited: true } : {}) };
+      const limited = overLimit || discardedRows > 0 || quarantineOverflow;
+      const lookup = group ? allowGroup(owner.key, group, limited) : { advertised: false, routes: [], issues: [] };
+      return { ...lookup, ...(limited ? { limited: true } : {}) };
     },
     async read(owner, route, signal) {
       if (!allows(owner, route)) throw new Error('Remote route was not authorised for this owner');

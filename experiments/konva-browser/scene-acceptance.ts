@@ -12,8 +12,9 @@ export async function showFullArtwork(page: Page): Promise<void> {
   if (!readablePortsEnabled) return;
   const view = page.getByRole('button', { name: 'View', exact: true });
   await view.click();
-  await page.locator('[data-wire-visibility-choice][value="full"]').check();
-  await page.locator('[data-node-detail-choice][value="full"]').check();
+  await page.locator('[data-wire-visibility-choice][value="all"]').check();
+  await page.locator('[data-wire-fade]').uncheck();
+  await page.locator('[data-node-detail-choice]').uncheck();
   await page.keyboard.press('Escape');
   await expect(view).toHaveAttribute('aria-expanded', 'false');
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
