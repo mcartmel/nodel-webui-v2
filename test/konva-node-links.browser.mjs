@@ -17,7 +17,7 @@ try {
   for (const remembered of [false, true]) {
     const page = await browser.newPage({ viewport: { width: 320, height: 760 },
       hasTouch: remembered, isMobile: remembered, deviceScaleFactor: remembered ? 2 : 1 });
-    const failures = [], requests = [], remoteRequests = [], popupRequests = [];
+    const failures = [], requests = [], remoteRequests = [], popupRequests = [], localPopupRequests = [];
     page.setDefaultTimeout(5000);
     page.on('pageerror', error => failures.push(error.message));
     const context = page.context();
@@ -25,6 +25,14 @@ try {
       const request = route.request(), url = new URL(request.url());
       if (url.origin === origin) {
         if (url.pathname === '/inspection-fixture') return route.fulfill({ contentType: 'text/html', body: '<title>Seed fixture</title>' });
+        if (url.pathname === '/nodes/Owner/') {
+          localPopupRequests.push(url.href);
+          return route.fulfill({ contentType: 'text/html', body: '<title>Intercepted local node UI</title>' });
+        }
+        if (url.pathname === '/nodes.html') {
+          localPopupRequests.push(url.href);
+          return route.fulfill({ contentType: 'text/html', body: '<title>Intercepted Network search</title>' });
+        }
         if (!url.pathname.includes('/REST')) return route.continue();
         requests.push(`${request.method()} ${url.pathname}`);
         if (url.pathname === '/REST') return route.fulfill({ json: { nodes: { Owner: {} } } });
@@ -34,12 +42,12 @@ try {
         if (url.pathname === '/REST/nodeURLsForNode') return route.fulfill({ json: [] });
         if (url.pathname === '/nodes/Owner/REST/remote') return route.fulfill({ json: { actions: {
           FollowLink: { node: nodeName, action: 'Receive' }, SearchFallback: { node: 'MissingNode', action: 'Receive' }
-        } } });
+        }, events: {} } });
         return route.fulfill({ json: {} });
       }
       if (url.origin === remoteOrigin) {
         remoteRequests.push(`${request.method()} ${url.pathname}`);
-        if (url.pathname === `/nodes/${nodeName}/REST/remote`) return route.fulfill({ json: {} });
+        if (url.pathname === `/nodes/${nodeName}/REST/remote`) return route.fulfill({ json: { actions: {}, events: {} } });
         if (url.pathname === `/nodes/${nodeName}/`) {
           popupRequests.push(url.href);
           return route.fulfill({ contentType: 'text/html', body: '<title>Intercepted remote node UI</title><p>Fixture only</p>' });
@@ -67,7 +75,8 @@ try {
           if (result.status !== 'committed') throw new Error(`Remembered fixture seed failed: ${result.status}`);
         }, nodeName);
       }
-      await page.goto(`${origin}/topology-canvas.html?source=local&previewMs=0&rememberedMap=${remembered ? 'on' : 'off'}`);
+      // Isolate click traffic from the independent runtime-status sweep.
+      await page.goto(`${origin}/topology-canvas.html?source=local&health=off&previewMs=0&rememberedMap=${remembered ? 'on' : 'off'}`);
       const summary = page.locator('[data-fixture-summary]');
       await expect(summary).toContainText('inventory coverage complete', { timeout: 10000 });
       await expect.poll(() => remoteRequests.length).toBe(1);
@@ -80,7 +89,26 @@ try {
         const p = card.getAbsoluteTransform().point({ x: 80, y: 42 });
         return { x: bounds.left + p.x, y: bounds.top + p.y };
       }, name).then(handle => handle.jsonValue());
-      const point = await cardPoint(nodeName);
+      const hostPoint = async name => page.waitForFunction(name => {
+        const scene = window.Konva?.stages[0];
+        const card = scene?.find('.topology-card').find(group => group.find('Text').some(text => text.text() === name));
+        const glyph = card?.find(node => node.name().startsWith('host-location-') && node.isVisible())[0];
+        if (!scene || !card || !glyph) return;
+        const bounds = glyph.getClientRect({ relativeTo: card });
+        const p = card.getAbsoluteTransform().point({ x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 });
+        const rect = scene.getContent().getBoundingClientRect();
+        return { x: rect.left + p.x, y: rect.top + p.y };
+      }, name).then(handle => handle.jsonValue());
+      const titlePoint = async name => page.waitForFunction(name => {
+        const scene = window.Konva?.stages[0];
+        const card = scene?.find('.topology-card').find(group => group.find('Text').some(text => text.text() === name));
+        const title = card?.find('Text').find(text => text.text() === name);
+        if (!scene || !card || !title) return;
+        const bounds = scene.getContent().getBoundingClientRect();
+        const p = card.getAbsoluteTransform().point({ x: title.x() + Math.min(title.getTextWidth() / 2, title.width() / 2), y: title.y() + title.height() / 2 });
+        return { x: bounds.left + p.x, y: bounds.top + p.y };
+      }, name).then(handle => handle.jsonValue());
+      let point = await cardPoint(nodeName);
       if (remembered) await page.touchscreen.tap(point.x, point.y);
       else await page.mouse.click(point.x, point.y);
       const panel = page.locator('#topology-binding-chooser');
@@ -91,6 +119,48 @@ try {
       await expect(link).toHaveAttribute('target', '_blank');
       await expect(link).toHaveAttribute('rel', 'noopener noreferrer');
       await expect(panel.locator('.canvas-binding-node-name')).toContainText(nodeName);
+      await expect.poll(() => page.evaluate(name => {
+        const card = window.Konva?.stages[0]?.find('.topology-card').find(group => group.find('Text').some(text => text.text() === name));
+        return card?.find('Text').find(text => text.text() === name)?.getAttr('navigationHref');
+      }, nodeName)).toBe(`${remoteOrigin}/nodes/${nodeName}/`);
+      const glyph = await hostPoint(nodeName);
+      await page.mouse.move(glyph.x, glyph.y);
+      await expect.poll(() => page.locator('.canvas-stage').evaluate(el => el.style.cursor)).toBe('pointer');
+      const hoverTitle = await page.locator('.canvas-stage').getAttribute('title');
+      assert.match(hoverTitle ?? '', new RegExp(`Name: ${nodeName}\\nHost:`));
+      assert.match(hoverTitle ?? '', /\n(?:Host|Status):/);
+      assert.match(hoverTitle ?? '', /\nAction: (Open|Find)/);
+      // Exercise the visible host glyph before opening the inspector overlay.
+      for (const tool of ['select', 'pan']) {
+        await page.locator(`[data-canvas-tool="${tool}"]`).click();
+        const target = await hostPoint(nodeName);
+        const popupPromise = page.waitForEvent('popup');
+        if (remembered) await page.touchscreen.tap(target.x, target.y);
+        else await page.mouse.click(target.x, target.y);
+        const popup = await popupPromise;
+        await expect(popup).toHaveTitle('Intercepted remote node UI');
+        await popup.close();
+      }
+      const popupCount = popupRequests.length;
+      await page.locator('[data-canvas-tool="pan"]').click();
+      const rightClickTarget = await hostPoint(nodeName);
+      await page.mouse.click(rightClickTarget.x, rightClickTarget.y, { button: 'right' });
+      assert.equal(popupRequests.length, popupCount, 'right-clicking a host icon in Pan must not open its destination');
+      await page.locator('[data-canvas-tool="pan"]').click();
+      const dragTarget = await hostPoint(nodeName);
+      await page.mouse.move(dragTarget.x, dragTarget.y);
+      await page.mouse.down();
+      await page.mouse.move(dragTarget.x + 32, dragTarget.y + 4, { steps: 4 });
+      await page.mouse.up();
+      assert.equal(popupRequests.length, popupCount, 'dragging from a host icon must not open its destination');
+      await page.locator('[data-canvas-tool="select"]').click();
+      const cancelTarget = await hostPoint(nodeName);
+      await page.mouse.move(cancelTarget.x, cancelTarget.y);
+      await page.mouse.down();
+      await page.evaluate(() => window.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true, pointerId: 1, pointerType: 'mouse' })));
+      await page.mouse.up();
+      assert.equal(popupRequests.length, popupCount, 'canceled host-icon presses must not open their destination');
+      point = await cardPoint(nodeName);
       const smallScreen = await panel.evaluate(el => ({ width: el.getBoundingClientRect().width,
         right: el.getBoundingClientRect().right, scroll: el.scrollWidth, client: el.clientWidth }));
       assert.ok(smallScreen.right <= 321, `Inspector must fit 320px viewport: ${JSON.stringify(smallScreen)}`);
@@ -103,7 +173,23 @@ try {
       await expect(panel.getByRole('button', { name: 'Follow Owner', exact: true })).toBeVisible();
       if (!remembered) {
         await panel.getByRole('button', { name: 'Bindings', exact: true }).click();
+        await page.setViewportSize({ width: 640, height: 760 });
         const ownerPoint = await cardPoint('Owner');
+        await page.mouse.click(ownerPoint.x, ownerPoint.y);
+        await panel.getByRole('button', { name: 'Close', exact: true }).click();
+        await expect(panel).toBeHidden();
+        const remoteGlyph = await hostPoint(nodeName);
+        await page.mouse.move(remoteGlyph.x, remoteGlyph.y);
+        await expect.poll(() => page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest('.canvas-stage') !== null, remoteGlyph)).toBe(true);
+        const hoverHit = await page.evaluate(() => {
+          const scene = window.Konva.stages[0], target = scene.getIntersection(scene.getPointerPosition());
+          const card = target?.findAncestor('.topology-card');
+          return { point: scene.getPointerPosition(), target: target?.getClassName(), card: card?.find('Text').map(text => text.text()) };
+        });
+        assert.ok(hoverHit.card?.includes(nodeName), `remote icon should hit its card: ${JSON.stringify(hoverHit)}`);
+        await expect.poll(() => page.locator('.canvas-stage').getAttribute('title')).toContain(`Name: ${nodeName}`);
+        await expect(page.locator('.canvas-stage')).toHaveAttribute('aria-label', /Owner/);
+        assert.doesNotMatch(await page.locator('.canvas-stage').getAttribute('title') ?? '', /Name: Owner/);
         await page.mouse.click(ownerPoint.x, ownerPoint.y);
         await panel.getByRole('button', { name: /Action call: Owner, SearchFallback/ }).click();
         const fallback = panel.locator('.canvas-binding-navigation[aria-label="Find MissingNode in Network"]');
@@ -137,10 +223,44 @@ try {
         await expect(popup).toHaveTitle('Intercepted remote node UI');
         await popup.close();
       }
+      // Physical Pan-tool title activation exercises the canvas gesture route
+      // itself for validated remote/local links and an unresolved Network search.
+      await panel.getByRole('button', { name: 'Close', exact: true }).click();
+      await expect(panel).toBeHidden();
+      await page.locator('[data-canvas-tool="pan"]').click();
+      const remoteTitlePoint = await titlePoint(nodeName);
+      const remoteTitlePopupPromise = page.waitForEvent('popup');
+      await page.mouse.click(remoteTitlePoint.x, remoteTitlePoint.y);
+      const remoteTitlePopup = await remoteTitlePopupPromise;
+      await expect(remoteTitlePopup).toHaveTitle('Intercepted remote node UI');
+      expect(new URL(remoteTitlePopup.url()).href).toBe(`${remoteOrigin}/nodes/${nodeName}/`);
+      await remoteTitlePopup.close();
+      if (!remembered) {
+        const localTitlePoint = await titlePoint('Owner');
+        const localTitlePopupPromise = page.waitForEvent('popup');
+        await page.mouse.click(localTitlePoint.x, localTitlePoint.y);
+        const localTitlePopup = await localTitlePopupPromise;
+        await expect(localTitlePopup).toHaveTitle('Intercepted local node UI');
+        expect(new URL(localTitlePopup.url()).href).toBe(`${origin}/nodes/Owner/`);
+        await localTitlePopup.close();
+
+        const fallbackTitlePoint = await titlePoint('MissingNode');
+        const fallbackTitlePopupPromise = page.waitForEvent('popup');
+        await page.mouse.click(fallbackTitlePoint.x, fallbackTitlePoint.y);
+        const fallbackTitlePopup = await fallbackTitlePopupPromise;
+        await expect(fallbackTitlePopup).toHaveTitle('Intercepted Network search');
+        expect(new URL(fallbackTitlePopup.url()).pathname).toBe('/nodes.html');
+        expect(new URL(fallbackTitlePopup.url()).searchParams.get('filter')).toBe('MissingNode');
+        expect(new URL(fallbackTitlePopup.url()).hash).toBe('#Network');
+        await fallbackTitlePopup.close();
+      }
       assert.deepEqual(requests, beforeNavigation, 'navigation must not cause any additional REST reads');
       assert.deepEqual(remoteRequests.filter(path => path.endsWith('/REST/remote')),
         [`GET /nodes/${nodeName}/REST/remote`], 'remote assignment REST must be mocked exactly once');
-      assert.deepEqual(popupRequests, Array(remembered ? 2 : 1).fill(`${remoteOrigin}/nodes/${nodeName}/`));
+       assert.deepEqual(popupRequests, Array(remembered ? 5 : 4).fill(`${remoteOrigin}/nodes/${nodeName}/`));
+      assert.deepEqual(localPopupRequests, remembered ? [] : [
+        `${origin}/nodes/Owner/`, `${origin}/nodes.html?filter=MissingNode`
+      ]);
       assert.deepEqual(failures, []);
       process.stdout.write(`${remembered ? 'Remembered keyboard/touch' : 'Live pointer'} node-link navigation passed (${requests.length} mocked REST requests)\n`);
     } finally { await page.close(); }

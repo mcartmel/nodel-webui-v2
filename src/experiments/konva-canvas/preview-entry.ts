@@ -15,8 +15,9 @@ if (root) {
   const listeners = { signal: lifetime.signal };
   const html = document.documentElement;
   let retained = false;
-  const visible = () => !retained && !lifetime.signal.aborted && root.isConnected && !document.hidden && url.pathname === window.location.pathname &&
-    (!localMode || navigator.onLine !== false);
+  let offline = false;
+  const visible = () => !offline && !retained && !lifetime.signal.aborted && root.isConnected && !document.hidden &&
+    url.pathname === window.location.pathname && window.navigator.onLine !== false;
 
   document.title = 'Topology';
   html.dataset.topologyRealMode = String(localMode);
@@ -27,15 +28,27 @@ if (root) {
   window.topologyStartupShell = shell;
   const session = createPreviewSession(root, shell, { url, hosted: false, visible });
 
-  const sync = () => { if (visible()) session.resume(); else session.suspend(); };
+  let running = false; // The session starts paused, even if the shell is visible.
+  const sync = () => {
+    const next = visible();
+    if (next === running) return;
+    running = next;
+    // Keep the session and its edits, even if the scan needs new inventory.
+    if (running) session.resume();
+    else session.suspend();
+  };
   document.addEventListener('visibilitychange', sync, listeners);
-  if (localMode) {
-    window.addEventListener('online', sync, listeners);
-    window.addEventListener('offline', sync, listeners);
-  }
+  window.addEventListener('online', () => { offline = false; sync(); }, listeners);
+  window.addEventListener('offline', () => {
+    // A hidden or BFCache-retained session is already suspended, but its
+    // outstanding inventory and owner capabilities still need revoking.
+    offline = true;
+    session.offline();
+    sync();
+  }, listeners);
   window.addEventListener('pagehide', event => {
     retained = true;
-    session.suspend();
+    sync();
     if (!event.persisted) {
       lifetime.abort();
       session.dispose();

@@ -7,6 +7,8 @@ import type { RememberedOwnerEvidence } from './remembered-map-evidence';
 import type { startRememberedRead } from './remembered-map-adapter';
 import type { RememberedViewState } from './remembered-view-state';
 import type { TopologyStartupShell } from './startup-shell';
+import type { LocalGraph } from './local-graph';
+import type { TopologyRefresh } from './topology-refresh';
 import { createDiscoveryPanel } from './discovery-panel';
 
 export type TopologySource = 'local' | 'synthetic';
@@ -53,6 +55,8 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
   let unbindToolbar: (() => void) | undefined;
   let unbindBackup: (() => void) | undefined;
   let discovery: (() => void) | undefined;
+  let refresh: TopologyRefresh | undefined;
+  let scene: LocalGraph | undefined;
   let renderers: typeof rendererModule | undefined;
   let toolbar: typeof toolbarModule | undefined;
   let backup: typeof backupModule | undefined;
@@ -63,6 +67,7 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
     ? createDiscoveryPanel(root, key => active() && !!canvas?.locateDiscoveryNode(key)) : undefined;
 
   function releaseResources() {
+    refresh?.dispose();
     destinations = undefined;
     details?.dispose();
     if (discoveryToggle) discoveryToggle.hidden = true;
@@ -90,8 +95,12 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
     }
   }
   const callbacks: RememberedPreviewCallbacks = {
+    startupLocals: snapshot => refresh?.startupLocals(snapshot),
+    acceptStartupOwner: key => refresh?.acceptStartupOwner(key) ?? true,
     progress(graph, batch) {
       if (!active()) return;
+      scene = graph;
+      if (batch.uiDestinations || batch.localSnapshot || batch.discoveries.length || batch.results.length) refresh?.initial(batch);
       // Attachment can replay counts without transport evidence. Keep the
       // live, revocable view for this scan rather than copying its addresses.
       if (batch.uiDestinations) {
@@ -115,6 +124,9 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
     settled(empty, liveOutcome) {
       if (!active()) return;
       settled = true;
+      // Empty discovery can settle before the live renderer chunk loads. Keep
+      // manual intent in the initial queue until patch() has a consumer.
+      if (attached) refresh?.started();
       const settleDetails = () => { if (current()) details?.settle(); };
       if (!canvas?.replayAfterLayout(settleDetails)) settleDetails();
       shell.settled({ emptyConfirmed: empty === 'confirmed', failed: empty === 'unavailable', incomplete: empty === 'incomplete', liveOutcome });
@@ -157,6 +169,7 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
     if ('scan' in preview && 'mountLive' in view.renderer) preview.attach(view.renderer);
     else if (!('scan' in preview) && 'mount' in view.renderer) preview.attach(view.renderer);
     else { fail(); return; }
+    if (settled && active()) refresh?.started();
     bindBackup();
   }
 
@@ -171,7 +184,42 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
 
       if (localMode) {
         // Queue small discovery and storage chunks first; their I/O need not wait on Konva.
-        const coordinator = import('./preview-coordinator');
+        const coordinator = Promise.all([import('./preview-coordinator'),
+          url.searchParams.get('refresh') === 'off' ? undefined : import('./topology-refresh')]).then(([api, module]) => {
+          if (module && current() && typeof win.fetch === 'function') {
+            refresh = new module.TopologyRefresh(win, storagePathname, remembered, url.searchParams.get('health') !== 'off', {
+              active,
+              accepted: result => !!scene && module.acceptedByScene(scene, result),
+              addresses: value => { destinations = value; canvas?.setNodeDestinations(value); },
+              publish(batch, isCurrent, applied) {
+                if (!scene || !view || !active()) return;
+                view.renderer.patch(batch, { graph: scene, isCurrent, applied });
+              },
+              summary(batch, members) {
+                if (!scene || !active()) return;
+                details?.update(scene, batch, members);
+                if (batch.finish) {
+                  details?.settle();
+                  // Attachment installs a renderer but does not mean a stage
+                  // was painted. Update the empty shell after outage recovery.
+                  if (members.size === 0) {
+                    const failed = batch.inventory.state === 'failed' && batch.inventory.local === 'unknown';
+                    shell.settled({
+                      emptyConfirmed: !failed && members.size === 0 && batch.inventory.local === 'known' && batch.inventory.state === 'complete',
+                      failed,
+                      incomplete: !failed && (batch.inventory.local !== 'known' || batch.inventory.state !== 'complete' || batch.counts.unsuccessful > 0 || batch.counts.partial > 0 || batch.counts.pending > 0)
+                    });
+                  }
+                }
+                const label = root.querySelector('[data-topology-short-summary]');
+                if (label && batch.inventory.state !== 'failed' && batch.inventory.local !== 'unknown') {
+                  label.textContent = `${members.size} ${members.size === 1 ? 'node' : 'nodes'}`;
+                }
+              }
+            });
+          }
+          return api;
+        });
         const limiter = import('./enrichment-limiter');
         if (remembered) {
           const adapter = import('./remembered-map-adapter').then(module => {
@@ -182,6 +230,7 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
               discovery = () => {
                 const viewState = state = new storage.RememberedViewState();
                 preview = api.startRememberedLocalPreview(shell, callbacks, {
+                  ...(refresh ? { addresses: refresh.addressSession } : {}),
                   limiter: budget.getPageEnrichmentLimiter(win), readCache: signal => viewState.read(signal, initialRead?.adapter),
                   accepted(_graph, batch) {
                     if (!active() || transferred) return;
@@ -203,7 +252,8 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
               const liveCallbacks: PreviewCallbacks = { ...callbacks, painted: () => callbacks.painted('live'),
                 settled: empty => callbacks.settled(empty, empty === 'confirmed' ? 'confirmed-empty' : empty === 'unavailable' ? 'unavailable'
                   : empty === 'incomplete' ? 'incomplete' : 'settled') };
-              preview = api.startLocalPreview(shell, liveCallbacks, { limiter: budget.getPageEnrichmentLimiter(win) });
+              preview = api.startLocalPreview(shell, liveCallbacks, { limiter: budget.getPageEnrichmentLimiter(win),
+                ...(refresh ? { addresses: refresh.addressSession } : {}) });
             };
             advance();
           }).catch(fail);
@@ -214,13 +264,18 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
       void import('./canvas-toolbar').then(module => { toolbar = module; advance(); }).catch(fail);
     }
 
-    if (!preview && discovery) discovery();
+    if (!preview && discovery) {
+      // Discovery can expose the panel before Konva is available.
+      if (refresh) details?.bindDiagnostics(refresh, (key, sample) => !!canvas?.inspectFault(key, sample));
+      discovery();
+    }
     if (toolbar && !unbindToolbar) unbindToolbar = toolbar.bindCanvasToolbar(root);
     // Toolbar binding can change the toolbar's intrinsic layout. Let that
     // synchronous DOM setup finish before the renderer measures its first
     // drawable viewport and chooses the initial camera fit.
     if (!canvas && renderers && toolbar && (!localMode || preview)) {
       canvas = renderers.createCanvasRenderer(root, { localMode, hosted });
+      if (refresh) canvas.bindDiagnostics(refresh);
       if (destinations) canvas.setNodeDestinations(destinations);
       if (!localMode) {
         if (!canvas.mountSynthetic(current)) fail();
@@ -231,7 +286,8 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
     if (canvas && preview && !creatingView) {
       creatingView = true;
       if ('scan' in preview && state) {
-        view = canvas.createRememberedLocalRenderer(shell, state, preview.scan, () => {
+        refresh?.track(preview.scan);
+        view = canvas.createRememberedLocalRenderer(shell, state, refresh?.scan ?? preview.scan, () => {
           transferred = true;
           const received = [...ownerEvidence.values()];
           ownerEvidence.clear();
@@ -251,12 +307,18 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
 
   return {
     get settled() { return settled && !state?.loading; },
+    offline() {
+      // A not-yet-mounted model is discarded with its interrupted pass. Do
+      // not replay its staged owner evidence into the next live handoff.
+      if (preview?.offline()) ownerEvidence.clear();
+    },
     resume() {
       if (!paused || !current() || !options.visible()) return;
       paused = false;
       shell.resume();
       canvas?.resume();
       preview?.resume();
+      refresh?.resume();
       try { advance(); } catch { fail(); }
     },
     suspend() {
@@ -264,6 +326,7 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
       paused = true;
       visibilityEpoch += 1;
       details?.close();
+      refresh?.suspend();
       canvas?.suspend();
       preview?.freeze();
       shell.suspend();

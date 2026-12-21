@@ -4,6 +4,7 @@ import { BINDINGS_PER_PAGE, BindingChooser, bindingChoices, bindingIdentity, cur
 import { CardFootprint, createCardFootprint } from '../src/experiments/konva-canvas/card-footprint';
 import { NODE_WIDTH, portPoint, type FixtureEdge, type FixtureNode, type FixturePort } from '../src/experiments/konva-canvas/fixture';
 import { bindCanvasHints } from '../src/experiments/konva-canvas/canvas-controls';
+import type { AddressDiagnostics, OwnerDiagnostics, TopologyDiagnostics, WiringSample } from '../src/experiments/konva-canvas/topology-diagnostics';
 
 function card(id: string, ports: FixturePort[]): FixtureNode {
   return { id, name: id, x: 0, y: 0, width: NODE_WIDTH, ports, footprint: createCardFootprint(ports, true, 650) };
@@ -97,6 +98,193 @@ function inspector(fixture = scene(), options: Partial<ChooserActions> = {}) {
 afterEach(() => document.body.replaceChildren());
 
 describe('Konva overflow binding chooser', () => {
+  it('shows expandable text-only address evidence and distinguishes host response from readable bindings', () => {
+    const fixture = scene();
+    const address: AddressDiagnostics = {
+      state: 'selected', reason: 'only-complete', selected: 'https://node.example:7443/nodes/Subscriber', checkedAt: Date.now() - 5_000,
+      alternatives: [
+        { address: 'https://node.example:7443/nodes/Subscriber', host: 'reachable', source: 'probe', configuration: 'complete' },
+        { address: 'https://alt.example/nodes/Subscriber', host: 'reachable', source: 'probe', configuration: 'unreadable' },
+        { address: 'https://quiet.example/nodes/Subscriber', host: 'unreachable', source: 'probe', configuration: 'unattempted' }
+      ]
+    };
+    const owner: OwnerDiagnostics = { name: 'Subscriber', address, eligible: 0, samples: [] };
+    const diagnostics: TopologyDiagnostics = { owners: new Map([['Subscriber', owner]]), background: false, scanning: false,
+      lastInventory: undefined, lastPass: undefined, complete: true, refresh: vi.fn(), inspect: vi.fn(), setBackground: vi.fn(), subscribe: () => () => undefined };
+    const { ui, host, subscriber } = inspector(fixture, { diagnostics: () => diagnostics });
+    ui.inspect({ nodeId: subscriber.id }, true);
+    control(host, 'Node menu').click();
+    const collapse = host.querySelector<HTMLElement>('nodel-collapse.canvas-binding-address')!;
+    expect(collapse.hidden).toBe(false);
+    expect(collapse.getAttribute('label')).toBe('Address diagnostics');
+    collapse.querySelector<HTMLElement>('summary')?.click();
+    expect(collapse.querySelector('details')?.open).toBe(true);
+    expect(collapse.textContent).toContain('Bindings readable');
+    expect(collapse.textContent).toContain('host responded · configuration unreadable');
+    expect(collapse.textContent).toContain('host check unsuccessful · not checked');
+    expect(collapse.textContent).not.toContain('host did not respond');
+    expect(collapse.textContent).toContain('Cross-origin topology reads require readable, redirect-safe responses');
+    expect(collapse.querySelector('a')).toBeNull();
+    expect(collapse.querySelector('script')).toBeNull();
+    expect(collapse.textContent).not.toContain('CORS failure');
+    ui.destroy();
+  });
+
+  it('shows owner retry/presence status and refreshes diagnostics in place without disturbing focus or inspection', () => {
+    const fixture = scene();
+    const refresh = vi.fn();
+    const owner: OwnerDiagnostics = { name: 'Subscriber', presence: 'lost', lastConfirmedAt: Date.now() - 120_000,
+      lastAttempt: Date.now() - 10_000, lastRead: Date.now() - 10_000, unavailable: true, eligible: 1, samples: [] };
+    const diagnostics: TopologyDiagnostics = { owners: new Map([['Subscriber', owner]]), background: true, scanning: false,
+      lastInventory: undefined, lastPass: undefined, complete: true, refresh, inspect: vi.fn(), setBackground: vi.fn(), subscribe: () => () => undefined };
+    let sample: WiringSample | undefined;
+    const { ui, host, subscriber, inspectionChanged } = inspector(fixture, {
+      diagnostics: () => diagnostics, sample: () => sample
+    });
+    ui.inspect({ nodeId: subscriber.id }, true);
+    const row = host.querySelector<HTMLButtonElement>('[data-binding-id="listen-0"]')!;
+    row.focus();
+    ui.refreshDiagnostics(new Set(['Subscriber']));
+    expect(document.activeElement).toBe(row);
+    expect(host.querySelector('[data-binding-id="listen-0"]')).toBe(row);
+    expect(inspectionChanged).toHaveBeenCalledTimes(1);
+
+    control(host, 'Node menu').click();
+    expect(host.textContent).toContain('No longer discovered');
+    expect(host.textContent).toContain('Inspection unavailable · Last attempt');
+    control(host, 'Refresh bindings').click();
+    expect(refresh).toHaveBeenCalledExactlyOnceWith('Subscriber');
+
+    sample = { kind: 'event', alias: 'Alias 0', targetKey: 'Publisher', endpoint: 'InnerEvent', state: 'MissingEventPoint',
+      reason: 'Missing event endpoint', fault: true, checkedAt: Date.now() - 5_000 };
+    ui.refreshDiagnostics(new Set(['Subscriber']));
+    expect(row.getAttribute('data-fault')).toBe('true');
+    expect(row.getAttribute('aria-description')).toContain('Missing event endpoint');
+    row.click();
+    expect(host.querySelector('.canvas-binding-wiring-status')?.textContent).toContain('Binding fault: Missing event endpoint.');
+    expect(host.querySelector('.canvas-binding-wiring-status')?.textContent).toContain('Sample checked 5s ago.');
+    expect(host.querySelector('.canvas-binding-wiring-status')?.textContent).toContain('not action execution or event delivery');
+    expect(host.querySelector('.canvas-binding-wiring-status')?.getAttribute('role')).toBe('status');
+    control(host, 'Recheck binding').click();
+    expect(refresh).toHaveBeenLastCalledWith('Subscriber');
+
+    sample = { ...sample, state: 'Wired', reason: '', fault: false };
+    const focus = document.activeElement;
+    ui.refreshDiagnostics(new Set(['Subscriber']));
+    expect(document.activeElement).toBe(focus);
+    expect(host.querySelector('.canvas-binding-wiring-status')?.textContent).toContain('Last reported runtime state: Wired.');
+    expect(host.querySelector('.canvas-binding-wiring-status')?.getAttribute('data-fault')).toBe('false');
+    expect(inspectionChanged).toHaveBeenCalledTimes(2); // The explicit row selection only.
+    ui.destroy();
+  });
+
+  it('shows the full host beside the inspected identity and keeps the host details touch-readable', async () => {
+    const fixture = scene();
+    const image = document.createElement('img');
+    image.src = 'data:image/svg+xml,test-host';
+    const loadHostImage = vi.fn(async () => image);
+    const host = document.createElement('div');
+    document.body.append(host);
+    const ui = new BindingChooser(host, {
+      read: () => ({ name: fixture.publisher.name, iconHost: 'nodel.example:7443', hostDescription: 'Advertised host: nodel.example:7443.',
+        choices: [], overflowBySide: { left: 0, right: 0 }, canExpand: false, canCompact: false }),
+      select: () => true, isTraced: () => false, restoreFocus: () => undefined, resize: () => '', loadHostImage
+    });
+    ui.inspect({ nodeId: fixture.publisher.id });
+    const icon = host.querySelector<HTMLImageElement>('.canvas-binding-host-image')!;
+    const detail = host.querySelector<HTMLElement>('.canvas-binding-host-detail')!;
+    expect(loadHostImage).toHaveBeenCalledWith('nodel.example:7443');
+    expect(icon.hidden).toBe(true);
+    expect(icon.hasAttribute('src')).toBe(false);
+    expect(detail.textContent).toContain('Advertised host: nodel.example:7443.');
+    expect(detail.textContent).toContain('Host: nodel.example:7443.');
+    expect(detail.hidden).toBe(false);
+    await Promise.resolve();
+    expect(icon.hidden).toBe(false);
+    expect(icon.title).toBe('Host nodel.example:7443');
+    ui.destroy();
+  });
+
+  it('ignores out-of-order host image decodes and permits retry after a failed decode', async () => {
+    const fixture = scene();
+    const pending: Array<{ host: string; resolve: (image: HTMLImageElement) => void; reject: (reason: Error) => void }> = [];
+    let iconHost = 'first.example';
+    const host = document.createElement('div');
+    document.body.append(host);
+    const ui = new BindingChooser(host, {
+      read: () => ({ name: fixture.publisher.name, iconHost, choices: [], overflowBySide: { left: 0, right: 0 }, canExpand: false, canCompact: false }),
+      loadHostImage: hostName => new Promise((resolve, reject) => pending.push({ host: hostName, resolve, reject })),
+      select: () => true, isTraced: () => false, restoreFocus: () => undefined, resize: () => ''
+    });
+    ui.inspect({ nodeId: fixture.publisher.id });
+    iconHost = 'second.example';
+    ui.refresh();
+    const icon = host.querySelector<HTMLImageElement>('.canvas-binding-host-image')!;
+    expect(icon.hidden).toBe(true);
+    expect(pending.map(item => item.host)).toEqual(['first.example', 'second.example']);
+    const second = document.createElement('img');
+    second.src = 'data:image/svg+xml,second';
+    pending[1]!.resolve(second);
+    await Promise.resolve();
+    expect(icon.hidden).toBe(false);
+    expect(icon.src).toContain('second');
+    const first = document.createElement('img');
+    first.src = 'data:image/svg+xml,first';
+    pending[0]!.resolve(first);
+    await Promise.resolve();
+    expect(icon.src).toContain('second');
+
+    iconHost = 'retry.example';
+    ui.refresh();
+    expect(icon.hidden).toBe(true);
+    expect(icon.hasAttribute('src')).toBe(false);
+    pending[2]!.reject(new Error('decode failed'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(icon.hidden).toBe(true);
+    ui.refresh();
+    expect(pending.map(item => item.host)).toEqual(['first.example', 'second.example', 'retry.example', 'retry.example']);
+    expect(icon.hidden).toBe(true);
+    ui.destroy();
+  });
+
+  it('clears the host on close and ignores earlier decodes even after reopening the same host', async () => {
+    const pending: Array<(image: HTMLImageElement) => void> = [];
+    const { ui, host, publisher } = inspector(scene(), {
+      read: () => ({ name: 'Publisher', iconHost: 'peer.example', choices: [], overflowBySide: { left: 0, right: 0 }, canExpand: false, canCompact: false }),
+      loadHostImage: () => new Promise(resolve => pending.push(resolve))
+    });
+    const context = { nodeId: publisher.id };
+    const icon = host.querySelector<HTMLImageElement>('.canvas-binding-host-image')!;
+    const image = document.createElement('img');
+    image.src = 'data:image/svg+xml,peer';
+    ui.inspect(context);
+    ui.close();
+    pending[0]!(image);
+    await Promise.resolve();
+    expect(icon.hidden).toBe(true);
+    expect(icon.hasAttribute('src')).toBe(false);
+    expect(icon.dataset.host).toBeUndefined();
+
+    ui.inspect(context);
+    ui.close();
+    ui.inspect(context);
+    expect(pending).toHaveLength(3);
+    pending[1]!(image);
+    await Promise.resolve();
+    expect(icon.hidden).toBe(true);
+    expect(icon.hasAttribute('src')).toBe(false);
+    pending[2]!(image);
+    await Promise.resolve();
+    expect(icon.hidden).toBe(false);
+    expect(icon.src).toBe(image.src);
+    ui.close();
+    expect(icon.hidden).toBe(true);
+    expect(icon.hasAttribute('src')).toBe(false);
+    expect(icon.dataset.host).toBeUndefined();
+    ui.destroy();
+  });
+
   it('keeps inspector actions while dropping route representation controls', () => {
     const { publisher, edges, nodes } = scene();
     const host = document.createElement('div');

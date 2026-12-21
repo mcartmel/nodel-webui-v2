@@ -5,7 +5,7 @@ import type { Stage } from 'konva/lib/Stage.js';
 export type KonvaWindow = typeof globalThis.window & { Konva?: { stages: Stage[] } };
 
 export const readablePortsEnabled = process.env.VITE_KONVA_READABLE !== '0';
-export const sceneCanvasCount = 3; // wires, trace ink, cards
+export const sceneCanvasCount = 4; // wires, trace ink, cards and host/area overlays
 
 /** Only opt in for assertions about legacy artwork, not ordinary interaction. */
 export async function showFullArtwork(page: Page): Promise<void> {

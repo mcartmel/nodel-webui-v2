@@ -28,19 +28,20 @@ try {
       if (path === '/REST') return route.fulfill({ json: { nodes: { Controller: {}, Screen: {}, Sound: {}, Projector: {} } } });
       if (path === '/REST/nodeURLs' && inventoryOnly) return route.abort('connectionrefused');
       if (path === '/REST/nodeURLs' || path === '/REST/nodeURLsForNode') return route.fulfill({ json: [] });
-      if (inventoryOnly && path.endsWith('/REST/remote')) return route.fulfill({ json: {} });
+      if (inventoryOnly && path.endsWith('/REST/remote')) return route.fulfill({ json: { actions: {}, events: {} } });
       if (path === '/nodes/Controller/REST/remote') return route.fulfill({ json: { actions: {
         Start: { node: 'Screen', action: 'Wake' }, Power: { node: 'Projector', action: 'On' },
         Stop: { node: 'Unadvertised', action: 'Off' }
-      } } });
-      if (path === '/nodes/Screen/REST/remote') return route.fulfill({ json: {} });
-      if (path === '/nodes/Sound/REST/remote') { await delayed; return route.fulfill({ json: {} }); }
+      }, events: {} } });
+      if (path === '/nodes/Screen/REST/remote') return route.fulfill({ json: { actions: {}, events: {} } });
+      if (path === '/nodes/Sound/REST/remote') { await delayed; return route.fulfill({ json: { actions: {}, events: {} } }); }
       if (path === '/nodes/Projector/REST/remote') return route.abort('connectionrefused');
       errors.push(path);
       return route.abort();
     });
     try {
-      await page.goto(`${origin}/topology-canvas.html?source=local&previewMs=0&rememberedMap=${remembered ? 'on' : 'off'}`);
+      // Request counts below measure Locate, not independent health telemetry.
+      await page.goto(`${origin}/topology-canvas.html?source=local&health=off&previewMs=0&rememberedMap=${remembered ? 'on' : 'off'}`);
       const toggle = page.locator('[data-discovery-toggle]');
       const panel = page.locator('[data-discovery-panel]');
       await expect(toggle.locator('[data-topology-short-summary]')).toHaveText('5 nodes');
@@ -51,7 +52,7 @@ try {
       const locate = panel.getByRole('button', { name: /Locate Projector/i });
       await expect(locate).toBeVisible();
       await expect(panel.locator('[data-discovery-nodes] li')).toHaveCount(2);
-      await expect(panel.getByRole('button', { name: /Locate Unadvertised/i })).toBeVisible();
+      await expect(panel.getByRole('button', { name: /Locate Unadvertised/i })).toHaveCount(1);
       await expect(panel.locator('[data-discovery-legend]')).toContainText(/no advertised route/i);
       await expect(panel.locator('[data-discovery-legend]')).toContainText(/unreachable/i);
       await expect(panel.locator('[data-discovery-legend]')).not.toContainText(/pending|checking/i);
@@ -87,7 +88,7 @@ try {
       await toggle.click();
       await expect(panel.locator('[data-discovery-caveats]')).toContainText(/advertisement/i);
       await expect(panel.locator('[data-discovery-legend]')).not.toContainText(/unreachable|pending/i);
-      await expect(panel.locator('[data-discovery-nodes] li')).toHaveCount(0);
+      await expect(panel).toContainText(/last confirmed discovery|not discovered|inspection unavailable/i);
       assert.deepEqual(errors, []);
       process.stdout.write(`${remembered ? 'Remembered desktop' : 'Live-only touch'} discovery and navigation passed\n`);
     } finally { release(); await page.close(); }

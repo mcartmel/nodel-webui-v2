@@ -1,8 +1,10 @@
 import { cardHeight, type FixtureNode } from './fixture';
 import { placeEnrichedPeer } from './enrichment-placement';
-import { applyRemoteDiscovery, applyRemoteEnrichmentResult, type LocalGraph } from './local-graph';
+import { applyRemoteDiscovery, applyRemoteEnrichmentResult, localGraphExactAssignment, type LocalGraph, type LocalGraphConnection, type LocalGraphMutation, type LocalGraphNode } from './local-graph';
 import type { LocalSnapshot } from './local-snapshot';
 import { mergePreviewLocalInventory } from './preview-coordinator';
+import { reconcileOwner } from './owner-reconciliation';
+import { applyRefreshDiscovery, isOwnerRefreshObservation, lastKnownAt, mergeRefreshLocalInventory, noteLocalObservation, noteNodeObservation, noteRefreshedOwner, retireRemoteOwners } from './remembered-projection';
 import { compareLocalPorts, disconnectedInventoryAnchor, placeDisconnectedInventoryCard, placeLocalGraph } from './local-placement';
 import {
   localCardId, localWireId, localTopologyProgressSummary, projectLocalCard, projectLocalCardStatus, projectLocalPort, projectLocalWire,
@@ -10,7 +12,7 @@ import {
 } from './local-projection';
 import type { RemoteEnrichmentBatch, RemoteEnrichmentFailure, RemoteEnrichmentResult, RemoteDiscovery } from './remote-enrichment';
 
-export type LocalCardPatch = Pick<ProjectedLocalNode, 'id' | 'name' | 'displayStatus' | 'displayQualifier' | 'statusKind' | 'hostKind' | 'origin' | 'hostDescription' | 'tooltip'> & { localPathName?: ProjectedLocalNode['localPathName']; ports?: ProjectedLocalNode['ports'] };
+export type LocalCardPatch = Pick<ProjectedLocalNode, 'id' | 'name' | 'displayStatus' | 'displayQualifier' | 'statusKind' | 'hostKind' | 'iconHost' | 'origin' | 'hostDescription' | 'tooltip'> & { localPathName?: ProjectedLocalNode['localPathName']; ports?: ProjectedLocalNode['ports']; lastSeenAt?: number | undefined };
 
 export interface LocalEnrichmentProjectionOptions {
   /** IDs mounted in the initial scene; omitted means the whole initial projection. */
@@ -51,6 +53,24 @@ interface LiveLocalScene {
   addWire(wire: ProjectedLocalEdge): void;
 }
 
+interface RefreshLocalScene extends LiveLocalScene {
+  removeWire(id: string): void;
+  patchWire(wire: ProjectedLocalEdge): void;
+}
+
+/** An originally empty scan has no scene owner yet. Populate the accepted
+ * graph before that renderer's first mount so initial framing sees real cards. */
+export function applyUnmountedRefresh(graph: LocalGraph, batch: RemoteEnrichmentBatch<LocalGraph>): void {
+  const at = Date.now();
+  if (batch.localSnapshot) mergeRefreshLocalInventory(graph, batch.localSnapshot, at);
+  for (const discovery of batch.discoveries) applyRefreshDiscovery(graph, discovery, at);
+  if (batch.retiredKeys?.size) retireRemoteOwners(graph, batch.retiredKeys, at);
+  for (const result of batch.results) if (!batch.retiredKeys?.has(result.owner.key) && isOwnerRefreshObservation(graph, result)) {
+    reconcileOwner(graph, result);
+    noteRefreshedOwner(graph, result, at);
+  }
+}
+
 const failures: Record<RemoteEnrichmentFailure, [card: string, count: string]> = {
   'lookup-timeout': ['Lookup failed', 'lookup failed'],
   'lookup-transport': ['Lookup failed', 'lookup failed'],
@@ -69,8 +89,10 @@ const failures: Record<RemoteEnrichmentFailure, [card: string, count: string]> =
 export class LocalEnrichmentProjection {
   private readonly portIds: Map<string, string>;
   private readonly portsByNode = new Map<string, Set<string>>();
+  private readonly portOwners = new Map<string, string>();
   private readonly knownConnections: Set<string>;
   private readonly waitingConnections = new Map<string, Set<string>>();
+  private readonly waitingOwners = new Map<string, Set<string>>();
   private readonly displayOverrides = new Map<string, string>();
   private readonly displayedNodeIds = new Set<string>();
   private readonly deferredNodeIds = new Set<string>();
@@ -83,6 +105,8 @@ export class LocalEnrichmentProjection {
   private disconnectedAnchor?: { x: number; y: number };
 
   constructor(private readonly graph: LocalGraph, initial: LocalGraphProjection, options: LocalEnrichmentProjectionOptions = {}) {
+    const at = Date.now();
+    for (const node of graph.nodes.values()) if (lastKnownAt(node) === undefined) noteNodeObservation(node, at);
     this.portIds = new Map(initial.socketIds);
     const mountedWires = new Set(initial.edges.map(edge => edge.id));
     this.knownConnections = new Set([...graph.connections.keys()].filter(id => mountedWires.has(localWireId(id))));
@@ -117,7 +141,7 @@ export class LocalEnrichmentProjection {
       this.deferredNodeIds.delete(id);
       const node = this.graph.nodes.get(id);
       if (!node || this.displayedNodeIds.has(id)) continue;
-      this.mountCard(projectLocalCard(node, this.projectPorts(id), { x: 0, y: 0 }, this.currentViewportHeight()), scene);
+      this.mountCard(this.projectCard(node), scene);
       this.mountWaitingConnections(id, scene);
     }
     return this.revealQueue.size > 0;
@@ -261,25 +285,37 @@ export class LocalEnrichmentProjection {
   private deferConnection(id: string): void {
     const connection = this.graph.connections.get(id);
     if (!connection) return;
+    const owners = new Set<string>();
     for (const port of [connection.fromPortId, connection.toPortId]) {
       const node = this.graph.ports.get(port)?.nodeId;
       if (!node) continue;
+      owners.add(node);
       let waiting = this.waitingConnections.get(node);
       if (!waiting) this.waitingConnections.set(node, waiting = new Set());
       waiting.add(id);
     }
+    if (owners.size) this.waitingOwners.set(id, owners);
+  }
+
+  private forgetWaitingConnection(id: string): void {
+    for (const nodeId of this.waitingOwners.get(id) ?? []) {
+      const waiting = this.waitingConnections.get(nodeId);
+      waiting?.delete(id);
+      if (!waiting?.size) this.waitingConnections.delete(nodeId);
+    }
+    this.waitingOwners.delete(id);
   }
 
   private mountWaitingConnections(id: string, scene: LiveLocalScene, dirty?: Set<string>): void {
     const waiting = this.waitingConnections.get(id);
     if (!waiting) return;
     for (const key of waiting) {
-      if (this.knownConnections.has(key)) { waiting.delete(key); continue; }
+      if (this.knownConnections.has(key)) { this.forgetWaitingConnection(key); continue; }
       const connection = this.graph.connections.get(key);
       if (!connection || !this.portIds.has(connection.fromPortId) || !this.portIds.has(connection.toPortId)) continue;
-      const wire = projectLocalWire(this.graph, connection, this.portIds);
+      const wire = this.projectWire(connection);
       if (!scene.nodes.has(wire.from.nodeId) || !scene.nodes.has(wire.to.nodeId)) continue;
-      waiting.delete(key);
+      this.forgetWaitingConnection(key);
       this.knownConnections.add(key); scene.addWire(wire);
       if (dirty) dirty.add(wire.id);
     }
@@ -304,20 +340,47 @@ export class LocalEnrichmentProjection {
     const ports = this.portsByNode.get(nodeId) ?? new Set<string>();
     ports.add(id);
     this.portsByNode.set(nodeId, ports);
+    this.portOwners.set(id, nodeId);
+  }
+
+  private projectWire(connection: LocalGraphConnection): ProjectedLocalEdge {
+    const wire = projectLocalWire(this.graph, connection, this.portIds);
+    const exact = localGraphExactAssignment(connection);
+    if (wire.rememberedAssignment && exact) wire.rememberedAssignment = { ...wire.rememberedAssignment, endpoint: exact.endpoint };
+    if (connection.historical) wire.historical = true;
+    return wire;
+  }
+
+  private cardStatus(node: LocalGraphNode): ReturnType<typeof projectLocalCardStatus> & Pick<FixtureNode, 'lastSeenAt'> {
+    const { iconHost, ...status } = projectLocalCardStatus(node);
+    const lastSeenAt = lastKnownAt(node);
+    if (lastSeenAt !== undefined) return { ...status, lastSeenAt, displayStatus: 'Unconfirmed / last seen',
+      displayQualifier: 'Unconfirmed / last seen', hostKind: 'unknown', hostDescription: 'Last-known node; current host is unconfirmed.',
+      tooltip: 'Last-known node; current host and bindings are unconfirmed.' };
+    return { ...status, displayStatus: this.displayOverrides.get(node.id) ?? status.displayStatus,
+      ...(iconHost === undefined ? {} : { iconHost }) };
+  }
+
+  private projectCard(node: LocalGraphNode): ProjectedLocalNode {
+    const { iconHost: _iconHost, ...card } = projectLocalCard(node, this.projectPorts(node.id), { x: 0, y: 0 }, this.currentViewportHeight());
+    return { ...card, ...this.cardStatus(node) };
   }
 
   /** Publish inventory evidence independently from binding results. */
-  applyDiscoveries(discoveries: readonly RemoteDiscovery[], scene: LiveLocalScene): void {
+  applyDiscoveries(discoveries: readonly RemoteDiscovery[], scene: LiveLocalScene, refresh = false): void {
     const inserted: ProjectedLocalNode[] = [];
+    const at = Date.now();
     for (const discovery of discoveries) {
-      const mutation = applyRemoteDiscovery(this.graph, discovery);
-      if (!mutation.nodeIds.length) continue;
+      const changed = refresh ? applyRefreshDiscovery(this.graph, discovery, at) : applyRemoteDiscovery(this.graph, discovery).nodeIds;
       const node = this.graph.nodes.get(discovery.owner.id);
       if (!node) continue;
+      if (!refresh && changed.length && discovery.lookupState === 'found') noteNodeObservation(node, at);
+      if (!changed.length) continue;
       const cardId = localCardId(node.id);
-      const status = projectLocalCardStatus(node);
+      const status = this.cardStatus(node);
       if (scene.nodes.has(cardId)) {
-        scene.patchCard({ id: cardId, name: node.name, origin: node.origin, localPathName: node.localPathName, ...status });
+        scene.patchCard({ id: cardId, name: node.name, origin: node.origin, localPathName: node.localPathName, ...status,
+          ...(refresh ? { lastSeenAt: status.lastSeenAt } : {}) });
       } else {
         const terminal = node.origin === 'local' || node.inspectionState === 'read' || node.inspectionState === 'partial' ||
           node.inspectionState === 'failed' || node.inspectionState === 'cutoff' ||
@@ -325,7 +388,7 @@ export class LocalEnrichmentProjection {
           [...this.graph.connections.values()].some((wire) => this.graph.ports.get(wire.fromPortId)?.nodeId === node.id || this.graph.ports.get(wire.toPortId)?.nodeId === node.id);
         if (this.showAll) this.revealQueue.add(node.id);
         else if (this.deferredNodeIds.has(node.id) || (this.graph.nodes.size > 40 && !terminal)) this.deferredNodeIds.add(node.id);
-          else inserted.push(projectLocalCard(node, this.projectPorts(node.id), { x: 0, y: 0 }, this.currentViewportHeight()));
+        else inserted.push(this.projectCard(node));
       }
     }
     if (!inserted.length) return;
@@ -344,6 +407,8 @@ export class LocalEnrichmentProjection {
   applyLocalInventory(snapshot: LocalSnapshot, scene: LiveLocalScene): Set<string> {
     const previousConnections = new Set(this.graph.connections.keys());
     const changedNodes = mergePreviewLocalInventory(this.graph, snapshot);
+    const at = Date.now();
+    for (const node of changedNodes) noteLocalObservation(node, at);
     if (!changedNodes.length) return new Set();
     const changedIds = new Set(changedNodes.map(({ id }) => id));
     for (const port of this.graph.ports.values()) if (changedIds.has(port.nodeId)) this.indexPort(port.nodeId, port.id);
@@ -393,6 +458,21 @@ export class LocalEnrichmentProjection {
     return dirtyWires;
   }
 
+  applyRefreshLocalInventory(snapshot: LocalSnapshot, scene: RefreshLocalScene): Set<string> {
+    const { changed, historicalWires } = mergeRefreshLocalInventory(this.graph, snapshot, Date.now());
+    for (const node of changed) this.displayOverrides.delete(node.id);
+    return this.publishResult({ nodeIds: changed.map(({ id }) => id),
+      portIds: [], connectionIds: historicalWires, geometryChanged: false }, scene, undefined, undefined, scene);
+  }
+
+  retireRemoteOwners(keys: ReadonlySet<string>, scene: RefreshLocalScene): void {
+    const { missing, historicalWires } = retireRemoteOwners(this.graph, keys, Date.now());
+    for (const node of missing) this.displayOverrides.delete(node.id);
+    this.publishResult({ nodeIds: missing.filter(({ id }) => scene.nodes.has(localCardId(id))).map(({ id }) => id), portIds: [],
+      connectionIds: historicalWires.filter(id => this.knownConnections.has(id)), geometryChanged: false },
+      scene, undefined, undefined, scene);
+  }
+
   apply(result: RemoteEnrichmentResult<LocalGraph>, scene: LiveLocalScene): Set<string> {
     const { graph } = this;
     const ownerId = result.owner.id;
@@ -415,24 +495,46 @@ export class LocalEnrichmentProjection {
       else if (result.outcome === 'partial') owner.displayFailure = 'Bindings partially loaded';
       if (result.outcome === 'partial') this.displayOverrides.set(ownerId, 'Bindings partially loaded');
     }
+    return this.publishResult(delta, scene, ownerId);
+  }
 
-    const rowsChanged = new Set<string>();
+  applyRefresh(result: RemoteEnrichmentResult<LocalGraph>, scene: RefreshLocalScene): Set<string> {
+    if (!isOwnerRefreshObservation(this.graph, result)) return new Set();
+    const mutation = reconcileOwner(this.graph, result);
+    const delta = noteRefreshedOwner(this.graph, result, Date.now()) && !mutation.nodeIds.includes(result.owner.id)
+      ? { ...mutation, nodeIds: [...mutation.nodeIds, result.owner.id] } : mutation;
+    this.displayOverrides.delete(result.owner.id);
+    for (const id of delta.removedConnectionIds) {
+      this.forgetWaitingConnection(id);
+      if (this.knownConnections.delete(id)) scene.removeWire(localWireId(id));
+    }
+    const removedFrom = new Set<string>();
+    for (const id of delta.removedPortIds) {
+      const owner = this.portOwners.get(id);
+      if (owner !== undefined) {
+        removedFrom.add(owner);
+        const ports = this.portsByNode.get(owner);
+        ports?.delete(id);
+        if (!ports?.size) this.portsByNode.delete(owner);
+      }
+      this.portIds.delete(id);
+      this.portOwners.delete(id);
+    }
+    return this.publishResult(delta, scene, undefined, removedFrom, scene);
+  }
+
+  private publishResult(delta: LocalGraphMutation, scene: LiveLocalScene, terminalOwner?: string,
+    rowsChanged = new Set<string>(), refreshScene?: RefreshLocalScene): Set<string> {
+    const { graph } = this;
     const dirtyWires = new Set<string>();
     for (const portId of delta.portIds) {
       const port = graph.ports.get(portId)!;
       this.indexPort(port.nodeId, portId);
       rowsChanged.add(port.nodeId);
     }
-    const projectPorts = (id: string) => [...(this.portsByNode.get(id) ?? [])]
-      .map((portId) => graph.ports.get(portId)!).sort(compareLocalPorts).map((port) => {
-        const projected = projectLocalPort(port);
-        this.portIds.set(port.id, projected.id);
-        return projected;
-      });
-
     const insertions: ProjectedLocalNode[] = [];
-    const nodesToProject = new Set(delta.nodeIds);
-    nodesToProject.add(ownerId); // A terminal inspection makes even a name-only owner displayable.
+    const nodesToProject = new Set([...delta.nodeIds, ...rowsChanged]);
+    if (terminalOwner) nodesToProject.add(terminalOwner); // Stage A may settle a deferred name-only owner.
     for (const id of delta.connectionIds) {
       const connection = graph.connections.get(id);
       if (!connection) continue;
@@ -446,27 +548,34 @@ export class LocalEnrichmentProjection {
       const node = graph.nodes.get(id);
       if (!node) continue;
       const cardId = localCardId(id);
-      const status = projectLocalCardStatus(node);
-      status.displayStatus = this.displayOverrides.get(id) ?? status.displayStatus;
+      const status = this.cardStatus(node);
       if (scene.nodes.has(cardId)) {
         this.displayedNodeIds.add(id);
         this.deferredNodeIds.delete(id);
-        const patch = { id: cardId, name: node.name, origin: node.origin, localPathName: node.localPathName, ...status, ...(rowsChanged.has(id) ? { ports: projectPorts(id) } : {}) };
+        const patch = { id: cardId, name: node.name, origin: node.origin, localPathName: node.localPathName, ...status,
+          ...(refreshScene ? { lastSeenAt: status.lastSeenAt } : {}), ...(rowsChanged.has(id) ? { ports: this.projectPorts(id) } : {}) };
         for (const dirty of scene.patchCard(patch)) dirtyWires.add(dirty);
       } else {
-        insertions.push({ ...projectLocalCard(node, projectPorts(id), { x: 0, y: 0 }, this.currentViewportHeight()), ...status });
+        insertions.push(this.projectCard(node));
       }
     }
 
     // Scope flow-side decisions to these new wires so later references never move a peer.
     const newWires: ProjectedLocalEdge[] = [];
+    const changedWires: ProjectedLocalEdge[] = [];
     for (const id of delta.connectionIds) {
-      if (this.knownConnections.has(id)) continue; // e.g. an equivalent spelling changes, not the wire.
-      const wire = projectLocalWire(graph, graph.connections.get(id)!, this.portIds);
+      const connection = graph.connections.get(id);
+      if (!connection) continue;
+      this.forgetWaitingConnection(id);
+      if (this.knownConnections.has(id)) {
+        if (refreshScene) changedWires.push(this.projectWire(connection));
+        continue;
+      }
+      const wire = this.projectWire(connection);
       this.knownConnections.add(id);
       newWires.push(wire);
     }
-    this.placeConnectedBatch(insertions, newWires, scene);
+    this.placeConnectedBatch(insertions, refreshScene ? [...newWires, ...changedWires] : newWires, scene);
     for (const card of insertions) {
       const nodeId = this.nodeIdFromCard(card.id);
       this.displayedNodeIds.add(nodeId);
@@ -477,6 +586,7 @@ export class LocalEnrichmentProjection {
       scene.addWire(wire);
       dirtyWires.add(wire.id);
     }
+    for (const wire of changedWires) refreshScene!.patchWire(wire);
     for (const id of nodesToProject) this.mountWaitingConnections(id, scene, dirtyWires);
     return dirtyWires;
   }

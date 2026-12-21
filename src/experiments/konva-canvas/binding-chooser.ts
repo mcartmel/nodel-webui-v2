@@ -1,6 +1,10 @@
 import type { FixtureEdge, FixtureNode, FixturePort, PortSide } from './fixture';
 import { MAX_PHYSICAL_PORT_ROWS, type CustomFootprintRequest, type FootprintMode, type OverflowDirection, type TakeoffRole } from './card-footprint';
 import { glyph, iconButton, type CanvasIcon } from './canvas-controls';
+import { presenceLabels, type TopologyDiagnostics, type WiringSample } from './topology-diagnostics';
+// The chooser is loaded only by the isolated Konva experiment, so keep this
+// disclosure registration out of the normal application entry bundle.
+import '../../components/nodel-collapse';
 
 export const BINDINGS_PER_PAGE = 8;
 const LAST_KNOWN = 'Last-known, unconfirmed';
@@ -118,6 +122,8 @@ export function bindingChoices(
 
 interface ChooserModel {
   name: string;
+  iconHost?: string;
+  hostDescription?: string;
   choices: readonly BindingChoice[];
   overflowPorts?: number;
   overflowBySide: Readonly<Record<PortSide, number>>;
@@ -146,12 +152,17 @@ export interface ChooserActions {
   navigate?(choice: BindingChoice, end: BindingEnd): boolean;
   /** Current, already-validated node UI/search destination. */
   nodeDestination?(nodeId: string): { href: string; fallback: boolean } | undefined;
+  loadHostImage?(host: string): Promise<HTMLImageElement>;
   camera?(): Camera | undefined;
   restoreCamera?(saved: Camera, subjectEnd?: BindingEnd): void;
   closeExact?(binding: BindingRef): void;
   /** A history fallback can clear the canvas trace without closing the list. */
   inspectionChanged?(context: ChooserContext | undefined, userAction: boolean, clearTrace?: boolean): void;
   bindingUnavailable?(binding: BindingRef): string;
+  /** Advisory, session-only runtime evidence; missing coverage is not a fault. */
+  diagnostics?(): TopologyDiagnostics | undefined;
+  diagnosticKey?(nodeId: string): string | undefined;
+  sample?(choice: BindingChoice): WiringSample | undefined;
   /** All validated overlap choices, not just the rendered page; undefined releases the preview. */
   previewOverlap?(choices: readonly BindingChoice[] | undefined): void;
   resize(context: ChooserContext, mode: 'auto' | 'expand' | 'compact'): string;
@@ -182,6 +193,7 @@ interface BindingRow {
   title: HTMLElement;
   peer: HTMLElement;
   evidence: HTMLElement;
+  fault: HTMLElement;
 }
 
 interface FollowStep {
@@ -221,6 +233,8 @@ export class BindingChooser {
   private readonly panel = part('section', 'canvas-binding-chooser nodel-panel');
   private readonly heading = part('h2', 'canvas-binding-heading');
   private readonly nodeName = part('p', 'canvas-binding-node-name');
+  private readonly hostImage = part('img', 'canvas-binding-host-image');
+  private readonly hostDetail = part('p', 'canvas-binding-host-detail');
   private readonly nodeNavigation = this.navigationAnchor();
   private readonly status = part('p', 'canvas-binding-count');
   private readonly body = part('div', 'canvas-binding-body');
@@ -240,6 +254,8 @@ export class BindingChooser {
   private readonly fromCard: HTMLElement;
   private readonly toCard: HTMLElement;
   private readonly evidence = part('p', 'canvas-binding-evidence');
+  private readonly wiringStatus = part('p', 'canvas-binding-wiring-status');
+  private readonly recheckBinding = this.button('Recheck binding', () => this.refreshExactBinding());
   private readonly connectionDetail = part('p', 'canvas-binding-connection');
   private readonly source = this.button('Go to source', () => this.locate('from'), 'locate');
   private readonly destination = this.button('Go to destination', () => this.locate('to'), 'locate');
@@ -273,6 +289,10 @@ export class BindingChooser {
   private readonly nextBinding = this.button('Next binding', () => this.stepBinding(1), 'next', true, 'Next');
   private readonly menu = this.button('Node menu', () => this.toggleAuxiliary('menu'), 'more');
   private readonly nodeMenu = part('div', 'canvas-binding-node-menu nodel-popover');
+  private readonly refreshBindings = this.button('Refresh bindings', () => this.refreshOwnerBindings());
+  private readonly diagnosticsStatus = part('p', 'canvas-binding-diagnostics-status');
+  private readonly addressDisclosure = document.createElement('nodel-collapse');
+  private readonly addressContent = part('div', 'canvas-binding-address-content');
   private readonly sizeButton = this.button('Card size', () => this.toggleAuxiliary('size'), 'size', true);
   private readonly sizing = part('div', 'canvas-binding-sizing');
   private readonly expand = this.button('Fit all ports', () => this.resize('expand'), undefined, true, 'Fit all');
@@ -306,6 +326,7 @@ export class BindingChooser {
   // the exact ordered references, not stale choices, while browsing details.
   private overflowOrder: readonly BindingRef[] | undefined;
   private readonly history: FollowStep[] = [];
+  private hostImageToken = 0;
 
   constructor(host: HTMLElement, private readonly actions: ChooserActions) {
     this.panel.hidden = true;
@@ -321,8 +342,12 @@ export class BindingChooser {
     const headings = part('div', 'canvas-binding-headings');
     this.nodeName.id = 'topology-binding-node-name';
     this.nodeName.tabIndex = 0;
+    this.hostImage.alt = '';
+    this.hostImage.setAttribute('aria-hidden', 'true');
+    this.hostImage.hidden = true;
+    this.hostDetail.hidden = true;
     this.status.id = 'topology-binding-count';
-    headings.append(this.heading, this.nodeName, this.nodeNavigation, this.status);
+    headings.append(this.heading, this.hostImage, this.nodeName, this.nodeNavigation, this.hostDetail, this.status);
     const breadcrumbs = part('nav', 'canvas-binding-breadcrumbs');
     breadcrumbs.setAttribute('aria-label', 'Inspection history');
     this.backNode.append(glyph('back'), this.backNodeLabel);
@@ -370,7 +395,13 @@ export class BindingChooser {
     stepper.append(this.customMinus, this.customRowsLabel, this.customPlus);
     this.constraint.setAttribute('aria-live', 'polite');
     this.sizing.append(modes, stepper, this.constraint);
-    this.nodeMenu.append(this.sizeButton, this.sizing, this.savedDetail, this.remove);
+    this.refreshBindings.classList.add('nodel-menu-item');
+    this.diagnosticsStatus.setAttribute('aria-live', 'polite');
+    this.addressDisclosure.className = 'canvas-binding-address';
+    this.addressDisclosure.setAttribute('label', 'Address diagnostics');
+    this.addressDisclosure.hidden = true;
+    this.addressDisclosure.append(this.addressContent);
+    this.nodeMenu.append(this.refreshBindings, this.diagnosticsStatus, this.addressDisclosure, this.sizeButton, this.sizing, this.savedDetail, this.remove);
 
     this.list.setAttribute('role', 'list'); // Preserve list semantics under list-style:none (WebKit).
     this.pageText.id = 'topology-binding-page';
@@ -384,8 +415,9 @@ export class BindingChooser {
     this.toCard = this.endpointCard('To', this.toName, this.destination);
     this.fromName.append(this.fromNodeName, this.fromNavigation, this.fromEndpointName);
     this.toName.append(this.toNodeName, this.toNavigation, this.toEndpointName);
+    this.wiringStatus.setAttribute('role', 'status');
     this.detail.append(this.detailKind, this.detailTitle, this.fromCard,
-      this.toCard, this.unavailable, this.evidence, this.connectionDetail, this.toggle);
+      this.toCard, this.unavailable, this.evidence, this.wiringStatus, this.recheckBinding, this.connectionDetail, this.toggle);
     this.body.append(this.filters, this.nodeMenu, this.feedback, this.empty, this.list, this.detail);
     this.panel.append(header, this.body, this.pagination, this.detailsNavigation);
     this.panel.addEventListener('keydown', this.keyDown);
@@ -597,6 +629,39 @@ export class BindingChooser {
     if (!this.selecting) this.render(preserveFocusedBinding);
   }
 
+  private clearHostImage(): void {
+    this.hostImageToken += 1;
+    this.hostImage.hidden = true;
+    this.hostImage.title = '';
+    delete this.hostImage.dataset.host;
+    this.hostImage.removeAttribute('src');
+  }
+
+  private syncHost(model?: ChooserModel): void {
+    const subject = this.context?.overlap ? undefined : model;
+    const host = subject?.iconHost;
+    const detail = [subject?.hostDescription, host ? `Host: ${host}.` : ''].filter(Boolean).join(' ');
+    this.hostDetail.hidden = !detail;
+    text(this.hostDetail, detail);
+    this.hostDetail.setAttribute('aria-label', detail);
+    this.hostDetail.title = detail;
+    if (this.hostImage.dataset.host === host) return;
+    this.clearHostImage();
+    if (!host || !this.actions.loadHostImage) return;
+    this.hostImage.dataset.host = host;
+    const token = this.hostImageToken;
+    void this.actions.loadHostImage(host).then(image => {
+      if (!this.context || this.context.overlap || token !== this.hostImageToken || this.hostImage.dataset.host !== host) return;
+      this.hostImage.src = image.src;
+      this.hostImage.title = `Host ${host}`;
+      this.hostImage.hidden = false;
+    }).catch(() => {
+      // Remove the failed-key marker so a later inspector refresh can retry.
+      if (token !== this.hostImageToken || this.hostImage.dataset.host !== host) return;
+      this.clearHostImage();
+    });
+  }
+
   private render(preserveFocusedBinding: boolean, restore?: InspectorView): void {
     if (!this.context) return;
     const active = document.activeElement as HTMLElement | null;
@@ -632,6 +697,7 @@ export class BindingChooser {
     this.nodeName.setAttribute('aria-label', this.context.overlap ? '' : model.name);
     this.nodeName.title = this.context.overlap ? '' : model.name;
     this.nodeName.hidden = !!this.context.overlap;
+    this.syncHost(model);
     this.back.hidden = !exact;
     const prior = this.history.at(-1);
     this.backNode.hidden = !prior || this.temporary;
@@ -737,16 +803,27 @@ export class BindingChooser {
     const title = part('span', 'canvas-binding-row-title');
     const secondary = part('span', 'canvas-binding-row-peer');
     const evidence = part('span', 'canvas-binding-row-evidence');
+    const fault = part('span', 'canvas-binding-fault');
+    fault.setAttribute('aria-hidden', 'true');
     const peer = document.createElement('span');
     // Keep both evidence states two lines tall so promotion also preserves hit positions.
     secondary.append(evidence, peer);
     names.append(title, secondary);
-    button.append(kind, names, glyph('next'));
+    button.append(kind, names, fault, glyph('next'));
     item.append(button);
-    return { binding, item, button, title, peer, evidence };
+    return { binding, item, button, title, peer, evidence, fault };
   }
 
   private updateRow(row: BindingRow, choice: BindingChoice): void {
+    const sample = this.actions.sample?.(choice);
+    const fault = !!sample?.fault;
+    row.fault.hidden = !fault;
+    text(row.fault, fault ? '⚠' : '');
+    row.fault.setAttribute('aria-label', fault ? `Binding fault: ${sample?.reason || sample?.state || 'runtime reported a fault'}` : '');
+    row.button.dataset.fault = String(fault);
+    row.button.title = fault ? `Runtime binding fault: ${sample?.reason || sample?.state || 'reported fault'}` : '';
+    if (fault) row.button.setAttribute('aria-description', `Runtime binding fault: ${sample?.reason || sample?.state || 'reported fault'}`);
+    else row.button.removeAttribute('aria-description');
     if (row.button.getAttribute('aria-label') !== choice.accessibleName) {
       row.button.setAttribute('aria-label', choice.accessibleName);
       row.button.dataset.hint = choice.accessibleName;
@@ -766,6 +843,128 @@ export class BindingChooser {
     }
   }
 
+  private diagnosticKey(nodeId: string | undefined): string | undefined {
+    if (nodeId === undefined) return;
+    return this.actions.diagnosticKey ? this.actions.diagnosticKey(nodeId) : nodeId;
+  }
+
+  private age(at: number | undefined): string {
+    if (at === undefined || !Number.isFinite(at)) return 'not recorded';
+    const seconds = Math.max(0, Math.floor((Date.now() - at) / 1000));
+    if (seconds < 60) return `${seconds}s ago`;
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return `${minutes}m ago`;
+    const hours = Math.floor(minutes / 60);
+    return `${hours}h ago`;
+  }
+
+  private updateDiagnosticsStatus(): void {
+    const key = this.context && this.diagnosticKey(this.context.nodeId);
+    const owner = key ? this.actions.diagnostics?.()?.owners.get(key) : undefined;
+    if (!owner) {
+      text(this.diagnosticsStatus, 'No owner check recorded yet. Current node presence is unconfirmed; refresh or retry bindings to check this owner.');
+      this.diagnosticsStatus.dataset.state = 'unknown';
+      return;
+    }
+    const presence = owner.presence ? presenceLabels[owner.presence] : owner.lastConfirmedAt === undefined ? 'Presence not confirmed' : 'Present on last confirmed check';
+    const availability = owner.unavailable ? `Inspection unavailable · Last attempt ${this.age(owner.lastAttempt)}.` : owner.checking ? 'Owner check in progress.' :
+      `Last owner check ${this.age(owner.lastRead ?? owner.lastAttempt)}.`;
+    const coverage = owner.eligible ? `Runtime status coverage: ${owner.samples.length}/${owner.eligible} sampled.` : 'No runtime status samples yet.';
+    const reason = owner.samples.find(sample => sample.fault)?.reason;
+    text(this.diagnosticsStatus, `${presence}. Last confirmed ${this.age(owner.lastConfirmedAt)}. ${availability} ${reason ? `Latest reported reason: ${reason}.` : ''} ${coverage}`);
+    this.diagnosticsStatus.dataset.state = owner.presence ?? (owner.unavailable ? 'unavailable' : owner.checking ? 'checking' : 'present');
+    const address = owner.address;
+    this.addressDisclosure.hidden = !address;
+    this.addressContent.replaceChildren();
+    if (!address) return;
+    const state = address.state === 'selected' ? 'Bindings readable'
+      : address.state === 'conflict' ? 'Conflicting configurations'
+        : address.state === 'incomplete' ? 'Address comparison incomplete'
+          : address.state === 'pending' ? 'Checking addresses'
+            : 'Inspection unavailable';
+    const summary = document.createElement('p');
+    summary.className = 'canvas-binding-address-summary';
+    summary.textContent = `${state}${address.selected ? ` · Selected ${address.selected}` : ''}${address.checkedAt !== undefined ? ` · Checked ${this.age(address.checkedAt)}` : ''}`;
+    this.addressContent.append(summary);
+    for (const item of address.alternatives) {
+      const detail = document.createElement('p');
+      detail.className = 'canvas-binding-address-item';
+      const host = item.host === 'reachable' ? 'host responded' : item.host === 'unreachable' ? 'host check unsuccessful' : item.host === 'checking' ? 'host check in progress' : 'host not checked';
+      const configuration = item.configuration === 'complete' ? 'bindings readable'
+        : item.configuration === 'partial' ? 'partial bindings'
+          : item.configuration === 'timeout' ? 'configuration timed out'
+            : item.configuration === 'transport' ? 'configuration request failed'
+              : item.configuration === 'invalid-data' || item.configuration === 'unreadable' ? 'configuration unreadable'
+                : item.configuration === 'unattempted' ? 'not checked' : item.configuration === 'comparison-limit' ? 'comparison limited' : item.configuration;
+      detail.textContent = `${item.address} · ${host} · ${configuration}${item.source ? ` (${item.source})` : ''}`;
+      this.addressContent.append(detail);
+    }
+    if (address.reason) {
+      const reasonDetail = document.createElement('p');
+      reasonDetail.className = 'canvas-binding-address-reason';
+      reasonDetail.textContent = `Reason: ${address.reason.replaceAll('-', ' ')}.`;
+      this.addressContent.append(reasonDetail);
+    }
+    if (address.alternatives.some(item => item.host === 'reachable' && item.configuration !== 'complete')) {
+      const caveat = document.createElement('p');
+      caveat.className = 'canvas-binding-address-caveat';
+      caveat.textContent = 'A host response does not establish readable topology bindings. Cross-origin topology reads require readable, redirect-safe responses; a generic request failure does not identify the cause.';
+      this.addressContent.append(caveat);
+    }
+  }
+
+  private updateWiringStatus(choice: BindingChoice): void {
+    const sample = this.actions.sample?.(choice);
+    this.recheckBinding.hidden = !this.actions.diagnostics || choice.kind === undefined || !choice.alias;
+    if (!sample) {
+      text(this.wiringStatus, 'Runtime wiring status is unknown or not yet checked. A browser or destination failure does not establish a binding fault.');
+      this.wiringStatus.dataset.fault = 'false';
+      this.wiringStatus.removeAttribute('aria-label');
+      return;
+    }
+    const detail = sample.fault ? `Binding fault: ${sample.reason || sample.state}.` : `Last reported runtime state: ${sample.state}.`;
+    text(this.wiringStatus, `${detail} Sample checked ${this.age(sample.checkedAt)}. This reports wiring state, not action execution or event delivery.`);
+    this.wiringStatus.dataset.fault = String(sample.fault);
+    this.wiringStatus.setAttribute('aria-label', `${detail} Sample checked ${this.age(sample.checkedAt)}.`);
+  }
+
+  /** Update diagnostics ink and text without rebuilding the inspector or moving focus. */
+  refreshDiagnostics(changed: ReadonlySet<string>, presenceChanged?: ReadonlySet<string>): void {
+    if (!this.context || !changed.size) return;
+    const contextKey = this.diagnosticKey(this.context.nodeId);
+    const exact = this.context.binding ? this.readExact(this.context) : undefined;
+    const exactKey = exact ? this.diagnosticKey(exact.ownerId ?? exact.from.nodeId) : undefined;
+    if (contextKey && changed.has(contextKey)) this.updateDiagnosticsStatus();
+    if (exact && exactKey && changed.has(exactKey)) this.updateWiringStatus(exact);
+    for (const choice of this.rendered) {
+      const key = this.diagnosticKey(choice.ownerId ?? choice.from.nodeId);
+      const row = key && changed.has(key) ? this.rows.get(choice.id) : undefined;
+      if (row && sameBinding(choice, row.binding)) this.updateRow(row, choice);
+    }
+    if (presenceChanged?.size) {
+      if (contextKey && presenceChanged.has(contextKey)) {
+        const model = this.actions.read(this.context, this.temporary);
+        if (model) this.syncHost(model);
+      }
+      this.refreshNavigation();
+    }
+  }
+
+  private refreshOwnerBindings(): void {
+    const context = this.context;
+    if (!context || context.binding || context.overlap) return;
+    const key = this.diagnosticKey(context.nodeId);
+    if (key) this.actions.diagnostics?.()?.refresh(key);
+  }
+
+  private refreshExactBinding(): void {
+    const context = this.context;
+    const choice = context?.binding && this.readExact(context);
+    if (!context || !choice) { this.refresh(); return; }
+    const key = this.diagnosticKey(choice.ownerId ?? context.nodeId);
+    if (key) this.actions.diagnostics?.()?.refresh(key);
+  }
+
   private renderDetail(choice: BindingChoice): void {
     this.detailKind.className = `canvas-binding-kind canvas-binding-kind-${choice.kind ?? 'untyped'}`;
     const kind = choice.kind === 'action' ? 'Action · calls' : choice.kind === 'event' ? 'Event · delivers to' : 'Binding · directed connection';
@@ -774,6 +973,7 @@ export class BindingChooser {
       this.detailKind.replaceChildren(glyph(choice.kind ?? 'follow'), document.createTextNode(kind));
     }
     text(this.detailTitle, choice.alias ?? `${choice.from.endpointName} → ${choice.to.endpointName}`);
+    this.updateWiringStatus(choice);
     this.connection = this.actions.connection?.(choice);
     for (const [end, names, nodeName, description, button, legacy] of [
       ['from', this.fromName, this.fromNodeName, this.fromEndpointName, this.source, this.connection?.source],
@@ -867,7 +1067,8 @@ export class BindingChooser {
 
   private renderMenu(model: ChooserModel, list: boolean): void {
     const sizing = model.footprintMode !== undefined || model.canExpand || model.canCompact;
-    this.menu.hidden = !list || (!sizing && !model.savedMap);
+    const diagnosticsAvailable = !!this.actions.diagnostics;
+    this.menu.hidden = !list || (!sizing && !model.savedMap && !diagnosticsAvailable);
     this.nodeMenu.hidden = this.menu.hidden || (this.auxiliary !== 'menu' && this.auxiliary !== 'size');
     this.sizeButton.hidden = !sizing;
     this.sizing.hidden = !sizing || this.auxiliary !== 'size';
@@ -888,6 +1089,8 @@ export class BindingChooser {
     this.savedDetail.hidden = !model.savedMap;
     text(this.savedDetail, model.savedMap?.detail ?? '');
     this.remove.hidden = !model.savedMap?.canRemove || !this.actions.forget;
+    this.refreshBindings.hidden = !diagnosticsAvailable || !!this.context?.overlap;
+    this.updateDiagnosticsStatus();
     // The detail footer stays fixed while its body scrolls.
     if (list || this.temporary) {
       this.detailsNavigation.hidden = true;
@@ -1185,6 +1388,7 @@ export class BindingChooser {
     this.temporary = false;
     this.returnFocus = undefined;
     this.panel.hidden = true;
+    this.syncHost();
     this.refreshNavigation();
     if (overlap) this.actions.previewOverlap?.(undefined);
     if (binding) this.actions.closeExact?.(binding);

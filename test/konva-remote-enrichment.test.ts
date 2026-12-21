@@ -101,6 +101,65 @@ describe('HTTP route inventory and narrow transport', () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
+  it('preserves exact validated display hosts, including IPv4/IPv6 and non-default ports', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(json([
+      { node: 'Ipv4', address: 'https://192.0.2.8:8443/nodes/Ipv4/', host: '192.0.2.8:8443' },
+      { node: 'Ipv6', address: 'https://[2001:db8::1]:8085/nodes/Ipv6/', host: '[2001:db8::1]:8085' },
+      { node: 'Named', address: 'https://node.example:9443/nodes/Named/', host: 'node.example:9443' },
+      { node: 'Alias', address: 'https://node.example:9443/nodes/Alias/', host: 'alias.example:9443' }
+    ]));
+    const inventory = await createRemoteEnrichmentReaders(page, fetcher).inventory(signal());
+    expect(inventory.advertisements.map(({ owner, hostEvidence, routes }) => ({ name: owner.name, hostEvidence, routes })).sort((a, b) => a.name.localeCompare(b.name))).toEqual([
+      { name: 'Alias', hostEvidence: null, routes: [] },
+      { name: 'Ipv4', hostEvidence: '192.0.2.8:8443', routes: [{ url: 'https://192.0.2.8:8443/nodes/Ipv4/REST/remote', origin: 'https://192.0.2.8:8443' }] },
+      { name: 'Ipv6', hostEvidence: '[2001:db8::1]:8085', routes: [{ url: 'https://[2001:db8::1]:8085/nodes/Ipv6/REST/remote', origin: 'https://[2001:db8::1]:8085' }] },
+      { name: 'Named', hostEvidence: 'node.example:9443', routes: [{ url: 'https://node.example:9443/nodes/Named/REST/remote', origin: 'https://node.example:9443' }] }
+    ]);
+  });
+
+  it.each([false, true])('deduplicates equivalent explicit host spellings (reversed: %s)', async (reversed) => {
+    const claims = [
+      { node: 'Peer', address: 'https://peer.test:8443/nodes/Peer/', host: 'Peer.test:8443' },
+      { node: 'Peer', address: 'https://peer.test:8443/nodes/Peer/', host: 'peer.test:8443' }
+    ];
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(json(reversed ? claims.reverse() : claims));
+    const inventory = await createRemoteEnrichmentReaders(page, fetcher).inventory(signal());
+    expect(inventory.advertisements).toHaveLength(1);
+    expect(inventory.advertisements[0]).toMatchObject({ routes: [{ origin: 'https://peer.test:8443' }], issues: [], hostEvidence: 'peer.test:8443' });
+  });
+
+  it.each([
+    ['identity-conflict', [{ ...ad('Alpha'), name: 'Beta' }]],
+    ['unsafe-route', [{ node: 'Alpha', host: 'remote.test' }]],
+    ['unsafe-route', [{ ...ad('Alpha'), host: 'unrelated.test' }]]
+  ] as const)('revokes a graph host when an exact lookup leaves only %s evidence (%j)', async (issue, exact) => {
+    const graph = buildLocalGraph({ locals: [] });
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(json([{ ...ad('Alpha'), host: 'Remote.test' }]))
+      .mockResolvedValueOnce(json([{ node: 'Alpha' }]))
+      .mockResolvedValueOnce(json(exact));
+    const readers = createRemoteEnrichmentReaders(page, fetcher);
+    const { advertisements: [prior] } = await readers.inventory(signal());
+    applyRemoteDiscovery(graph, { ...prior!, lookupState: 'found' });
+    expect(projectLocalGraph(graph).nodes[0]?.iconHost).toBe('Remote.test');
+
+    const batches: RemoteEnrichmentBatch<LocalGraph>[] = [];
+    startRemoteEnrichment({ owners: [alpha], readers: createRemoteEnrichmentReaders(page, fetcher), timing,
+      prepare: (owner, bindings) => prepareRemoteOwnerInspection(owner, bindings), apply: (batch) => { batches.push(batch); } });
+    await vi.runAllTimersAsync();
+    const nameOnly = batches.flatMap(({ discoveries }) => discoveries)[0]!;
+    expect(nameOnly).not.toHaveProperty('hostEvidence');
+    applyRemoteDiscovery(graph, nameOnly);
+    expect(graph.nodes.get(alpha.id)?.hostEvidence).toBe('Remote.test');
+
+    const result = batches.flatMap(({ results }) => results)[0]!;
+    expect(result).toMatchObject({ owner: alpha, lookupState: 'blocked', reason: 'policy-blocked', issues: [issue], hostEvidence: null });
+    expect(applyRemoteEnrichmentResult(graph, result).nodeIds).toEqual([alpha.id]);
+    expect(graph.nodes.get(alpha.id)).not.toHaveProperty('hostEvidence');
+    expect(projectLocalGraph(graph).nodes[0]).not.toHaveProperty('iconHost');
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([`${page}/REST/nodeURLs`, `${page}/REST/nodeURLs`, `${page}/REST/nodeURLsForNode`]);
+  });
+
   it.each([true, false])('quarantines exact claims regardless of reply order (conflict first: %s)', async (conflictFirst) => {
     const a = deferred<Response>();
     const b = deferred<Response>();
@@ -176,7 +235,7 @@ describe('HTTP route inventory and narrow transport', () => {
 describe('current scan UI destinations', () => {
   const completeLocal: LocalSnapshot = { owners: [], inventory: { state: 'complete', discardedRows: 0 } };
 
-  it('deduplicates equivalent bulk URLs, independent of binding reachability, with no new requests', async () => {
+  it('deduplicates equivalent bulk URLs and revokes the destination after a confirmed failure', async () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(json([
       ad('Alpha'), { node: 'A lpha (description)', address: 'https://REMOTE.test:443/nodes/%41lpha' }
     ])).mockResolvedValueOnce(new Response('denied', { status: 403 }));
@@ -185,19 +244,19 @@ describe('current scan UI destinations', () => {
 
     expect(run.results()).toMatchObject([{ owner: { key: alpha.key }, reason: 'transport' }]);
     const view = run.batches.at(-1)?.uiDestinations;
-    expect([...view!]).toEqual([[alpha.key, `${other}/nodes/Alpha/`]]);
+    expect([...view!]).toEqual([]);
     expect(view!.get(alpha.id)).toBeUndefined();
     expect(JSON.stringify(run.batches)).not.toContain('/nodes/Alpha/');
-    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([`${page}/REST/nodeURLs`, `${other}/nodes/%41lpha/REST/remote`]);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([`${page}/REST/nodeURLs`, `${other}/nodes/Alpha/REST/remote`]);
   });
 
-  it('checks distinct destinations before preference, route-key folding and truncation', async () => {
+  it('keeps distinct transport alternatives without selecting a legacy navigation destination', async () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(json([
       ad('Alpha', page), ad('Alpha', other), ad('Alpha', 'https://third.test'), ad('Beta'), ad('BETA')
     ]));
     const { advertisements: [a, b] } = await createRemoteEnrichmentReaders(page, fetcher).inventory(signal());
     expect(a).toMatchObject({ uiDestination: null });
-    expect(a?.routes.map(({ origin }) => origin)).toEqual([page, other]);
+    expect(a?.routes.map(({ origin }) => origin)).toEqual([page, other, 'https://third.test']);
     expect(b).toMatchObject({ uiDestination: null });
     expect(b?.routes).toHaveLength(1);
     expect(fetcher).toHaveBeenCalledTimes(1);
@@ -225,7 +284,7 @@ describe('current scan UI destinations', () => {
     const fetcher = vi.fn<typeof fetch>().mockImplementation(async (url) => {
       if (String(url) === `${page}/REST/nodeURLs`) return inventory.promise;
       if (String(url) === `${page}/REST/nodeURLsForNode`) return json([ad('Alpha')]);
-      return new Response('denied', { status: 403 });
+      return String(url).startsWith(other) ? json({ actions: {}, events: {} }) : new Response('denied', { status: 403 });
     });
     const run = start(createRemoteEnrichmentReaders(page, fetcher), { owners: [alpha], readLocalInventory: async () => completeLocal });
     await vi.advanceTimersByTimeAsync(64);
@@ -236,8 +295,8 @@ describe('current scan UI destinations', () => {
     inventory.resolve(json(bulk ? [bulk] : [{ node: 'Alpha' }]));
     await vi.runAllTimersAsync();
     expect(run.batches.at(-1)?.uiDestinations).toBe(early);
-    expect(early.get(alpha.key)).toBe(expected);
-    expect(run.results()).toMatchObject([{ owner: alpha, outcome: 'unsuccessful' }]);
+    expect(early.get(alpha.key)).toBe(expected ?? `${other}/nodes/Alpha/`);
+    expect(run.results()).toMatchObject([{ owner: alpha, outcome: 'read' }]);
   });
 
   it.each([
@@ -252,17 +311,18 @@ describe('current scan UI destinations', () => {
     await vi.advanceTimersByTimeAsync(64);
     inventory.resolve(json([ad('Alpha')]));
     await vi.runAllTimersAsync();
-    expect(run.results()).toMatchObject([{ owner: alpha, outcome: 'read' }]);
+    expect(run.results()).toMatchObject([{ owner: alpha, outcome: exact.includes(null) ? 'unsuccessful' : 'partial' }]);
     expect(run.batches.at(-1)?.uiDestinations?.has(alpha.key)).toBe(false);
   });
 
-  it('does not use incomplete inventory evidence even when the binding read succeeds', async () => {
+  it('does not grant a binding read from incomplete inventory evidence', async () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(json([null, ad('Alpha')])).mockResolvedValueOnce(json({}));
     const run = start(createRemoteEnrichmentReaders(page, fetcher), { localSnapshot: completeLocal });
     await vi.runAllTimersAsync();
-    expect(run.results()).toMatchObject([{ owner: alpha, outcome: 'read' }]);
+    expect(run.results()).toEqual([]);
+    expect(run.batches.at(-1)?.counts.pending).toBe(1);
     expect(run.batches.at(-1)?.uiDestinations?.has(alpha.key)).toBe(false);
-    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -276,7 +336,7 @@ describe('current scan UI destinations', () => {
     const fetcher = vi.fn<typeof fetch>().mockImplementation(async (url) => {
       if (String(url) === `${page}/REST/nodeURLs`) return json([ad('Alpha')]);
       if (String(url) === `${page}/REST/nodeURLsForNode`) return json([ad('Beta')]);
-      return json({});
+      return json({ actions: {}, events: {} });
     });
     const run = start(createRemoteEnrichmentReaders(page, fetcher), { owners: [beta], ...(local === 'absent' ? {} : { readLocalInventory }) });
     await vi.runAllTimersAsync();
@@ -295,7 +355,7 @@ describe('current scan UI destinations', () => {
     const fetcher = vi.fn<typeof fetch>().mockImplementation(async (url) => {
       if (String(url) === `${page}/REST/nodeURLs`) return json([ad('Alpha')]);
       if (String(url) === `${page}/REST/nodeURLsForNode`) return lookup.promise;
-      return json({});
+      return json({ actions: {}, events: {} });
     });
     const run = start(createRemoteEnrichmentReaders(page, fetcher), { owners: [beta], localSnapshot: completeLocal });
     await vi.advanceTimersByTimeAsync(64);
@@ -310,7 +370,7 @@ describe('current scan UI destinations', () => {
     expect(previouslyPublished.size).toBe(0); // Beta's own exact response was dirty.
     expect(run.batches.at(-1)?.uiDestinations).toBe(previouslyPublished);
     expect(fetcher.mock.calls.map(([url]) => url).sort()).toEqual([
-      `${page}/REST/nodeURLs`, `${page}/REST/nodeURLsForNode`, `${other}/nodes/Alpha/REST/remote`, `${other}/nodes/Beta/REST/remote`
+      `${page}/REST/nodeURLs`, `${page}/REST/nodeURLsForNode`, `${other}/nodes/Alpha/REST/remote`
     ].sort());
   });
 
@@ -367,12 +427,13 @@ describe('expanding initial inspection', () => {
         return json([ad(name)]);
       }
       if (String(url) === `${page}/nodes/Alpha/REST/remote`) return json({ actions: { Bad: { node: 1 } } });
+      if (path === '/nodes/Alpha/REST/remote') return json({ actions: {}, events: {} });
       if (path === '/nodes/Leaf/REST/remote') return json({ actions: { Incomplete: { node: 'Alpha' } } });
-      return json({});
+      return json({ actions: {}, events: {} });
     });
     byName.set('Leaf', [alpha, ownerFromName('Later')]);
     const prepare = vi.fn((owner: typeof alpha, bindings: NodelRemoteBindings, collect: boolean) => ({
-      outcome: bindings.actions ? 'partial' as const : 'read' as const, prepared: owner.name,
+      outcome: bindings.actions && !bindings.events ? 'partial' as const : 'read' as const, prepared: owner.name,
       ...(collect ? { followUpOwners: byName.get(owner.name) ?? [] } : {})
     }));
     const run = start(createRemoteEnrichmentReaders(page, fetcher), { owners: [alpha], prepare });
@@ -382,7 +443,7 @@ describe('expanding initial inspection', () => {
     expect(run.results().find(({ owner }) => owner.key === leaf.key)).toMatchObject({ outcome: 'partial' });
     const exact = fetcher.mock.calls.filter(([url]) => String(url).endsWith('/REST/nodeURLsForNode')).map(([, init]) => init!.body);
     expect(exact).toEqual(['{"name":"Beta"}', '{"name":"More"}', '{"name":"Leaf"}', '{"name":"Later"}']);
-    expect(fetcher.mock.calls.some(([url]) => String(url).includes('unused.test'))).toBe(false);
+    expect(fetcher.mock.calls.some(([url]) => String(url) === 'https://unused.test/nodes/Alpha/REST/remote')).toBe(true);
     expect(prepare.mock.calls.every(([, , collect]) => collect)).toBe(true);
     const seen = new Set<string>();
     for (const batch of run.batches) {
@@ -415,14 +476,63 @@ describe('expanding initial inspection', () => {
     const run = start(createRemoteEnrichmentReaders(page, fetcher));
     await vi.runAllTimersAsync();
     expect(run.discoveries()).toMatchObject([
-      { owner: alpha, lookupState: 'invalid' }, { owner: beta, lookupState: 'found' }, { owner: { name: 'Blocked' }, lookupState: 'blocked' }
+      { owner: alpha, lookupState: 'invalid' }, { owner: beta, lookupState: 'invalid' }, { owner: { name: 'Blocked' }, lookupState: 'blocked' }
     ]);
     expect(Object.fromEntries(run.results().map((result) => [result.owner.name, result]))).toMatchObject({
-      Alpha: { lookupState: 'invalid', reason: 'lookup-limited' }, Beta: { outcome: 'read' },
       Blocked: { lookupState: 'blocked', reason: 'policy-blocked', issues: ['mixed-content'] }
     });
+    expect(run.batches.at(-1)?.counts.pending).toBe(2);
     expect(run.batches.at(-1)).toMatchObject({ finish: 'complete', inventory: { state: 'limited', reason: 'malformed-rows', discardedRows: 1 }, counts: { noRoute: 0 } });
-    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([`${page}/REST/nodeURLs`, `${other}/nodes/Beta/REST/remote`]);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([`${page}/REST/nodeURLs`]);
+  });
+
+  it('inspects clean single, multi and exact owners alongside attributable unsafe claims on startup', async () => {
+    const single = ad('Single');
+    const multi = [ad('Multi'), ad('Multi', 'https://alternate.test')];
+    const exact = ad('Exact');
+    const safe = [single, ...multi, exact];
+    const inventory = [single, ...multi, ad('Bad'), ad('Victim'), ad('Victim', 'https://alternate.test'),
+      { node: 'Bad', address: 'http://[fe80::1%25eth0]:8085/nodes/Bad/' },
+      { node: 'OtherBad', address: `${other}/nodes/Victim/?invalid=1` }];
+    const graph = buildLocalGraph({ locals: [] });
+    const readers = createRemoteEnrichmentReaders(page, vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url === `${page}/REST/nodeURLs`) return json(inventory);
+      if (url === `${page}/REST/nodeURLsForNode`) return json(String(init?.body).includes('Exact') ? [exact] : []);
+      if (safe.some(row => url === `${row.address}REST/remote`)) {
+        const name = safe.find(row => url === `${row.address}REST/remote`)!.node;
+        return json({ actions: { Link: { node: name, action: 'Run' } }, events: {} });
+      }
+      if (url === `${other}/REST` || url === 'https://alternate.test/REST') return json({});
+      throw new Error('Unexpected synthetic request');
+    }));
+    const batches: RemoteEnrichmentBatch<LocalGraph>[] = [];
+    const scan = startRemoteEnrichment({ owners: [ownerFromName('Exact')], localSnapshot: { owners: [], inventory: { state: 'complete', discardedRows: 0 } }, readers, timing,
+      prepare: (owner, bindings) => prepareRemoteOwnerInspection(owner, bindings, graph.nodes), apply: (batch) => {
+        for (const discovery of batch.discoveries) applyRemoteDiscovery(graph, discovery);
+        for (const result of batch.results) applyRemoteEnrichmentResult(graph, result);
+        batches.push(batch);
+      } });
+    await vi.runAllTimersAsync();
+    await scan.idle;
+    const final = batches.at(-1)!;
+    expect(final.inventory).toMatchObject({ state: 'limited', reason: 'malformed-rows', discardedRows: 2 });
+    expect(batches.flatMap(batch => batch.results).filter(result => result.outcome === 'read').map(result => result.owner.name).sort())
+      .toEqual(['Exact', 'Multi', 'Single']);
+    const nodes = projectLocalGraph(graph).nodes;
+    for (const row of [single, multi[1]!, exact]) {
+      expect(nodes.find(node => node.name === row.node)).toMatchObject({ iconHost: new URL(row.address).host });
+      expect(final.uiDestinations?.get(ownerFromName(row.node).key)).toBe(row.address);
+    }
+    for (const name of ['Bad', 'OtherBad', 'Victim']) {
+      expect(final.uiDestinations?.has(ownerFromName(name).key)).toBe(false);
+      expect(nodes.find(node => node.name === name)?.iconHost).toBeUndefined();
+    }
+    expect(graph.connections.size).toBe(3);
+    const getCalls = vi.mocked(readers.candidateSource!.fetcher).mock.calls.filter(([, init]) => init?.method === 'GET').map(([url]) => String(url));
+    const bindingUrls = safe.map(row => `${row.address}REST/remote`);
+    expect(getCalls.filter(url => url.endsWith('/REST/remote')).sort()).toEqual(bindingUrls.sort());
+    expect(getCalls.every(url => bindingUrls.includes(url) || url === `${other}/REST` || url === 'https://alternate.test/REST')).toBe(true);
   });
 
   it.each([
@@ -439,7 +549,7 @@ describe('expanding initial inspection', () => {
     expect(fetcher.mock.calls.map(([url]) => url)).toEqual([`${page}/REST/nodeURLs`, `${page}/REST/nodeURLsForNode`]);
   });
 
-  it('still inspects a positive route from an otherwise dirty exact response', async () => {
+  it('withholds inspection authority from a dirty exact response', async () => {
     const fetcher = vi.fn<typeof fetch>().mockImplementation(async (url) => {
       const path = new URL(String(url)).pathname;
       if (path === '/REST/nodeURLs') return json([]);
@@ -448,9 +558,9 @@ describe('expanding initial inspection', () => {
     });
     const run = start(createRemoteEnrichmentReaders(page, fetcher), { owners: [alpha] });
     await vi.runAllTimersAsync();
-    expect(run.discoveries()).toMatchObject([{ owner: alpha, lookupState: 'found' }]);
-    expect(run.results()).toMatchObject([{ owner: alpha, lookupState: 'found', outcome: 'read' }]);
-    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(run.discoveries()).toMatchObject([{ owner: alpha, lookupState: 'invalid' }]);
+    expect(run.results()).toMatchObject([{ owner: alpha, lookupState: 'invalid', reason: 'lookup-limited' }]);
+    expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
   it('reports high-water capacity and does not restart or evict earlier known owners', async () => {
@@ -465,6 +575,39 @@ describe('expanding initial inspection', () => {
 });
 
 describe('dispatch limits, age fairness and lifetime', () => {
+  it('shares two host probes across many owners, charges every physical start and publishes once per comparison', async () => {
+    const names = Array.from({ length: 16 }, (_, i) => `Shared${i}`);
+    const rows = names.flatMap(name => [ad(name, page), ad(name, other)]);
+    const fetcher = vi.fn<typeof fetch>(async input => json(String(input).endsWith('/nodeURLs') ? rows : { actions: {}, events: {} }));
+    const run = start(createRemoteEnrichmentReaders(page, fetcher));
+    await vi.runAllTimersAsync();
+    await run.handle.idle;
+    const starts = run.measures.filter(item => item.event === 'start');
+    expect(starts.filter(item => item.operation === 'host-probe')).toHaveLength(2);
+    expect(starts.filter(item => item.operation === 'remote-read')).toHaveLength(32);
+    expect(starts).toHaveLength(35);
+    expect(fetcher).toHaveBeenCalledTimes(starts.length);
+    expect(Math.max(...starts.map(item => item.physical))).toBeLessThanOrEqual(4);
+    expect(starts.at(-1)!.at).toBeGreaterThanOrEqual((starts.length - 4) * 250);
+    expect(run.results()).toHaveLength(names.length);
+    expect(run.batches.at(-1)).toMatchObject({ finish: 'complete', counts: { total: 16, pending: 0, read: 16 } });
+  });
+
+  it('keeps a timed-out host probe lease through cancellation and physical settlement', async () => {
+    const held = deferred<Response>();
+    const limiter = createEnrichmentLimiter(timing);
+    const fetcher = vi.fn<typeof fetch>(async input => String(input).endsWith('/nodeURLs') ? json([ad('Alpha', page), ad('Alpha')]) : held.promise);
+    const run = start(createRemoteEnrichmentReaders(page, fetcher), { limiter });
+    await vi.advanceTimersByTimeAsync(3100);
+    expect(fetcher.mock.calls[1]?.[1]?.signal?.aborted).toBe(true);
+    expect(limiter.active).toBe(1);
+    run.handle.cancel();
+    expect(limiter.active).toBe(1);
+    held.resolve(json({}));
+    await run.handle.idle;
+    expect(limiter.active).toBe(0);
+    expect(run.results()).toEqual([]);
+  });
   it('finishes a 457-owner inventory progressively beyond 15 seconds while reserving every fourth eligible dispatch', async () => {
     const names = Array.from({ length: 457 }, (_, i) => `Node${String(i).padStart(3, '0')}`);
     const inventory = { advertisements: names.map((name, index) => ({ owner: ownerFromName(name), advertised: true, issues: [], routes: [route(name, `https://remote${index % 4}.test`)] })), rows: names.length, discardedRows: 0 };
@@ -561,12 +704,13 @@ describe('dispatch limits, age fairness and lifetime', () => {
     expect(run.batches.at(-1)).toMatchObject({ finish: 'complete', counts: { pending: 0, read: 6 } });
   });
 
-  it('publishes and tallies a successful authorized alternate when the first route is revoked in flight', async () => {
+  it('quarantines all alternatives when the first route is disputed in flight', async () => {
     const primary = deferred<Response>();
+    const disputed = deferred<Response>();
     const fetcher = vi.fn<typeof fetch>().mockImplementation(async (url) => {
       const path = new URL(String(url)).pathname;
       if (path === '/REST/nodeURLs') return json([ad('Alpha', page), ad('Alpha', other)]);
-      if (path === '/REST/nodeURLsForNode') return json([ad('Alpha', page, '%41lpha'), ad('Beta', other)]);
+      if (path === '/REST/nodeURLsForNode') return disputed.promise;
       if (String(url) === `${page}/nodes/Alpha/REST/remote`) return primary.promise;
       if (path === '/nodes/Alpha/REST/remote') return json({ actions: { Alternate: { node: 'Beta', action: 'Run' } } });
       return json({});
@@ -583,22 +727,23 @@ describe('dispatch limits, age fairness and lifetime', () => {
       }
     });
 
-    await vi.advanceTimersByTimeAsync(100);
+    await vi.advanceTimersByTimeAsync(500);
     expect(fetcher.mock.calls.map(([url]) => url)).toContain(`${page}/nodes/Alpha/REST/remote`);
     expect(fetcher.mock.calls.map(([url]) => url)).not.toContain(`${other}/nodes/Alpha/REST/remote`);
-    primary.resolve(json({ actions: { RevokedReply: { node: 'Never', action: 'Run' } } }));
+    disputed.resolve(json([ad('Alpha', page, '%41lpha'), ad('Beta', other)]));
+    await vi.advanceTimersByTimeAsync(10);
+    primary.resolve(json({ actions: { RevokedReply: { node: 'Never', action: 'Run' } }, events: {} }));
     await vi.runAllTimersAsync();
     await scheduler.idle;
 
     expect(batches.flatMap(({ results }) => results).find(({ owner }) => owner.key === alpha.key)).toMatchObject({
-      lookupState: 'found', outcome: 'read', issues: ['identity-conflict'], attempts: []
+      lookupState: 'blocked', outcome: 'unsuccessful', issues: ['identity-conflict'], attempts: []
     });
-    expect(batches.at(-1)).toMatchObject({ finish: 'complete', counts: { total: 2, pending: 0, read: 2, unresolved: 0 } });
+    expect(batches.at(-1)).toMatchObject({ finish: 'complete', counts: { total: 2, pending: 0, read: 0, unsuccessful: 2 } });
     const projection = projectLocalGraph(graph);
-    expect(projection.nodes.find(({ name }) => name === 'Alpha')).toMatchObject({ displayStatus: '', ports: [{ label: 'Alternate' }] });
+    expect(projection.nodes.find(({ name }) => name === 'Alpha')?.ports).toEqual([]);
     expect(projection.nodes.some(({ name }) => name === 'Never')).toBe(false);
-    expect(localTopologyProgressSummary(graph, batches.at(-1)!)).toBe('2 nodes · 2 complete · 0 partial · 0 queued · 0 terminal not inspected · inventory coverage complete · scheduler settled');
-    expect(localTopologyProgressSummary(graph, batches.at(-1)!)).toContain('0 terminal not inspected');
+    expect(localTopologyProgressSummary(graph, batches.at(-1)!)).toContain('1 invalid · 1 route blocked');
     expect(localTopologyProgressSummary(graph, batches.at(-1)!)).toContain('scheduler settled');
   });
 

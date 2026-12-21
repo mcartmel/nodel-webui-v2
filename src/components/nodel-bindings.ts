@@ -2,6 +2,7 @@ import { getNodeRemoteBindings, getNodeRemoteSchema, saveNodeRemoteBindings } fr
 import type { BindingOption } from '../features/bindings-model';
 import { BindingLookupService } from '../features/bindings-lookup';
 import { BindingsController, createBindingsViewModel, type BindingsViewModel } from '../features/bindings-controller';
+import { captureBindingInvalidation } from '../data/binding-invalidation';
 import { subscribeNodeActivity } from '../data/node-activity-source';
 import { beginBindingsWrite, type NodeRestartRefreshResult } from '../data/node-restart-source';
 import { bootstrapJsViews, getJQuery } from '../jsviews/jsviews-runtime';
@@ -477,6 +478,8 @@ export class NodelBindings extends HTMLElement {
   private async saveBindings(trigger: Element | null = null) {
     const scope = this.lifecycle.current;
     if (!scope) return;
+    const win = this.ownerDocument.defaultView;
+    const publishInvalidation = win ? captureBindingInvalidation(win) : null;
     const restoreFocus = captureFocusRestoration(this, trigger);
     if (this.saveMessageTimer !== null) {
       window.clearTimeout(this.saveMessageTimer);
@@ -496,6 +499,7 @@ export class NodelBindings extends HTMLElement {
       this.saveMessageTimer = null;
       this.controller.clearSaveMessage();
     }, 4000);
+    if (scope.isCurrent()) publishInvalidation?.();
   }
 
   private subscribeActivity(scope: ConnectionScope) {

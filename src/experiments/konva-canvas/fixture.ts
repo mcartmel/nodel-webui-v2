@@ -32,6 +32,8 @@ export interface FixtureNode {
   statusKind?: 'local' | 'partial' | 'referenced';
   /** Real-data host evidence only; omitted for synthetic fixtures. */
   hostKind?: 'local' | 'remote' | 'unknown';
+  /** Ephemeral display-host key for the host identicon; never persisted. */
+  iconHost?: string;
   /** Origin provenance; omitted for synthetic fixtures. */
   origin?: 'local' | 'referenced';
   /** Exact unambiguous hosted-name evidence from the local snapshot. */

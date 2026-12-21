@@ -60,7 +60,7 @@ export function projectLocalPort(port: LocalGraphPort): FixturePort {
   return { id: safeRendererId('p', port.id), label: port.name, direction, side: direction === 'out' ? 'right' : 'left', localKind: port.kind };
 }
 
-export function projectLocalCardStatus(node: LocalGraphNode): Pick<ProjectedLocalNode, 'displayStatus' | 'displayQualifier' | 'statusKind' | 'hostKind' | 'hostDescription' | 'tooltip'> {
+export function projectLocalCardStatus(node: LocalGraphNode): Pick<ProjectedLocalNode, 'displayStatus' | 'displayQualifier' | 'statusKind' | 'hostKind' | 'iconHost' | 'hostDescription' | 'tooltip'> {
   let status: Pick<ProjectedLocalNode, 'displayStatus' | 'displayQualifier' | 'statusKind'>;
   if (node.origin === 'referenced') {
     switch (node.inspectionState) {
@@ -87,9 +87,12 @@ export function projectLocalCardStatus(node: LocalGraphNode): Pick<ProjectedLoca
   return { ...status, ...hostPresentation(node), tooltip: cardTooltip(node) };
 }
 
-function hostPresentation(node: LocalGraphNode): Pick<ProjectedLocalNode, 'hostKind' | 'hostDescription'> {
-  if (node.origin === 'local') return { hostKind: 'local', hostDescription: 'Hosted on this page’s Nodel server.' };
-  if (node.hostEvidence) return { hostKind: 'remote', hostDescription: `Advertised host: ${node.hostEvidence}.` };
+function hostPresentation(node: LocalGraphNode): Pick<ProjectedLocalNode, 'hostKind' | 'iconHost' | 'hostDescription'> {
+  if (node.origin === 'local') {
+    const servingHost = typeof window === 'undefined' ? '' : window.location.host;
+    return { hostKind: 'local', ...(servingHost ? { iconHost: servingHost } : {}), hostDescription: 'Hosted on this page’s Nodel server.' };
+  }
+  if (node.hostEvidence) return { hostKind: 'remote', iconHost: node.hostEvidence, hostDescription: `Advertised host: ${node.hostEvidence}.` };
   return { hostKind: 'unknown', hostDescription: 'Host location is unknown; no unambiguous distinct host was established.' };
 }
 

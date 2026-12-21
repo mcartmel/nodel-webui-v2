@@ -11,8 +11,6 @@
   --topology-card-edge: 135 148 164;
   --topology-card-edge-overview: 105 121 139;
   --topology-card-muted: 241 244 247;
-  --topology-card-header: 238 242 247;
-  --topology-card-muted-header: 222 229 237;
   --topology-card-secondary: 90 103 117;
   --topology-muted-text: 78 91 105;
   --topology-grid-opacity: 1;
@@ -34,8 +32,6 @@
   --topology-card-edge: 82 96 115;
   --topology-card-edge-overview: 120 136 157;
   --topology-card-muted: 31 38 48;
-  --topology-card-header: 54 63 76;
-  --topology-card-muted-header: 44 54 67;
   --topology-card-secondary: 163 175 187;
   --topology-muted-text: 184 197 210;
   --topology-grid-opacity: 1;
@@ -52,8 +48,6 @@
     --topology-card-text-paint: CanvasText;
     --topology-card-secondary-paint: CanvasText;
     --topology-muted-text-paint: CanvasText;
-    --topology-card-header-paint: color-mix(in srgb, Canvas 90%, CanvasText);
-    --topology-muted-header-paint: color-mix(in srgb, Canvas 80%, CanvasText);
     --topology-active-edge-paint: Highlight;
     --topology-membership-paint: LinkText;
     --topology-marquee-paint: color-mix(in srgb, LinkText 13%, transparent);

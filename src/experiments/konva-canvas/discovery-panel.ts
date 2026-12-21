@@ -2,6 +2,8 @@ import type { LocalGraph } from './local-graph';
 import type { RemoteEnrichmentBatch, RemoteEnrichmentResult, RemoteInventoryProgress } from './remote-enrichment';
 import { glyph, iconButton } from './canvas-controls';
 import type { RememberedHistoryWarning } from './remembered-map-model';
+import { presenceLabels, type OwnerDiagnostics, type TopologyDiagnostics, type WiringSample } from './topology-diagnostics';
+import { localGraphNodeId } from './local-graph';
 import './discovery-panel.css';
 
 const pageSize = 12;
@@ -69,6 +71,11 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
   let settled = false;
   let page = 0;
   let disposed = false;
+  let diagnostics: TopologyDiagnostics | undefined;
+  let inspectFault: ((ownerKey: string, sample: WiringSample) => boolean) | undefined;
+  let diagnosticsPage = 0;
+  let ageTimer: ReturnType<typeof setInterval> | undefined;
+  let unsubscribeDiagnostics: (() => void) | undefined;
   const results = new Map<string, AffectedResult>();
   const localResultKeys = new Set<string>();
   const historyWarnings = new Map<string, RememberedHistoryWarning>();
@@ -95,7 +102,13 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
   closeButton.type = 'button';
   closeButton.className = 'discovery-close nodel-button nodel-button-ghost';
   iconButton(closeButton, 'close', 'Close discovery details', 'Close');
-  header.append(title, closeButton);
+  const refresh = doc.createElement('button');
+  refresh.type = 'button';
+  refresh.className = 'nodel-button nodel-button-ghost discovery-refresh';
+  refresh.dataset.refreshTopology = '';
+  refresh.setAttribute('aria-label', 'Refresh topology');
+  refresh.append(glyph('undo'));
+  header.append(title, refresh, closeButton);
 
   const totals = doc.createElement('p');
   totals.className = 'discovery-total';
@@ -143,23 +156,42 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
   feedback.setAttribute('role', 'status');
   feedback.setAttribute('aria-live', 'polite');
   feedback.setAttribute('data-discovery-feedback', '');
+  const diagnosticsSection = doc.createElement('section');
+  diagnosticsSection.className = 'discovery-diagnostics';
+  diagnosticsSection.dataset.topologyDiagnostics = '';
+  const diagnosticsTitle = doc.createElement('h3'); diagnosticsTitle.textContent = 'Topology status';
+  const backgroundLabel = doc.createElement('label'); backgroundLabel.className = 'discovery-background';
+  const backgroundToggle = doc.createElement('input'); backgroundToggle.type = 'checkbox'; backgroundToggle.dataset.backgroundChecks = '';
+  backgroundLabel.append(backgroundToggle, doc.createTextNode(' Background checks'));
+  const diagnosticsSummary = doc.createElement('p'); diagnosticsSummary.className = 'discovery-diagnostics-summary'; diagnosticsSummary.dataset.diagnosticsSummary = '';
+  const diagnosticsList = doc.createElement('ul'); diagnosticsList.className = 'discovery-nodes discovery-diagnostics-list'; diagnosticsList.dataset.diagnosticsList = '';
+  const diagnosticsEmpty = doc.createElement('p'); diagnosticsEmpty.className = 'discovery-empty'; diagnosticsEmpty.textContent = 'No current discovery or binding issues.'; diagnosticsEmpty.dataset.diagnosticsEmpty = '';
+  const diagnosticsPagination = doc.createElement('nav'); diagnosticsPagination.className = 'discovery-pagination discovery-diagnostics-pagination';
+  diagnosticsPagination.setAttribute('aria-label', 'Topology issue pages');
+  const diagnosticsPrevious = doc.createElement('button'); diagnosticsPrevious.type = 'button'; diagnosticsPrevious.className = 'nodel-button nodel-button-ghost'; diagnosticsPrevious.textContent = 'Previous'; diagnosticsPrevious.dataset.diagnosticsPrevious = '';
+  const diagnosticsPageLabel = doc.createElement('span'); diagnosticsPageLabel.setAttribute('aria-live', 'polite'); diagnosticsPageLabel.dataset.diagnosticsPage = '';
+  const diagnosticsNext = doc.createElement('button'); diagnosticsNext.type = 'button'; diagnosticsNext.className = 'nodel-button nodel-button-ghost'; diagnosticsNext.textContent = 'Next'; diagnosticsNext.dataset.diagnosticsNext = '';
+  diagnosticsPagination.append(diagnosticsPrevious, diagnosticsPageLabel, diagnosticsNext);
+  diagnosticsSection.append(diagnosticsTitle, backgroundLabel, diagnosticsSummary, diagnosticsList, diagnosticsEmpty, diagnosticsPagination);
   panel.setAttribute('aria-labelledby', titleId);
   panel.setAttribute('role', 'dialog');
   panel.setAttribute('aria-modal', 'false');
   panel.classList.add('discovery-panel');
-  panel.replaceChildren(header, totals, strip, legend, caveats, listTitle, list, empty, pagination, feedback);
+  panel.replaceChildren(header, totals, strip, legend, caveats, diagnosticsSection, listTitle, list, empty, pagination, feedback);
   panel.hidden = true;
 
+  let membership: ReadonlyMap<string, unknown> | undefined;
   const buildCounts = (current: LocalGraph): Counts => {
     const nextCounts = emptyCounts();
     let referenced = 0;
     let scheduledLocal = 0;
     for (const node of current.nodes.values()) {
+      if (membership && !membership.has(node.key)) continue;
       if (node.origin === 'local') nextCounts.local += 1;
       else if (node.origin === 'referenced') referenced += 1;
       if (node.origin === 'local' && (node.bindingsRead === 'unread' || localResultKeys.has(node.key))) scheduledLocal += 1;
     }
-    nextCounts.total = current.nodes.size;
+    nextCounts.total = membership?.size ?? current.nodes.size;
     nextCounts.read = batchCounts.read;
     nextCounts.partial = batchCounts.partial;
     nextCounts.unreachable = batchCounts.unreachable;
@@ -187,8 +219,132 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
       render();
       feedback.textContent = '';
       title.focus({ preventScroll: true });
-    } else if (restoreFocus) toggle.focus({ preventScroll: true });
+      if (ageTimer !== undefined) clearInterval(ageTimer);
+      ageTimer = setInterval(() => { if (open && !disposed) render(); }, 30_000);
+    } else {
+      if (ageTimer !== undefined) clearInterval(ageTimer);
+      ageTimer = undefined;
+      if (restoreFocus) toggle.focus({ preventScroll: true });
+    }
   };
+
+  const age = (timestamp: number | undefined) => {
+    if (timestamp === undefined) return 'not yet';
+    const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+    const amount = seconds < 60 ? `${seconds}s` : seconds < 3600 ? `${Math.floor(seconds / 60)}m`
+      : seconds < 86_400 ? `${Math.floor(seconds / 3600)}h` : `${Math.floor(seconds / 86_400)}d`;
+    return `${amount} ago`;
+  };
+  const sampleIdentity = (sample: WiringSample) => JSON.stringify([sample.kind, sample.alias, sample.targetKey, sample.endpoint]);
+  const presenceText = (owner: OwnerDiagnostics, savedOnly = false) => owner.presence ? presenceLabels[owner.presence]
+        : owner.unavailable ? 'Inspection unavailable'
+          : savedOnly ? 'Last confirmed discovery (saved)' : owner.checking ? 'Discovery check in progress' : '';
+  const addressText = (owner: OwnerDiagnostics) => {
+    const address = owner.address;
+    if (!address) return '';
+    const labels: Record<typeof address.state, string> = {
+      selected: 'Bindings readable', conflict: 'Conflicting configurations', incomplete: 'Address comparison incomplete',
+      pending: 'Checking addresses', 'no-readable-configuration': 'Inspection unavailable'
+    };
+    const reasons: Record<typeof address.reason, string> = {
+      'only-complete': 'one complete binding read', agreement: 'advertised configurations agree',
+      'no-route': 'no advertised route', partial: 'only partial bindings were readable', 'read-failed': 'no complete binding read',
+      'unsafe-route': 'unsafe advertised route', 'mixed-content': 'blocked mixed-content route', 'address-limit': 'address limit reached',
+      'retained-limit': 'retained address evidence limit reached', 'discovery-limited': 'discovery comparison incomplete',
+      unattempted: 'comparison not finished', 'comparison-limit': 'comparison limit reached',
+      'identity-conflict': 'advertised identity conflict', 'configuration-disagreement': 'binding configurations disagree',
+      'unresolved-disagreement': 'previous configuration disagreement is unresolved', 'inventory-pending': 'inventory is still pending',
+      'lookup-required': 'address lookup required'
+    };
+    const label = labels[address.state];
+    return `${label} · ${reasons[address.reason]}${address.selected ? ` · selected ${address.selected}` : ''}${address.checkedAt !== undefined ? ` · checked ${age(address.checkedAt)}` : ''}`;
+  };
+  function renderDiagnostics() {
+    const active = doc.activeElement instanceof doc.defaultView!.HTMLElement ? doc.activeElement : undefined;
+    const activeOwner = active?.dataset.inspectOwner ?? active?.dataset.locateOwner;
+    const activeIdentity = active?.dataset.inspectIdentity;
+    const model = diagnostics;
+    diagnosticsSection.hidden = !model;
+    if (!model) return;
+    backgroundToggle.checked = model.background;
+    refresh.disabled = model.scanning;
+    refresh.setAttribute('aria-label', model.scanning ? 'Refreshing topology' : 'Refresh topology');
+    refresh.setAttribute('aria-busy', String(model.scanning));
+    const eligible = [...model.owners.values()].reduce((sum, owner) => sum + owner.eligible, 0);
+    const checked = [...model.owners.values()].reduce((sum, owner) => sum + owner.samples.length, 0);
+    const faultCount = [...model.owners.values()].reduce((sum, owner) => sum + owner.samples.filter((sample) => sample.fault).length, 0);
+    const lostCount = [...model.owners.values()].filter((owner) => owner.presence === 'lost').length;
+    diagnosticsSummary.textContent = [model.scanning ? 'Refreshing' : model.complete ? 'Pass complete' : 'Pass incomplete', `Inventory ${age(model.lastInventory)}`, `Full pass ${age(model.lastPass)}`, `Binding checks ${number(checked)}/${number(eligible)}`, `Lost nodes ${number(lostCount)}`, `Binding faults ${number(faultCount)}`].join(' · ');
+    const rows: { id: string; key: string; owner: OwnerDiagnostics; sample?: WiringSample; text: string }[] = [];
+    for (const [key, owner] of model.owners) {
+      const current = membership ? membership.has(key) : !!graph?.nodes.has(localGraphNodeId(key));
+      const savedOnly = !current && owner.lastConfirmedAt !== undefined && !owner.presence;
+      if (!results.has(key) && (owner.presence || owner.unavailable || owner.checking || owner.address || savedOnly)) {
+        rows.push({ id: `presence:${key}`, key, owner, text: [presenceText(owner, savedOnly), addressText(owner)].filter(Boolean).join(' · ') });
+      }
+      for (const sample of owner.samples) if (sample.fault) rows.push({ id: `fault:${key}:${sampleIdentity(sample)}`, key, owner, sample, text: `${sample.kind} ${sample.alias}: ${sample.reason || sample.state}` });
+    }
+    rows.sort((a, b) => a.owner.name.localeCompare(b.owner.name) || a.key.localeCompare(b.key) || Number(!!a.sample) - Number(!!b.sample) || (a.sample?.alias ?? '').localeCompare(b.sample?.alias ?? ''));
+    const pages = Math.max(1, Math.ceil(rows.length / pageSize));
+    diagnosticsPage = Math.min(diagnosticsPage, pages - 1);
+    diagnosticsEmpty.hidden = rows.length > 0;
+    diagnosticsList.hidden = rows.length === 0;
+    diagnosticsPagination.hidden = rows.length <= pageSize;
+    diagnosticsPageLabel.textContent = `Page ${diagnosticsPage + 1} of ${pages}`;
+    diagnosticsPrevious.disabled = diagnosticsPage === 0;
+    diagnosticsNext.disabled = diagnosticsPage >= pages - 1;
+    const visibleRows = rows.slice(diagnosticsPage * pageSize, (diagnosticsPage + 1) * pageSize);
+    const oldRows = new Map([...diagnosticsList.children].map((child) => [(child as HTMLElement).dataset.diagnosticRow ?? '', child as HTMLLIElement]));
+    const kept = new Set<string>();
+    visibleRows.forEach((row, index) => {
+      let li = oldRows.get(row.id);
+      if (!li) {
+        li = doc.createElement('li');
+        li.dataset.diagnosticRow = row.id;
+        const text = doc.createElement('div'); text.className = 'discovery-node-text';
+        const name = doc.createElement('strong'); name.dataset.diagnosticName = '';
+        const reason = doc.createElement('span'); reason.dataset.diagnosticReason = '';
+        text.append(name, reason);
+        const actions = doc.createElement('div'); actions.className = 'discovery-diagnostic-actions';
+        li.append(text, actions);
+      }
+      kept.add(row.id);
+      li.dataset.ownerKey = row.key;
+      const name = li.querySelector<HTMLElement>('[data-diagnostic-name]')!;
+      if (name.textContent !== row.owner.name) name.textContent = row.owner.name;
+      const reason = li.querySelector<HTMLElement>('[data-diagnostic-reason]')!;
+      const reasonText = row.sample
+        ? `${row.text} · checked ${age(row.sample.checkedAt)}`
+        : [row.text, row.owner.lastConfirmedAt !== undefined ? `confirmed ${age(row.owner.lastConfirmedAt)}` : '', `attempt ${age(row.owner.lastAttempt)}`, `checked ${age(row.owner.lastRead)}`].filter(Boolean).join(' · ');
+      if (reason.textContent !== reasonText) reason.textContent = reasonText;
+      const actions = li.querySelector<HTMLElement>('.discovery-diagnostic-actions')!;
+      const buttonSelector = row.sample ? '[data-inspect-owner]' : '[data-locate-owner]';
+      let button = actions.querySelector<HTMLButtonElement>(buttonSelector);
+      if (!button) {
+        button = doc.createElement('button'); button.type = 'button'; button.className = 'nodel-button nodel-button-ghost';
+        actions.replaceChildren(button);
+      }
+      if (row.sample) {
+        button.textContent = 'Inspect'; button.dataset.inspectOwner = row.key;
+        button.dataset.inspectIdentity = sampleIdentity(row.sample); button.dataset.inspectAlias = row.sample.alias;
+        button.dataset.inspectKind = row.sample.kind; button.dataset.discoveryControl = 'inspect';
+        button.setAttribute('aria-label', `Inspect ${row.sample.kind} binding ${row.sample.alias} on ${row.owner.name}`);
+      } else {
+        button.textContent = 'Locate'; button.dataset.locateOwner = row.key; button.dataset.discoveryControl = 'locate';
+        button.setAttribute('aria-label', `Locate ${row.owner.name}`);
+      }
+      if (diagnosticsList.children[index] !== li) diagnosticsList.insertBefore(li, diagnosticsList.children[index] ?? null);
+    });
+    for (const [id, row] of oldRows) if (!kept.has(id)) row.remove();
+    if (open && activeOwner) {
+      const target = activeIdentity
+        ? [...diagnosticsList.querySelectorAll<HTMLElement>('[data-inspect-owner]')]
+          .find((button) => button.dataset.inspectOwner === activeOwner && button.dataset.inspectIdentity === activeIdentity)
+        : [...diagnosticsList.querySelectorAll<HTMLElement>('[data-locate-owner]')]
+          .find((button) => button.dataset.locateOwner === activeOwner);
+      target?.focus({ preventScroll: true });
+    }
+  }
 
   function render() {
     const current = graph;
@@ -275,7 +431,13 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
         li.append(text, locateButton);
       }
       li.querySelector<HTMLElement>('[data-node-name]')!.textContent = owner.name;
-      li.querySelector<HTMLElement>('[data-node-reason]')!.textContent = owner.reason;
+      const diagnostic = diagnostics?.owners.get(owner.key);
+      const detail = diagnostic ? [diagnostic.address ? addressText(diagnostic) : owner.reason, presenceText(diagnostic), `last confirmed ${age(diagnostic.lastConfirmedAt)}`,
+        `last attempt ${age(diagnostic.lastAttempt)}`, diagnostic.samples.filter((sample) => sample.fault).length ? `${number(diagnostic.samples.filter((sample) => sample.fault).length)} binding faults` : '',
+        diagnostic.unavailable ? 'inspection unavailable' : '', diagnostic.checking ? 'checking' : '']
+        .filter(Boolean).join(' · ') : owner.reason;
+      const reason = li.querySelector<HTMLElement>('[data-node-reason]')!;
+      reason.textContent = detail;
       const locateButton = li.querySelector<HTMLButtonElement>('[data-locate-owner]')!;
       locateButton.dataset.locateOwner = owner.key;
       locateButton.setAttribute('aria-label', `Locate ${owner.name}`);
@@ -284,8 +446,15 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
     });
     const focusedOwner = doc.activeElement instanceof doc.defaultView!.HTMLElement
       ? doc.activeElement.closest<HTMLElement>('[data-owner-key]')?.dataset.ownerKey : undefined;
+    const focusedAlias = doc.activeElement instanceof doc.defaultView!.HTMLElement && doc.activeElement.dataset.inspectOwner
+      ? doc.activeElement.dataset.inspectAlias : undefined;
     list.replaceChildren(...rows);
-    if (focusedOwner) rows.find((row) => row.dataset.ownerKey === focusedOwner)?.querySelector<HTMLButtonElement>('[data-locate-owner]')?.focus({ preventScroll: true });
+    if (focusedOwner) {
+      const row = rows.find((item) => item.dataset.ownerKey === focusedOwner);
+      const focusedInspect = focusedAlias ? [...(row?.querySelectorAll<HTMLButtonElement>('[data-inspect-owner]') ?? [])]
+        .find((button) => button.dataset.inspectAlias === focusedAlias) : undefined;
+      (focusedInspect ?? row?.querySelector<HTMLButtonElement>('[data-locate-owner]'))?.focus({ preventScroll: true });
+    }
     list.hidden = rows.length === 0;
     empty.hidden = rows.length > 0;
     listTitle.hidden = rows.length === 0;
@@ -294,6 +463,7 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
     next.disabled = page >= pages - 1;
     pageLabel.textContent = `Page ${page + 1} of ${pages}`;
     toggle.setAttribute('aria-controls', panelId);
+    renderDiagnostics();
   }
 
   const onToggle = () => setOpen(!open, false);
@@ -310,6 +480,21 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
   const onClick = (event: Event) => {
     const target = event.target;
     if (!(target instanceof doc.defaultView!.Element)) return;
+    if (target.closest('[data-refresh-topology]')) { diagnostics?.refresh(); feedback.textContent = ''; return; }
+    if (target.closest('[data-diagnostics-previous]')) { diagnosticsPage = Math.max(0, diagnosticsPage - 1); render(); return; }
+    if (target.closest('[data-diagnostics-next]')) { diagnosticsPage += 1; render(); return; }
+    const inspect = target.closest<HTMLButtonElement>('[data-inspect-owner]');
+    if (inspect) {
+      const ownerKey = inspect.dataset.inspectOwner;
+      const owner = diagnostics?.owners.get(ownerKey ?? '');
+      const identity = inspect.dataset.inspectIdentity;
+      const sample = identity ? owner?.samples.find((item) => item.fault && sampleIdentity(item) === identity) : undefined;
+      if (ownerKey && sample?.fault) {
+        feedback.textContent = inspectFault?.(ownerKey, sample) ? '' : 'Binding is no longer available';
+        if (!feedback.textContent) setOpen(false, false);
+      }
+      return;
+    }
     const button = target.closest<HTMLButtonElement>('[data-locate-owner]');
     if (!button) return;
     const key = button.dataset.locateOwner;
@@ -317,6 +502,8 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
     feedback.textContent = locate(key) ? '' : 'Not on map yet';
     if (!feedback.textContent) setOpen(false, false);
   };
+  const onBackgroundChange = () => diagnostics?.setBackground(backgroundToggle.checked);
+  backgroundToggle.addEventListener('change', onBackgroundChange);
   toggle.addEventListener('click', onToggle);
   closeButton.addEventListener('click', onClose);
   previous.addEventListener('click', () => { page = Math.max(0, page - 1); render(); });
@@ -328,13 +515,24 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
   render();
 
   return {
-    update(nextGraph: LocalGraph, batch: RemoteEnrichmentBatch<LocalGraph>) {
+    bindDiagnostics(model: TopologyDiagnostics, inspect: (ownerKey: string, sample: WiringSample) => boolean) {
+      unsubscribeDiagnostics?.();
+      diagnostics = model;
+      inspectFault = inspect;
+      unsubscribeDiagnostics = model.subscribe(() => render());
+      render();
+    },
+    update(nextGraph: LocalGraph, batch: RemoteEnrichmentBatch<LocalGraph>, currentKeys?: ReadonlyMap<string, unknown>) {
       if (disposed) return;
       graph = nextGraph;
+      membership = currentKeys;
       latestInventory = batch.inventory;
       batchCounts = batch.counts;
+      if (batch.refresh) results.clear();
       for (const result of batch.results) {
         if (result.outcome !== 'cutoff' && result.source === 'local') localResultKeys.add(result.owner.key);
+        if (batch.refresh && !(currentKeys?.has(result.owner.key) ?? nextGraph.nodes.has(result.owner.id))) continue;
+        if (result.outcome === 'read') { results.delete(result.owner.key); continue; }
         const summary = resultSummary(result);
         if (summary) results.set(result.owner.key, summary);
       }
@@ -356,6 +554,9 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
       panel.removeEventListener('click', onClick);
       root.removeEventListener('keydown', onKeyDown);
       doc.removeEventListener('pointerdown', onOutside, true);
+      backgroundToggle.removeEventListener('change', onBackgroundChange);
+      if (ageTimer !== undefined) clearInterval(ageTimer);
+      unsubscribeDiagnostics?.();
       panel.replaceChildren(...priorChildren);
       panel.classList.remove('discovery-panel');
       panel.hidden = true;

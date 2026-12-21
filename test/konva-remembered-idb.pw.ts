@@ -607,8 +607,8 @@ async function wireFixture(page: Page, options: { failInventory?: boolean; empty
     } else if (pathname === '/nodes/Owner/REST/remote') {
       const original = options.mode === 'original';
       await route.fulfill({ json: original ? { actions: { Power: { node: 'Old Peer', action: 'On' } }, events: { Observe: { node: 'Old Peer', event: 'Ready' } } }
-        : { actions: { Power: { node: 'New Peer', action: 'Start' } } } });
-    } else if (pathname === '/nodes/NewPeer/REST/remote') await route.fulfill({ json: {} });
+        : { actions: { Power: { node: 'New Peer', action: 'Start' } }, events: {} } });
+    } else if (pathname === '/nodes/NewPeer/REST/remote') await route.fulfill({ json: { actions: {}, events: {} } });
     else if (pathname === '/nodes/Stranger/REST/remote') await route.fulfill({ status: 503, json: {} });
     else await route.fulfill({ status: 404, json: {} });
   });
@@ -869,8 +869,9 @@ for (const drag of [false, true]) test(`unrelated live enrichment preserves ${dr
     const path = new URL(route.request().url()).pathname;
     if (path === '/REST') await route.fulfill({ json: { nodes: { Owner: {}, 'Old Peer': {}, 'New Peer': {}, Stranger: {} } } });
     else if (path === '/REST/nodeURLs') await route.fulfill({ json: [] });
-    else if (path === '/nodes/Stranger/REST/remote') { await late; await route.fulfill({ json: {} }); }
-    else if (path === '/nodes/Owner/REST/remote') await route.fulfill({ json: { actions: { Power: { node: 'Old Peer', action: 'On' } } } });
+    else if (path === '/nodes/Stranger/REST/remote') { await late; await route.fulfill({ json: { actions: {}, events: {} } }); }
+    else if (path === '/nodes/Owner/REST/remote') await route.fulfill({ json: { actions: { Power: { node: 'Old Peer', action: 'On' } }, events: {} } });
+    else if (path.endsWith('/REST/remote')) await route.fulfill({ json: { actions: {}, events: {} } });
     else await route.fulfill({ json: {} });
   });
   try {
@@ -1000,9 +1001,9 @@ for (const scenario of ['partial', 'asymmetric', 'compact', 'pending pin'] as co
       await held;
       if (pathname === '/REST') return route.fulfill({ json: { nodes: scenario === 'pending pin' ? { Hub: {}, Source: {} } : { Hub: {}, Source: {}, Blocker: {} } } });
       if (pathname === '/REST/nodeURLs' || pathname === '/REST/nodeURLsForNode') return route.fulfill({ json: [] });
-      if (pathname === '/nodes/Hub/REST/remote') return route.fulfill({ json: { actions: outbound } });
-      if (pathname === '/nodes/Source/REST/remote') return route.fulfill({ json: { actions: inbound } });
-      if (pathname === '/nodes/Blocker/REST/remote' && scenario !== 'pending pin') return route.fulfill({ json: {} });
+      if (pathname === '/nodes/Hub/REST/remote') return route.fulfill({ json: { actions: outbound, events: {} } });
+      if (pathname === '/nodes/Source/REST/remote') return route.fulfill({ json: { actions: inbound, events: {} } });
+      if (pathname === '/nodes/Blocker/REST/remote' && scenario !== 'pending pin') return route.fulfill({ json: { actions: {}, events: {} } });
       throw new Error(`Unexpected fixture request ${route.request().method()} ${pathname}`);
     });
     await page.goto(`${origin}${TOPOLOGY}?source=local&previewMs=0`);
@@ -1178,7 +1179,11 @@ test('real-mode default reload paints and persists remembered map without an opt
     expect(old.text).not.toContain('On');
     expect(old.text).not.toContain('Ready');
     expect(old.bins).toEqual(['Remove Old Peer from saved map']);
-    expect([...requests].sort()).toEqual(['GET /REST', 'GET /nodes/NewPeer/REST/remote', 'GET /nodes/Owner/REST/remote', 'POST /REST/nodeURLs'].sort());
+    // A rolling status sample can follow the owner's first configuration read.
+    // Keep checking the exact discovery reads and allow only that separate GET.
+    const statusRequest = 'GET /nodes/Owner/REST/remoteActions';
+    expect(requests.filter(request => request === statusRequest).length).toBeLessThanOrEqual(1);
+    expect(requests.filter(request => request !== statusRequest).sort()).toEqual(['GET /REST', 'GET /nodes/NewPeer/REST/remote', 'GET /nodes/Owner/REST/remote', 'POST /REST/nodeURLs'].sort());
     await page.reload();
     await expect(page.locator('[data-fixture-summary]')).toContainText('1 live wires · 0 last-known wires');
     expect((await scene(page)).cards.find(card => card.text.includes('Owner'))).toMatchObject({ x: owner.x, y: owner.y });
@@ -1450,12 +1455,12 @@ test('a tall pending pin is revealed exactly without overlapping an auto-placed 
     }
     if (pathname === '/nodes/Owner/REST/remote') {
       await ownerHold;
-      return route.fulfill({ json: { actions: { Power: { node: 'Target', action: 'Go' } } } });
+      return route.fulfill({ json: { actions: { Power: { node: 'Target', action: 'Go' } }, events: {} } });
     }
     if (pathname === '/nodes/Delayed/REST/remote') {
       await discoveryHold;
       const actions = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`Alias${i}`, { node: 'Reserved', action: `Port${i}` }]));
-      return route.fulfill({ json: { actions } });
+      return route.fulfill({ json: { actions, events: {} } });
     }
     return route.fulfill({ json: [] });
   });
@@ -1566,8 +1571,8 @@ test('accepted alternate owner route retains current assignments without erasing
       { node: 'Owner', name: 'Rejected Identity', address: `${origin}/nodes/RejectedIdentity/` },
       { node: 'New Peer', address: `${origin}/nodes/NewPeer/` }
     ] });
-    if (pathname === '/nodes/Owner/REST/remote') return route.fulfill({ json: { actions: { Power: { node: 'New Peer', action: 'Start' } } } });
-    if (pathname === '/nodes/NewPeer/REST/remote') return route.fulfill({ json: {} });
+    if (pathname === '/nodes/Owner/REST/remote') return route.fulfill({ json: { actions: { Power: { node: 'New Peer', action: 'Start' } }, events: {} } });
+    if (pathname === '/nodes/NewPeer/REST/remote') return route.fulfill({ json: { actions: {}, events: {} } });
     return route.fulfill({ status: 404, json: {} });
   });
   const baseline = await context.newPage();
@@ -3044,7 +3049,8 @@ test('resize save lease blocks native, wheel and keyboard paging until the cut p
     const { pathname } = new URL(route.request().url());
     if (pathname === '/REST') return route.fulfill({ json: { nodes: { Owner: {}, Peer: {} } } });
     if (pathname === '/nodes/Peer/REST/remote') return route.fulfill({ json: { actions: Object.fromEntries(Array.from({ length: 20 }, (_, i) =>
-      [`Alias ${i}`, { node: 'Owner', action: `Receive ${i}` }])) } });
+      [`Alias ${i}`, { node: 'Owner', action: `Receive ${i}` }])), events: {} } });
+    if (pathname.endsWith('/REST/remote')) return route.fulfill({ json: { actions: {}, events: {} } });
     return route.fulfill({ json: pathname.startsWith('/nodes/') ? {} : [] });
   });
   await page.goto(`${origin}${TOPOLOGY}?source=local&previewMs=0&portWindows=D`);
@@ -3102,7 +3108,8 @@ for (const evidence of ['incomplete', 'authoritative'] as const) {
       await held;
       if (pathname === '/REST') return route.fulfill({ json: { nodes: { Owner: {}, Peer: {} } } });
       if (pathname === '/nodes/Owner/REST/remote') return route.fulfill({ json: { actions: { 'Alias 0': { node: 'Peer', action: 'Receive' },
-        ...(evidence === 'incomplete' ? { Broken: { node: 'Peer', action: 42 } } : {}) } } });
+        ...(evidence === 'incomplete' ? { Broken: { node: 'Peer', action: 42 } } : {}) }, events: {} } });
+      if (pathname.endsWith('/REST/remote')) return route.fulfill({ json: { actions: {}, events: {} } });
       return route.fulfill({ json: pathname.startsWith('/nodes/') ? {} : [] });
     });
     try {
@@ -3154,7 +3161,8 @@ test('custom size v2 roundtrip into a fresh profile before discovery: pin, block
       requests.push(`${route.request().method()} ${pathname}`);
       await hold;
       if (pathname === '/REST') return route.fulfill({ json: { nodes: { Owner: {}, 'New Peer': {}, Blocker: {} } } });
-      if (pathname === '/nodes/Owner/REST/remote') return route.fulfill({ json: { actions: { ExactAlias: { node: 'New Peer', action: 'ExactEndpoint' } } } });
+      if (pathname === '/nodes/Owner/REST/remote') return route.fulfill({ json: { actions: { ExactAlias: { node: 'New Peer', action: 'ExactEndpoint' } }, events: {} } });
+      if (pathname.endsWith('/REST/remote')) return route.fulfill({ json: { actions: {}, events: {} } });
       return route.fulfill({ json: pathname.startsWith('/nodes/') ? {} : [] });
     });
     try {

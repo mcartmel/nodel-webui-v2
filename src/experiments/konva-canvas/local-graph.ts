@@ -143,6 +143,8 @@ export interface LocalGraphConnection {
   kind: LocalBindingKind;
   fromPortId: string;
   toPortId: string;
+  /** Last known assignment, not confirmed by the owner's latest accepted result. */
+  historical?: boolean;
 }
 
 export interface LocalGraphConflict {
@@ -163,6 +165,8 @@ export interface LocalGraph {
 }
 
 const conflictIndexes = new WeakMap<LocalGraph, Set<string>>();
+const incompleteByOwner = new WeakMap<LocalGraph, Map<string, number>>();
+const exactAssignments = new WeakMap<LocalGraphConnection, { readonly targetName: string; readonly endpoint: string }>();
 
 const tupleId = (...parts: string[]): string => JSON.stringify(parts);
 const compareText = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
@@ -187,6 +191,130 @@ function conflictIdentity(conflict: LocalGraphConflict): string {
   return tupleId(conflict.ownerId, conflict.kind, nameIdentity(conflict.alias));
 }
 
+export const localGraphNodeId = (key: string): string => tupleId('node', key);
+export const localGraphPortId = (key: string, kind: LocalPortKind, name: string): string => tupleId('port', key, kind, nameIdentity(name));
+export const localGraphBindingId = (key: string, kind: LocalBindingKind, alias: string): string => tupleId('binding', key, kind, nameIdentity(alias));
+
+/** Exact assignment spellings are independent of shared node/port display labels. */
+export const localGraphExactAssignment = (row: LocalGraphConnection) => exactAssignments.get(row);
+
+class GraphOwnerIndex {
+  readonly connections = new Map<string, Set<string>>();
+  readonly portUses = new Map<string, number>();
+  private readonly conflictsByOwner = new Map<string, Set<string>>();
+  private readonly conflictSlots = new Map<string, number>();
+
+  constructor(private readonly graph: LocalGraph) {
+    for (const connection of graph.connections.values()) this.addConnection(connection);
+    for (let i = 0; i < graph.conflicts.length; i++) this.addConflict(graph.conflicts[i]!, i);
+  }
+
+  addConnection(row: LocalGraphConnection): void {
+    GraphOwnerIndex.addMember(this.connections, row.ownerId, row.id);
+    for (const id of [row.fromPortId, row.toPortId]) this.portUses.set(id, (this.portUses.get(id) ?? 0) + 1);
+  }
+
+  removeConnection(row: LocalGraphConnection): void {
+    const owned = this.connections.get(row.ownerId);
+    if (owned?.delete(row.id) && !owned.size) this.connections.delete(row.ownerId);
+    for (const id of [row.fromPortId, row.toPortId]) {
+      const count = this.portUses.get(id) ?? 0;
+      if (count <= 1) this.portUses.delete(id);
+      else this.portUses.set(id, count - 1);
+    }
+  }
+
+  addConflict(row: LocalGraphConflict, slot: number): void {
+    const key = conflictIdentity(row);
+    GraphOwnerIndex.addMember(this.conflictsByOwner, row.ownerId, key);
+    this.conflictSlots.set(key, slot);
+  }
+
+  replaceConflicts(ownerId: string, rows: readonly LocalGraphConflict[]): boolean {
+    const old = this.conflictsByOwner.get(ownerId);
+    if ((old?.size ?? 0) === rows.length && rows.every((row) => {
+      const slot = this.conflictSlots.get(conflictIdentity(row));
+      const prior = slot === undefined ? undefined : this.graph.conflicts[slot];
+      return prior?.alias === row.alias && prior.rows === row.rows;
+    })) return false;
+
+    // Swap-remove the owner's entries; other owners' conflict slots stay indexed.
+    const keys = conflictIndexes.get(this.graph) ?? new Set(this.conflictSlots.keys());
+    conflictIndexes.set(this.graph, keys);
+    const conflicts = this.graph.conflicts;
+    for (const key of old ?? []) {
+      const slot = this.conflictSlots.get(key)!;
+      const last = conflicts.pop()!;
+      if (slot < conflicts.length) {
+        conflicts[slot] = last;
+        this.conflictSlots.set(conflictIdentity(last), slot);
+      }
+      this.conflictSlots.delete(key);
+      keys.delete(key);
+    }
+    this.conflictsByOwner.delete(ownerId);
+    for (const row of rows) {
+      const key = conflictIdentity(row);
+      if (keys.has(key)) continue;
+      keys.add(key);
+      this.addConflict(row, conflicts.push(row) - 1);
+    }
+    return true;
+  }
+
+  private static addMember(index: Map<string, Set<string>>, owner: string, key: string): void {
+    let set = index.get(owner);
+    if (!set) index.set(owner, set = new Set());
+    set.add(key);
+  }
+}
+
+const ownerIndexes = new WeakMap<LocalGraph, GraphOwnerIndex>();
+
+/** Lazily index the current graph, never an earlier startup snapshot. Startup writes
+ * maintain an already warm index but do not pay to create one on the first-paint path. */
+export function localGraphOwnerIndex(graph: LocalGraph): GraphOwnerIndex {
+  let index = ownerIndexes.get(graph);
+  if (!index) ownerIndexes.set(graph, index = new GraphOwnerIndex(graph));
+  return index;
+}
+
+export function writeLocalGraphConnection(graph: LocalGraph, row: LocalGraphConnection, historical = row.historical): void {
+  const { historical: _prior, ...copy } = row;
+  const connection = historical ? { ...copy, historical } : copy;
+  const exact = exactAssignments.get(row);
+  if (exact) exactAssignments.set(connection, exact);
+  const prior = graph.connections.get(row.id);
+  graph.connections.set(row.id, connection);
+  if (prior?.ownerId === row.ownerId && prior.fromPortId === row.fromPortId && prior.toPortId === row.toPortId) return;
+  const index = ownerIndexes.get(graph);
+  if (prior) index?.removeConnection(prior);
+  index?.addConnection(connection);
+}
+
+export function removeLocalGraphConnection(graph: LocalGraph, row: LocalGraphConnection): void {
+  if (graph.connections.delete(row.id)) ownerIndexes.get(graph)?.removeConnection(row);
+}
+
+export function replaceLocalGraphOwnerDiagnostics(graph: LocalGraph, ownerId: string,
+  conflicts: readonly LocalGraphConflict[], incomplete: number): boolean {
+  const changed = localGraphOwnerIndex(graph).replaceConflicts(ownerId, conflicts);
+  const previous = incompleteByOwner.get(graph)?.get(ownerId) ?? 0;
+  if (previous === incomplete) return changed;
+  recordIncomplete(graph, ownerId, incomplete - previous);
+  return true;
+}
+
+function recordIncomplete(graph: LocalGraph, ownerId: string, difference: number): void {
+  if (!difference) return;
+  let counts = incompleteByOwner.get(graph);
+  if (!counts) incompleteByOwner.set(graph, counts = new Map<string, number>());
+  const count = (counts.get(ownerId) ?? 0) + difference;
+  if (count) counts.set(ownerId, count);
+  else counts.delete(ownerId);
+  graph.incompleteAssignments += difference;
+}
+
 /** Java SimpleName matching key, retaining opaque names as exact identities. */
 export function localNodeKey(name: string): string {
   const reduced = usableNameKey(name);
@@ -209,7 +337,8 @@ function reconstructLocalGraph(snapshot: LocalSnapshot, followUpOwners?: Map<str
   const ports = new Map<string, LocalGraphPort>();
   const connections = new Map<string, LocalGraphConnection>();
   const conflicts: LocalGraphConflict[] = [];
-  let incompleteAssignments = 0;
+  const incomplete = new Map<string, number>();
+  const markIncomplete = (id: string) => incomplete.set(id, (incomplete.get(id) ?? 0) + 1);
 
   const canonicalOwners = new Map<string, { names: Set<string>; owners: LocalOwnerSnapshot[] }>();
   for (const owner of snapshot.locals) {
@@ -226,7 +355,7 @@ function reconstructLocalGraph(snapshot: LocalSnapshot, followUpOwners?: Map<str
     const readState: LocalReadState = ambiguousLocalKeys.has(key) || group.owners.some((owner) => owner.readState === 'unread') ? 'unread'
       : group.owners.some((owner) => owner.readState === 'partial') ? 'partial'
         : group.owners.some((owner) => owner.readState === 'read') ? 'read' : 'not-requested';
-    const id = tupleId('node', key);
+    const id = localGraphNodeId(key);
     const pathEvidence = group.owners.map(({ localPathName }) => localPathName);
     const pathBlocked = pathEvidence.some((pathName) => pathName === null);
     const explicitPathNames = pathEvidence.filter((pathName): pathName is string => typeof pathName === 'string');
@@ -239,19 +368,19 @@ function reconstructLocalGraph(snapshot: LocalSnapshot, followUpOwners?: Map<str
 
   const ensureReferenced = (name: string): LocalGraphNode => {
     const key = localNodeKey(name);
-    const existing = nodes.get(tupleId('node', key));
+    const existing = nodes.get(localGraphNodeId(key));
     if (existing) {
       const existingUsable = isUsableNodeName(existing.name);
       const incomingUsable = isUsableNodeName(name);
       if (existing.origin === 'referenced' && incomingUsable && (!existingUsable || compareText(name, existing.name) < 0)) existing.name = name;
       return existing;
     }
-    const node: LocalGraphNode = { id: tupleId('node', key), key, name, origin: 'referenced', bindingsRead: 'not-requested' };
+    const node: LocalGraphNode = { id: localGraphNodeId(key), key, name, origin: 'referenced', bindingsRead: 'not-requested' };
     nodes.set(node.id, node);
     return node;
   };
   const ensurePort = (node: LocalGraphNode, kind: LocalPortKind, name: string, evidence: LocalGraphPort['evidence']): LocalGraphPort => {
-    const id = tupleId('port', node.key, kind, nameIdentity(name));
+    const id = localGraphPortId(node.key, kind, name);
     const old = ports.get(id);
     if (old) return old;
     const port = { id, nodeId: node.id, kind, name, evidence };
@@ -266,14 +395,14 @@ function reconstructLocalGraph(snapshot: LocalSnapshot, followUpOwners?: Map<str
     .sort((a, b) => compareText(a.key, b.key) || compareText(a.owner.name, b.owner.name));
   for (const { key, owner: ownerSnapshot } of byOwner) {
     if (ambiguousLocalKeys.has(key)) continue;
-    const owner = nodes.get(tupleId('node', key))!;
+    const owner = nodes.get(localGraphNodeId(key))!;
     for (const [kind, rows] of [['action', ownerSnapshot.actions], ['event', ownerSnapshot.events]] as const) {
       const aliasGroups = new Map<string, LocalAssignmentRow[]>();
       for (const row of stableRows(rows)) {
         if (ownerSnapshot.readState !== 'read' && ownerSnapshot.readState !== 'partial') continue;
         const aliasKey = usableNameKey(row.alias);
         if (!aliasKey) {
-          incompleteAssignments += 1;
+          markIncomplete(owner.id);
           markPartial(owner);
           continue;
         }
@@ -286,6 +415,9 @@ function reconstructLocalGraph(snapshot: LocalSnapshot, followUpOwners?: Map<str
         const signatures = new Set(group.map((row) => {
           return tupleId(assignmentValueIdentity(row.node), assignmentValueIdentity(row.endpoint), String(Boolean(row.malformed)));
         }));
+        // Even agreeing canonical aliases do not prove complete enumeration.
+        // Keep their positive row when unambiguous, but retain prior omissions.
+        if (group.length > 1) markPartial(owner);
         const alias = preferredSpelling(group.map((row) => row.alias)) ?? group[0]!.alias;
         if (signatures.size > 1) {
           conflicts.push({ ownerId: owner.id, alias, kind, rows: group.length });
@@ -293,7 +425,7 @@ function reconstructLocalGraph(snapshot: LocalSnapshot, followUpOwners?: Map<str
           continue;
         }
         if (group.some((row) => row.malformed)) {
-          incompleteAssignments += 1;
+          markIncomplete(owner.id);
           markPartial(owner);
           continue;
         }
@@ -305,13 +437,25 @@ function reconstructLocalGraph(snapshot: LocalSnapshot, followUpOwners?: Map<str
         // Unset rows are ordinary configuration, not malformed reads, and must
         // not create a provisional target or affect the frozen lookup worklist.
         if (!targetKey && !endpointKey) {
-          if ((targetName?.length ?? 0) > 0 || (endpoint?.length ?? 0) > 0) { incompleteAssignments += 1; markPartial(owner); }
+          if ((targetName?.length ?? 0) > 0 || (endpoint?.length ?? 0) > 0) { markIncomplete(owner.id); markPartial(owner); }
+          continue;
+        }
+        if (!targetKey && endpointKey) {
+          // Endpoint-only rows are not evidence that an existing alias was
+          // explicitly unset; they are incomplete configuration data.
+          markIncomplete(owner.id);
+          markPartial(owner);
+          continue;
+        }
+        if (targetName !== undefined && targetName.length > 0 && !endpoint && !isUsableNodeName(targetName)) {
+          markIncomplete(owner.id);
+          markPartial(owner);
           continue;
         }
         if (!targetKey || !targetName || !endpointKey || !endpoint) {
           const invalidNode = targetName !== undefined && targetName.length > 0 && !targetKey;
           const invalidEndpoint = endpoint !== undefined && endpoint.length > 0 && !endpointKey;
-          if (invalidNode || invalidEndpoint) { incompleteAssignments += 1; markPartial(owner); }
+          if (invalidNode || invalidEndpoint) { markIncomplete(owner.id); markPartial(owner); }
           continue;
         }
 
@@ -322,8 +466,10 @@ function reconstructLocalGraph(snapshot: LocalSnapshot, followUpOwners?: Map<str
         const endpointPort = ensurePort(target, localKind, endpoint, 'referenced-endpoint');
         const from = kind === 'action' ? aliasPort : endpointPort;
         const to = kind === 'action' ? endpointPort : aliasPort;
-        const id = tupleId('binding', owner.key, kind, nameIdentity(alias));
-        connections.set(id, { id, ownerId: owner.id, alias, kind, fromPortId: from.id, toPortId: to.id });
+        const id = localGraphBindingId(owner.key, kind, alias);
+        const connection = { id, ownerId: owner.id, alias, kind, fromPortId: from.id, toPortId: to.id };
+        connections.set(id, connection);
+        exactAssignments.set(connection, { targetName, endpoint });
         if (followUpOwners && target.origin === 'referenced') {
           // A single non-conflicting row must disclose all three usable names.
           // Display can merge equivalent spellings, but cannot grant discovery.
@@ -355,7 +501,10 @@ function reconstructLocalGraph(snapshot: LocalSnapshot, followUpOwners?: Map<str
     .filter((node) => node.origin === 'referenced' && Boolean(usableNameKey(node.name)) && isUsableNodeName(node.name))
     .sort((a, b) => compareText(a.key, b.key))
     .map((node) => Object.freeze({ id: node.id, key: node.key, name: node.name })));
+  let incompleteAssignments = 0;
+  for (const count of incomplete.values()) incompleteAssignments += count;
   const graph = { nodes, ports, connections, conflicts, incompleteAssignments, eligibleRemoteOwners };
+  if (incomplete.size) incompleteByOwner.set(graph, incomplete);
   conflictIndexes.set(graph, new Set(conflicts.map(conflictIdentity)));
   return graph;
 }
@@ -372,11 +521,13 @@ export function prepareRemoteOwnerInspection(
       if (value === null || typeof value !== 'object' || Array.isArray(value)) return { alias, malformed: true };
       const record = value as Record<string, unknown>;
       const endpoint = record[kind];
+      const opposite = record[kind === 'action' ? 'event' : 'action'];
       return {
         alias,
         ...(typeof record.node === 'string' ? { node: record.node } : {}),
         ...(typeof endpoint === 'string' ? { endpoint } : {}),
-        ...((Object.hasOwn(record, 'node') && typeof record.node !== 'string') || (Object.hasOwn(record, kind) && typeof endpoint !== 'string') ? { malformed: true } : {})
+        ...((Object.hasOwn(record, 'node') && typeof record.node !== 'string') ||
+          (Object.hasOwn(record, kind) && typeof endpoint !== 'string') || (opposite != null && opposite !== '') ? { malformed: true } : {})
       };
     });
   const followUps = inventory ? new Map<string, RemoteEnrichmentOwner>() : undefined;
@@ -553,7 +704,7 @@ export function applyRemoteOwnerDelta(
   }
   for (const [id, incoming] of delta.connections) {
     if (!graph.connections.has(id)) {
-      graph.connections.set(id, { ...incoming });
+      writeLocalGraphConnection(graph, incoming);
       changedConnections.add(id);
     } else {
       const existing = graph.connections.get(id)!;
@@ -567,9 +718,10 @@ export function applyRemoteOwnerDelta(
     const key = conflictIdentity(conflict);
     if (conflictIndex.has(key)) continue;
     conflictIndex.add(key);
-    graph.conflicts.push(conflict);
+    const slot = graph.conflicts.push(conflict) - 1;
+    ownerIndexes.get(graph)?.addConflict(conflict, slot);
   }
-  graph.incompleteAssignments += delta.incompleteAssignments;
+  recordIncomplete(graph, ownerId, delta.incompleteAssignments);
   const stateChange = setRemoteOwnerState(graph, ownerId, { inspection: outcome });
   if (stateChange.nodeIds.length) changedNodes.add(ownerId);
   return {

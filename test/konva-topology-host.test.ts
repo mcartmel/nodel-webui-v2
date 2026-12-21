@@ -12,6 +12,7 @@ const doubles = vi.hoisted(() => {
     backup: { snapshot: vi.fn(() => ({ layout: { cards: new Map() }, revision: 0, durable: false })), apply: async () => ({ status: 'obsolete' }) }
   };
   const canvas = {
+    bindDiagnostics: vi.fn(), inspectFault: vi.fn(),
     setNodeDestinations: vi.fn(),
     replayAfterLayout: vi.fn(() => false),
     mountSynthetic: vi.fn(() => true), createLocalRenderer: vi.fn(async () => localView), createRememberedLocalRenderer: vi.fn(),

@@ -7,9 +7,12 @@ import { cardHeight, NODE_WIDTH, portPoint, type FixtureNode } from '../src/expe
 import { directCurves } from '../src/experiments/konva-canvas/direct-wires';
 import { LocalEnrichmentProjection, restrictLocalGraphProjection, type LocalCardPatch } from '../src/experiments/konva-canvas/local-enrichment-projection';
 import { LocalFraming } from '../src/experiments/konva-canvas/local-framing';
-import { applyRemoteDiscovery, buildLocalGraph, localNodeKey, prepareRemoteOwnerInspection, type LocalGraph } from '../src/experiments/konva-canvas/local-graph';
+import { applyRemoteDiscovery, applyRemoteEnrichmentResult, buildLocalGraph, localNodeKey, prepareRemoteOwnerInspection, type LocalGraph } from '../src/experiments/konva-canvas/local-graph';
 import { disconnectedInventoryAnchor, disconnectedInventorySlotPitch, selectLocalGraphMembership } from '../src/experiments/konva-canvas/local-placement';
 import { localCardId, projectLocalGraph, type ProjectedLocalEdge } from '../src/experiments/konva-canvas/local-projection';
+import { isOwnerRefreshObservation, RememberedProjection } from '../src/experiments/konva-canvas/remembered-projection';
+import { RememberedViewState } from '../src/experiments/konva-canvas/remembered-view-state';
+import { rememberedOwnerEvidence } from '../src/experiments/konva-canvas/remembered-map-evidence';
 import { createRemoteEnrichmentReaders, startRemoteEnrichment, type RemoteEnrichmentBatch, type RemoteEnrichmentResult } from '../src/experiments/konva-canvas/remote-enrichment';
 
 function harness() {
@@ -39,6 +42,207 @@ function harness() {
 }
 
 describe('Konva enrichment projection', () => {
+  it('retains remote history only on explicit retirement, and ignores mismatched owner refreshes', () => {
+    const name = 'Remote owner', key = localNodeKey(name), id = JSON.stringify(['node', key]);
+    const owner = { id, key, name };
+    const discovery = { owner, lookupState: 'found' as const, hostEvidence: 'peer.example.test' };
+    const read: RemoteEnrichmentResult<LocalGraph> = { ...discovery, source: 'remote', issues: [], attempts: [],
+      ...prepareRemoteOwnerInspection(owner, { actions: { Power: { node: 'Target', action: 'On' } } }) };
+    const makeGraph = () => {
+      const graph = buildLocalGraph({ locals: [] });
+      applyRemoteDiscovery(graph, discovery);
+      applyRemoteEnrichmentResult(graph, read);
+      return graph;
+    };
+    const liveGraph = makeGraph(), savedGraph = makeGraph();
+    const initial = projectLocalGraph(liveGraph);
+    const live = new LocalEnrichmentProjection(liveGraph, initial);
+    const liveNodes = new Map<string, FixtureNode>(initial.nodes.map(node => [node.id, node]));
+    const liveWires = new Map(initial.edges.map(wire => [wire.id, wire]));
+    const scene = { nodes: liveNodes,
+      patchCard: vi.fn((patch: LocalCardPatch) => {
+        const card = liveNodes.get(patch.id)!;
+        Object.assign(card, patch);
+        if (patch.iconHost === undefined) delete card.iconHost;
+        return [];
+      }),
+      addCard: vi.fn(), addWire: vi.fn(),
+      patchWire: vi.fn((wire: ProjectedLocalEdge) => { liveWires.set(wire.id, wire); }),
+      removeWire: vi.fn((wire: string) => { liveWires.delete(wire); }) };
+    const state = new RememberedViewState();
+    const staged = vi.spyOn(state, 'stage');
+    const saved = new RememberedProjection(state, () => true);
+    saved.attach(savedGraph, [rememberedOwnerEvidence(read)], 1);
+    const place = () => ({ x: 4, y: 8 });
+    const savedInitial = saved.take(720, place);
+    const card = liveNodes.get(localCardId(id))!;
+    const savedCard = (cut: ReturnType<typeof saved.take>) => cut.cards.find(node => node.logicalKey === key);
+    const liveWire = () => [...liveWires.values()][0];
+    const batch = (overrides: Partial<RemoteEnrichmentBatch<LocalGraph>>): RemoteEnrichmentBatch<LocalGraph> => ({
+      refresh: true, results: [], discoveries: [], paused: false, ...overrides,
+      inventory: { state: 'complete', local: 'known', coverage: 'HTTP advertisements only', rows: 0, advertised: 0, discardedRows: 0, omittedAdmissions: 0 },
+      counts: { total: 1, read: 0, partial: 0, pending: 0, unsuccessful: 0, unreachable: 0, unresolved: 0, invalid: 0, lookupFailed: 0, noRoute: 0 }
+    });
+    const savedCut = (overrides: Partial<RemoteEnrichmentBatch<LocalGraph>>, at: number) =>
+      saved.take(720, place, 0, 0, false, saved.patch(batch(overrides), at));
+    expect(card.iconHost).toBe(discovery.hostEvidence);
+    expect(savedCard(savedInitial)?.iconHost).toBe(discovery.hostEvidence);
+
+    const stale = { ...read, source: 'local' as const };
+    staged.mockClear();
+    expect(isOwnerRefreshObservation(liveGraph, stale)).toBe(false);
+    expect(live.applyRefresh(stale, scene)).toEqual(new Set());
+    expect(saved.patch(batch({ results: [stale] }), 2)).toEqual({ cards: new Set(), wires: new Set() });
+    expect(isOwnerRefreshObservation(savedGraph, stale)).toBe(false);
+    expect(scene.patchCard).not.toHaveBeenCalled();
+    expect(scene.patchWire).not.toHaveBeenCalled();
+    expect(staged).not.toHaveBeenCalled();
+
+    const noRoute: RemoteEnrichmentResult<LocalGraph> = { owner, source: 'remote', outcome: 'unsuccessful', reason: 'no-route',
+      lookupState: 'no-route', hostEvidence: null, issues: [], attempts: [] };
+    live.applyRefresh(noRoute, scene);
+    const noRouteCut = savedCut({ results: [noRoute] }, 3);
+    expect(card.lastSeenAt).toBeUndefined();
+    expect(savedCard(noRouteCut)?.lastSeenAt).toBeUndefined();
+    expect(liveWire()?.historical).toBe(true);
+    expect(noRouteCut.wires[0]?.edge?.historical).toBe(true);
+
+    // A later good read re-establishes the host and solid wire. Authoritative
+    // retirement then preserves both cards and last-known assignments in place.
+    live.applyRefresh(read, scene);
+    savedCut({ results: [read] }, 4);
+    staged.mockClear();
+    const retiredKeys = new Set([key]);
+    live.retireRemoteOwners(retiredKeys, scene);
+    const retired = savedCut({ retiredKeys, results: [noRoute] }, 5);
+    expect(liveNodes.get(card.id)).toBe(card);
+    expect(card.lastSeenAt).toEqual(expect.any(Number));
+    expect(card.iconHost).toBeUndefined();
+    expect(savedCard(retired)).toMatchObject({ lastSeenAt: 4, hostKind: 'unknown', origin: 'referenced' });
+    expect(savedCard(retired)?.iconHost).toBeUndefined();
+    expect(liveWire()?.historical).toBe(true);
+    expect(retired.wires[0]?.edge?.historical).toBe(true);
+    expect(liveGraph.connections.size).toBe(1);
+    expect(savedGraph.connections.size).toBe(1);
+    expect(scene.removeWire).not.toHaveBeenCalled();
+    expect(staged.mock.calls.flatMap(([delta]) => [...(delta.cards?.values() ?? []), ...(delta.assignments?.values() ?? [])])).not.toContain(null);
+
+    expect(savedCut({ retiredKeys, results: [noRoute] }, 6)).toEqual({ cards: [], wires: [] });
+    live.applyDiscoveries([discovery], scene, true);
+    const returned = savedCut({ discoveries: [discovery] }, 7);
+    expect(card.lastSeenAt).toBeUndefined();
+    expect(savedCard(returned)?.lastSeenAt).toBeUndefined();
+    expect(savedCard(returned)?.iconHost).toBe(discovery.hostEvidence);
+    expect(liveWire()?.historical).toBe(true); // Discovery alone cannot solidify old bindings.
+    live.retireRemoteOwners(retiredKeys, scene);
+    savedCut({ retiredKeys }, 8);
+    expect(saved.clearHistory()).toEqual([card.id]); // Explicit clear, not omission, may remove it.
+  });
+
+  it('publishes equivalent atomic refreshes with and without remembered storage', () => {
+    const a = { id: JSON.stringify(['node', localNodeKey('A')]), key: localNodeKey('A'), name: 'A' };
+    const d = { id: JSON.stringify(['node', localNodeKey('D')]), key: localNodeKey('D'), name: 'D' };
+    const read = (owner: typeof a, bindings: NodelRemoteBindings): RemoteEnrichmentResult<LocalGraph> => ({
+      owner, source: 'local', lookupState: 'found', issues: [], attempts: [], ...prepareRemoteOwnerInspection(owner, bindings)
+    });
+    const start = read(a, { actions: { Drive: { node: 'B', action: 'Go' } }, events: { Listen: { node: 'B', event: 'Done' } } });
+    const other = read(d, { actions: { Shared: { node: 'B', action: 'Go' } } });
+    const graph = () => {
+      const result = buildLocalGraph({ locals: [{ name: 'A', readState: 'unread' }, { name: 'D', readState: 'unread' }] });
+      for (const row of [start, other]) applyRemoteEnrichmentResult(result, row);
+      return result;
+    };
+    const liveGraph = graph(), savedGraph = graph();
+    const initial = projectLocalGraph(liveGraph);
+    const live = new LocalEnrichmentProjection(liveGraph, initial);
+    const liveNodes = new Map<string, FixtureNode>(initial.nodes.map(node => [node.id, node]));
+    const liveWires = new Map(initial.edges.map(wire => [wire.id, wire]));
+    const scene = {
+      nodes: liveNodes,
+      patchCard: vi.fn((patch: LocalCardPatch) => { Object.assign(liveNodes.get(patch.id)!, patch); return []; }),
+      addCard: vi.fn((card: FixtureNode) => { liveNodes.set(card.id, card); }),
+      addWire: vi.fn((wire: ProjectedLocalEdge) => { liveWires.set(wire.id, wire); }),
+      patchWire: vi.fn((wire: ProjectedLocalEdge) => { liveWires.set(wire.id, wire); }),
+      removeWire: vi.fn((id: string) => { liveWires.delete(id); })
+    };
+    const state = new RememberedViewState();
+    const stage = vi.spyOn(state, 'stage');
+    const saved = new RememberedProjection(state, () => true);
+    saved.attach(savedGraph, [start, other].map(rememberedOwnerEvidence), 1);
+    const savedNodes = new Map<string, FixtureNode>(), savedWires = new Map<string, ProjectedLocalEdge>();
+    const place = () => ({ x: 10, y: 20 });
+    const consume = ({ cards, wires }: ReturnType<typeof saved.take>) => {
+      for (const card of cards) {
+        const before = savedNodes.get(card.id);
+        if (before) Object.assign(before, { ports: card.ports, displayStatus: card.displayStatus });
+        else savedNodes.set(card.id, card);
+      }
+      for (const { id, edge } of wires) if (edge) savedWires.set(id, edge); else savedWires.delete(id);
+    };
+    consume(saved.take(720, place));
+    const ownerId = localCardId(a.id);
+    const existing = liveNodes.get(ownerId)!;
+    const before = { x: existing.x, y: existing.y };
+    const refresh = (result: RemoteEnrichmentResult<LocalGraph>, at: number) => {
+      live.applyRefresh(result, scene);
+      const batch: RemoteEnrichmentBatch<LocalGraph> = { refresh: true, results: [result], discoveries: [], paused: false,
+        inventory: { state: 'complete', local: 'known', coverage: 'HTTP advertisements only', rows: 0, advertised: 0, discardedRows: 0, omittedAdmissions: 0 },
+        counts: { total: 1, read: 0, partial: 0, pending: 0, unsuccessful: 0, unreachable: 0, unresolved: 0, invalid: 0, lookupFailed: 0, noRoute: 0 } };
+      const cut = saved.patch(batch, at)!;
+      const projection = saved.take(720, place, 0, 0, false, cut);
+      consume(projection);
+      return projection;
+    };
+    const expectParity = () => {
+      const semantics = (wires: Iterable<ProjectedLocalEdge>) => [...wires].map(({ from, to, bindingAlias, bindingKind, historical }) =>
+        JSON.stringify([from, to, bindingKind, bindingAlias, !!historical])).sort();
+      expect(semantics(liveWires.values())).toEqual(semantics(savedWires.values()));
+      for (const [id, card] of liveNodes) {
+        expect(card.ports.map(({ id }) => id).sort()).toEqual(savedNodes.get(id)?.ports.map(({ id }) => id).sort());
+      }
+    };
+    expectParity();
+    const retarget = read(a, { actions: { Drive: { node: 'C', action: 'Go' } }, events: { Listen: { node: 'B', event: 'Done' } } });
+    const replaced = refresh(retarget, 2);
+    expect(replaced.wires).toHaveLength(1);
+    expect(replaced.cards.some(({ name }) => name === 'C')).toBe(true);
+    expect(scene.patchWire).toHaveBeenCalledTimes(1);
+    expectParity(); // The shared B.Go socket stays; the reverse event still points into A.
+    const failure: RemoteEnrichmentResult<LocalGraph> = { owner: a, source: 'local', lookupState: 'found',
+      outcome: 'unsuccessful', reason: 'timeout', issues: [], attempts: [] };
+    expect(refresh(failure, 3).wires).toHaveLength(2);
+    expect([...liveWires.values()].filter(wire => wire.historical)).toHaveLength(2);
+    expectParity();
+    expect(refresh({ ...failure, reason: 'lookup-interrupted' }, 4)).toEqual({ cards: [], wires: [] });
+    expect(refresh(retarget, 5).wires).toHaveLength(2);
+    expectParity();
+
+    const snapshot = { owners: [{ name: 'A', key: a.key, status: 'unread' as const, reason: 'unfinished' as const }] };
+    expect(live.applyRefreshLocalInventory(snapshot, scene).size).toBe(0);
+    expect(liveGraph.nodes.get(a.id)?.bindingsRead).toBe('read');
+    scene.patchCard.mockClear(); scene.patchWire.mockClear(); stage.mockClear();
+    expect(refresh(retarget, 6)).toEqual({ cards: [], wires: [] });
+    expect(scene.patchCard).not.toHaveBeenCalled();
+    expect(scene.patchWire).not.toHaveBeenCalled();
+    expect(stage.mock.calls.some(([delta]) => delta.cards?.size || delta.assignments?.size)).toBe(false);
+
+    const partial = read(a, { actions: { Drive: { node: 'C', action: 'Stop' }, Broken: { node: 'B', action: 'Run' }, broken: { node: 'C', action: 'Run' } } });
+    expect(partial.outcome).toBe('partial');
+    expect(refresh(partial, 7).wires).toHaveLength(2);
+    expect([...liveWires.values()].find(wire => wire.bindingAlias === 'Listen')?.historical).toBe(true);
+    expect([...liveWires.values()].find(wire => wire.bindingAlias === 'Drive')?.rememberedAssignment?.endpoint).toBe('Stop');
+    expectParity();
+
+    const unset = read(a, { actions: { Drive: {} }, events: { Listen: { node: 'B', event: 'Done' } } });
+    expect(refresh(unset, 8).wires).toContainEqual({ id: replaced.wires[0]!.id });
+    expectParity();
+    refresh(read(a, {}), 9);
+    expectParity();
+    expect([...liveWires.values()].map(wire => wire.bindingAlias)).toEqual(['Shared']);
+    expect(liveNodes.get(ownerId)).toBe(existing);
+    expect(existing).toMatchObject(before);
+  });
+
   it('selects connected terminals and all local cards while deferring pending name-only inventory above 40', () => {
     const graph = buildLocalGraph({ locals: [{ name: 'Local', readState: 'read', actions: [{ alias: 'call', node: 'Connected', endpoint: 'Run' }] }] });
     for (let index = 0; index < 45; index += 1) {
@@ -393,12 +597,12 @@ describe('Konva enrichment projection', () => {
         InvalidNode: { node: 'InvalidNode\n', action: 'Run' },
         '---': { node: 'NoAliasTarget', action: 'Run' }
       } },
-      Beta: { events: { Listen: { node: 'GAMMA', event: 'Ready' }, Denied: { node: 'Denied', event: 'Ready' } } },
+      Beta: { actions: {}, events: { Listen: { node: 'GAMMA', event: 'Ready' }, Denied: { node: 'Denied', event: 'Ready' } } },
       // A rejected whole response cannot disclose even syntactically valid siblings.
       Self: { actions: { LooksGood: { node: 'FailedTarget', action: 'Run' }, Bad: { node: 7 } } },
       Gamma: { actions: { Back: { node: 'Alpha', action: 'Run' }, Forward: { node: 'ThirdHop', action: 'Run' } },
         events: { Listen: { node: 'ThirdHop', event: 'Ready' } } },
-      ThirdHop: {}
+      ThirdHop: { actions: {}, events: {} }
     };
     const lookupNames: string[] = [];
     const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -509,6 +713,26 @@ describe('Konva enrichment projection', () => {
     expect(nodes.get(empty.id)?.tooltip).toContain('Advertised host: remote.example:7443.');
     expect(nodes.get(empty.id)?.displayQualifier).toBe('');
     expect(nodes.get(empty.id)?.tooltip).toContain('Inspection succeeded; 0 configured bindings, none unassigned.');
+  });
+
+  it('projects the serving host only for local nodes and matched evidence for remote nodes', () => {
+    const graph = buildLocalGraph({ locals: [{ name: 'Local', readState: 'read', actions: [{ alias: 'call', node: 'Remote', endpoint: 'Go' }] }] });
+    const local = projectLocalGraph(graph).nodes.find(({ name }) => name === 'Local')!;
+    expect(local.iconHost).toBe(window.location.host);
+
+    const remoteOwner = graph.eligibleRemoteOwners.find(({ name }) => name === 'Remote')!;
+    const result = { owner: remoteOwner, lookupState: 'found' as const, source: 'remote' as const, hostEvidence: '[2001:db8::1]:8085', issues: [], attempts: [], ...prepareRemoteOwnerInspection(remoteOwner, {}) };
+    const projection = new LocalEnrichmentProjection(graph, projectLocalGraph(graph));
+    const initial = projectLocalGraph(graph);
+    const nodes = new Map(initial.nodes.map((node) => [node.id, node]));
+    const patchCard = vi.fn((patch: LocalCardPatch) => { Object.assign(nodes.get(patch.id)!, patch); return []; });
+    const scene = { nodes, patchCard, addWire: vi.fn(), addCard: vi.fn() };
+    projection.apply(result, scene);
+    expect(patchCard.mock.calls[0]?.[0]).toMatchObject({ hostKind: 'remote', iconHost: '[2001:db8::1]:8085' });
+
+    const absent = { ...result, hostEvidence: null };
+    projection.apply(absent, scene);
+    expect(patchCard.mock.calls[1]?.[0]).not.toHaveProperty('iconHost');
   });
 
   it('clears the existing card host only on explicit ambiguity, not on a failed read without host evidence', () => {

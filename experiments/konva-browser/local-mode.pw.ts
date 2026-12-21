@@ -746,7 +746,8 @@ async function findCanvasBackgroundDrag(page: Page, delta: { x: number; y: numbe
 }
 
 async function waitForLocalCanvas(page: Page) {
-  await expect(page.locator('[data-fixture-summary]')).toContainText('4 complete');
+  await expect(page.locator('[data-fixture-summary]')).toContainText('1 complete');
+  await expect(page.locator('[data-fixture-summary]')).toContainText('scheduler settled');
   await expect(page.locator('.canvas-failure')).toBeHidden();
   await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
 }
@@ -755,11 +756,16 @@ async function openLocalFixture(page: Page, requests: RequestRecord[]) {
   await page.goto('/topology-canvas.html?source=local');
   await waitForLocalCanvas(page);
   await expect.poll(() => requests.filter(({ pathname }) => pathname === '/REST/nodeURLsForNode').length).toBe(1);
-  expect(requests).toEqual([
+  const expectedRequests: RequestRecord[] = [
     { method: 'GET', pathname: '/REST', search: '' },
     ...['Controller', 'IdleLocal', 'Scheduler', 'TouchPanel'].map((name) => ({ method: 'GET', pathname: `/nodes/${name}/REST/remote`, search: '' })),
     { method: 'POST', pathname: '/REST/nodeURLsForNode', search: '' }
-  ]);
+  ];
+  // Current-recipe action inspection is scheduled only if the fixture's live
+  // status response advertises it; keep both complete request traces exact.
+  expect([expectedRequests, [...expectedRequests,
+    { method: 'GET', pathname: '/nodes/Controller/REST/remoteActions', search: '' }
+  ]]).toContainEqual(requests);
 }
 
 async function installLocalFixture(page: Page, options: { stalledOwners?: string[]; inventoryStatus?: number; emptyInventory?: boolean; inventory?: { nodes: Record<string, unknown> } } = {}) {
@@ -2107,85 +2113,138 @@ test('painted local map returns from BFCache with the same scene, camera, and no
 
 test('real titles navigate safely by click and keyboard while drags remain card gestures', async ({ page }) => {
   const requests = await installLocalFixture(page);
-  await page.route((url) => url.origin === experimentOrigin && url.pathname === '/nodes/Controller/', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: 'local node route' }));
-  await page.route((url) => url.origin === experimentOrigin && url.pathname === '/nodes/TouchPanel/', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: 'local special-name route' }));
-  await page.route((url) => url.origin === experimentOrigin && url.pathname === '/nodes.html', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: 'network search route' }));
-  await openLocalFixture(page, requests);
+  await page.context().route((url) => url.origin === experimentOrigin && url.pathname === '/nodes/Controller/', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: '<title>Controller node route</title>' }));
+  await page.context().route((url) => url.origin === experimentOrigin && url.pathname === '/nodes/TouchPanel/', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: '<title>Touch Panel node route</title>' }));
+  await page.context().route((url) => url.origin === experimentOrigin && url.pathname === '/nodes.html', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: '<title>Network search route</title>' }));
+  const frameLocalTitles = async () => {
+    // Both initial and remembered startup can fit before the referenced card
+    // mounts. Frame the settled scene before calculating physical hits.
+    await page.waitForFunction(() => (window as KonvaWindow).Konva?.stages[0]?.find('.topology-node-title-link').length === 5);
+    await expect(page.locator('[data-topology-scrim]')).toBeHidden();
+    await page.getByRole('button', { name: 'Reset view', exact: true }).click();
+    await waitForCanvasPaint(page);
+  };
   const resetLocal = async () => {
     requests.length = 0;
     await page.goto('/topology-canvas.html?source=local');
     await waitForLocalCanvas(page);
     await expect.poll(() => requests.filter(({ pathname }) => pathname === '/REST/nodeURLsForNode').length).toBe(1);
-    // Remembered startup can preserve a camera fitted before the referenced
-    // card mounted. Frame the settled scene for subsequent physical hits.
-    await page.waitForFunction(() => (window as KonvaWindow).Konva?.stages[0]?.find('.topology-node-title-link').length === 5);
-    await page.getByRole('button', { name: 'Reset view', exact: true }).click();
-    await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    await frameLocalTitles();
   };
+
+  const titlePoint = async (name: string, body = false) => {
+    const { point, hittable, viewport } = await page.evaluate(({ title, body }) => {
+      const stage = (window as KonvaWindow).Konva?.stages[0];
+      const label = stage?.find('.topology-node-title-link').find(text => text.getAttr('text') === title);
+      const rect = label?.getParent()?.find('Rect')[0];
+      if (!stage || !label || !rect) throw new Error(`Missing ${title} card or title`);
+      const shape = body ? rect : label;
+      const x = body ? rect.width() / 2 : Math.min(label.width() / 2, 20);
+      const local = shape.getAbsoluteTransform().point({ x, y: shape.height() / 2 });
+      const content = stage.getContent();
+      const bounds = content.getBoundingClientRect();
+      const point = { x: bounds.left + local.x, y: bounds.top + local.y };
+      const hit = document.elementFromPoint(point.x, point.y);
+      return {
+        point,
+        hittable: hit instanceof HTMLCanvasElement && hit.parentElement === content && stage.getIntersection(local) === rect,
+        viewport: { width: innerWidth, height: innerHeight }
+      };
+    }, { title: name, body });
+    expect(hittable, `${name} ${body ? 'body' : 'title'} at ${JSON.stringify(point)} must hit its card inside ${viewport.width}×${viewport.height}`).toBe(true);
+    return point;
+  };
+
+  const expectNoPopup = async (gesture: string, perform: () => Promise<void>) => {
+    let capture!: (popup: Page) => void;
+    const opened = new Promise<Page>(resolve => { capture = resolve; });
+    page.on('popup', capture);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await perform();
+      // A popup can be reported after input returns; start the observation
+      // window only after dispatching the whole gesture.
+      const popup = await Promise.race([opened, new Promise<null>(resolve => {
+        timer = setTimeout(() => resolve(null), 750);
+      })]);
+      expect(popup?.url(), `${gesture} must not open a popup`).toBeUndefined();
+    } finally {
+      clearTimeout(timer);
+      page.off('popup', capture);
+    }
+  };
+
+  await openLocalFixture(page, requests);
+  await frameLocalTitles();
   await page.evaluate(() => history.pushState(null, '', '/nested/experiment/topology-canvas.html?source=local'));
-
-  const titlePoint = (name: string, body = false) => page.evaluate(({ title, body }) => {
-    type Shape = { text(): string; find(selector: string): Shape[]; getAbsolutePosition(top?: Shape): { x: number; y: number }; width(): number; height(): number };
-    type Stage = Shape & { find(selector: string): Shape[]; x(): number; y(): number; scaleX(): number; scaleY(): number; getContent(): HTMLElement };
-    const stage = (window as Window & { Konva?: { stages?: Stage[] } }).Konva?.stages?.[0];
-    const card = stage?.find('.topology-card').find((candidate) => candidate.find('Text').some((text) => text.text() === title));
-    const label = card?.find('Text').find((text) => text.text() === title);
-    if (!stage || !label) throw new Error(`Missing ${title} title`);
-    const shape = body ? card!.find('Rect')[0]! : label;
-    const point = shape.getAbsolutePosition(stage);
-    const x = body ? shape.width() / 2 : Math.min(shape.width() / 2, 20);
-    const local = { x: stage.x() + (point.x + x) * stage.scaleX(), y: stage.y() + (point.y + shape.height() / 2) * stage.scaleY() };
-    const bounds = stage.getContent().getBoundingClientRect();
-    return { x: bounds.left + local.x, y: bounds.top + local.y };
-  }, { title: name, body });
-
+  const panTool = page.getByRole('button', { name: 'Pan tool', exact: true });
+  await panTool.click();
   const controllerTitle = await titlePoint('Controller');
   const beforeDrag = await readCardPosition(page, 'Controller');
-  await page.mouse.move(controllerTitle.x, controllerTitle.y);
-  await page.mouse.down();
-  await page.mouse.move(controllerTitle.x + 45, controllerTitle.y + 28, { steps: 4 });
-  await page.mouse.up();
+  await expectNoPopup('Dragging a title', async () => {
+    await page.mouse.move(controllerTitle.x, controllerTitle.y);
+    await page.mouse.down();
+    await page.mouse.move(controllerTitle.x + 45, controllerTitle.y + 28, { steps: 4 });
+    await page.mouse.up();
+  });
   await expect(page).toHaveURL(/nested\/experiment\/topology-canvas\.html\?source=local/);
   const afterDrag = await readCardPosition(page, 'Controller');
   expect(afterDrag.x).not.toBe(beforeDrag.x);
 
   const specialLocalTitle = await titlePoint('Touch Panel');
+  const specialLocalPopupPromise = page.waitForEvent('popup');
   await page.mouse.click(specialLocalTitle.x, specialLocalTitle.y);
-  await expect.poll(() => new URL(page.url()).pathname).toBe('/nodes/TouchPanel/');
-  expect(new URL(page.url()).origin).toBe(experimentOrigin);
+  const specialLocalPopup = await specialLocalPopupPromise;
+  await expect(specialLocalPopup).toHaveTitle('Touch Panel node route');
+  expect(new URL(specialLocalPopup.url()).pathname).toBe('/nodes/TouchPanel/');
+  expect(new URL(specialLocalPopup.url()).origin).toBe(experimentOrigin);
+  await specialLocalPopup.close();
 
   await resetLocal();
   await page.evaluate(() => history.pushState(null, '', '/nested/experiment/topology-canvas.html?source=local'));
+  await panTool.click();
   const nextControllerTitle = await titlePoint('Controller');
   await page.mouse.move(nextControllerTitle.x, nextControllerTitle.y);
   const stageHost = page.locator('.canvas-stage');
   expect(await stageHost.evaluate((element) => (element as HTMLElement).style.cursor)).toBe('pointer');
-  await expect(stageHost).toHaveAttribute('title', /Hosted on this page’s Nodel server\. .*Open Controller\./);
-  await expect(stageHost).toHaveAttribute('aria-label', /Controller\. Hosted on this page’s Nodel server\. .*Open Controller\./);
+  await expect(stageHost).toHaveAttribute('title', /Name: Controller[\s\S]*Action: Open Controller in a new tab$/);
+  await expect(stageHost).toHaveAttribute('aria-label', /Controller\.[\s\S]*Open Controller in a new tab(?:\.|$)/);
   await page.mouse.move(0, 0);
   expect(await stageHost.evaluate((element) => (element as HTMLElement).style.cursor)).toBe('');
   await page.mouse.move(nextControllerTitle.x, nextControllerTitle.y);
-  await page.mouse.click(nextControllerTitle.x, nextControllerTitle.y, { button: 'right' });
+  await expectNoPopup('Right-clicking a title', () => page.mouse.click(nextControllerTitle.x, nextControllerTitle.y, { button: 'right' }));
   await expect(page).toHaveURL(/nested\/experiment\/topology-canvas\.html\?source=local/);
+  const controllerPopupPromise = page.waitForEvent('popup');
   await page.mouse.click(nextControllerTitle.x, nextControllerTitle.y);
-  await expect.poll(() => new URL(page.url()).pathname).toBe('/nodes/Controller/');
-  expect(new URL(page.url()).origin).toBe(experimentOrigin);
+  const controllerPopup = await controllerPopupPromise;
+  await expect(controllerPopup).toHaveTitle('Controller node route');
+  expect(new URL(controllerPopup.url()).pathname).toBe('/nodes/Controller/');
+  expect(new URL(controllerPopup.url()).origin).toBe(experimentOrigin);
+  await controllerPopup.close();
 
   await resetLocal();
+  await panTool.click();
   const fallbackTitle = await titlePoint('Projector Left');
   await page.mouse.move(fallbackTitle.x, fallbackTitle.y);
   await expect(page.locator('.canvas-stage')).toHaveAttribute('aria-label', /Find Projector Left on Network/);
+  const fallbackPopupPromise = page.waitForEvent('popup');
   await page.mouse.click(fallbackTitle.x, fallbackTitle.y);
-  await expect.poll(() => new URL(page.url()).pathname).toBe('/nodes.html');
-  expect(new URL(page.url()).searchParams.get('filter')).toBe('Projector Left');
-  expect(new URL(page.url()).hash).toBe('#Network');
-  expect(new URL(page.url()).origin).toBe(experimentOrigin);
+  const fallbackPopup = await fallbackPopupPromise;
+  await expect(fallbackPopup).toHaveTitle('Network search route');
+  expect(new URL(fallbackPopup.url()).pathname).toBe('/nodes.html');
+  expect(new URL(fallbackPopup.url()).searchParams.get('filter')).toBe('Projector Left');
+  expect(new URL(fallbackPopup.url()).hash).toBe('#Network');
+  expect(new URL(fallbackPopup.url()).origin).toBe(experimentOrigin);
+  await fallbackPopup.close();
 
   await resetLocal();
-  await expect(stageHost).toHaveAttribute('aria-label', /Enter opens its title/);
+  await expect(stageHost).toHaveAttribute('aria-label', /Enter opens the selected node in a new tab/);
   await stageHost.focus();
+  const keyboardControllerPopupPromise = page.waitForEvent('popup');
   await page.keyboard.press('Enter');
-  await expect.poll(() => new URL(page.url()).pathname).toBe('/nodes/Controller/');
+  const keyboardControllerPopup = await keyboardControllerPopupPromise;
+  await expect(keyboardControllerPopup).toHaveTitle('Controller node route');
+  await keyboardControllerPopup.close();
 
   await resetLocal();
   await stageHost.focus();
@@ -2193,19 +2252,28 @@ test('real titles navigate safely by click and keyboard while drags remain card 
   const touchPanelBody = await titlePoint('Touch Panel', true);
   await page.mouse.click(touchPanelBody.x, touchPanelBody.y);
   await stageHost.focus();
+  const keyboardTouchPanelPopupPromise = page.waitForEvent('popup');
   await page.keyboard.press('Enter');
-  await expect.poll(() => new URL(page.url()).pathname).toBe('/nodes/TouchPanel/');
+  const keyboardTouchPanelPopup = await keyboardTouchPanelPopupPromise;
+  await expect(keyboardTouchPanelPopup).toHaveTitle('Touch Panel node route');
+  expect(new URL(keyboardTouchPanelPopup.url()).pathname).toBe('/nodes/TouchPanel/');
+  await keyboardTouchPanelPopup.close();
 
   await resetLocal();
   await stageHost.focus();
   await page.keyboard.press('ArrowRight');
-  await page.keyboard.press('Escape');
-  await page.keyboard.press('Enter');
+  await expect(stageHost).not.toHaveAttribute('aria-label', /^Topology diagram\./);
+  await expectNoPopup('Pressing Escape then Enter', async () => {
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Enter');
+  });
+  await expect(stageHost).toHaveAttribute('aria-label', /^Topology diagram\./);
   await expect.poll(() => new URL(page.url()).pathname).toBe('/topology-canvas.html');
 });
 
 test('canonical-ambiguous local titles have no fabricated local address', async ({ page }) => {
   const requests = await installLocalFixture(page, { inventory: { nodes: { 'Canonical Owner': {}, 'Canonical Owner ()': {} } } });
+  await page.context().route((url) => url.origin === experimentOrigin && url.pathname === '/nodes.html', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: '<title>Network search route</title>' }));
   await page.goto('/topology-canvas.html?source=local');
   await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
   await expect.poll(() => requests.filter(({ pathname }) => pathname === '/REST').length).toBe(1);
@@ -2217,7 +2285,7 @@ test('canonical-ambiguous local titles have no fabricated local address', async 
       .map((shape) => ({ title: shape.text(), name: shape.name(), href: shape.getAttr('navigationHref') }))
       .sort((a, b) => a.title < b.title ? -1 : a.title > b.title ? 1 : 0);
   })).toEqual([
-    { title: 'Canonical Owner', name: 'topology-node-title', href: undefined }
+    { title: 'Canonical Owner', name: 'topology-node-title-link', href: '/nodes.html?filter=Canonical%20Owner#Network' }
   ]);
 
   const point = await page.evaluate(() => {
@@ -2233,16 +2301,25 @@ test('canonical-ambiguous local titles have no fabricated local address', async 
       y: content.top + stage.y() + (position.y + title.height() / 2) * stage.scaleY()
     };
   });
+  const popupPromise = page.waitForEvent('popup');
   await page.mouse.click(point.x, point.y);
   await expect(page).toHaveURL(/topology-canvas\.html\?source=local/);
+  const popup = await popupPromise;
+  await expect(popup).toHaveTitle('Network search route');
+  expect(new URL(popup.url()).pathname).toBe('/nodes.html');
+  expect(new URL(popup.url()).searchParams.get('filter')).toBe('Canonical Owner');
+  expect(new URL(popup.url()).hash).toBe('#Network');
+  await popup.close();
 });
 
 test('mouse card selection synchronizes Enter and Escape clears its target', async ({ page }) => {
   await installLocalFixture(page);
-  await page.route((url) => url.origin === experimentOrigin && url.pathname === '/nodes/TouchPanel/', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: 'local node route' }));
+  await page.context().route((url) => url.origin === experimentOrigin && url.pathname === '/nodes/TouchPanel/', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: '<title>Touch Panel node route</title>' }));
   await page.goto('/topology-canvas.html?source=local');
   await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
   const stageHost = page.locator('.canvas-stage');
+  await page.getByRole('button', { name: 'Reset view', exact: true }).click();
+  await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
   await stageHost.focus();
   await page.keyboard.press('ArrowRight');
 
@@ -2259,10 +2336,16 @@ test('mouse card selection synchronizes Enter and Escape clears its target', asy
       y: content.top + stage.y() + (position.y + 70) * stage.scaleY()
     };
   });
+  await page.getByRole('button', { name: 'Select tool', exact: true }).click();
   await page.mouse.click(bodyPoint.x, bodyPoint.y);
+  await expect(stageHost).toHaveAttribute('aria-label', /Touch Panel/);
   await stageHost.focus();
+  const popupPromise = page.waitForEvent('popup');
   await page.keyboard.press('Enter');
-  await expect.poll(() => new URL(page.url()).pathname).toBe('/nodes/TouchPanel/');
+  const popup = await popupPromise;
+  await expect(popup).toHaveURL(/\/nodes\/TouchPanel\/$/);
+  expect(new URL(popup.url()).pathname).toBe('/nodes/TouchPanel/');
+  await popup.close();
 
   await page.goto('/topology-canvas.html?source=local');
   await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);

@@ -1,5 +1,6 @@
 import { flush, flushMicrotasks, waitFor } from './helpers';
 import { deferred } from './lifecycle-helpers';
+import { subscribeBindingInvalidations } from '../src/data/binding-invalidation';
 import { nodeRestartCoordinator, type NodeRestartRefreshResult } from '../src/data/node-restart-source';
 import type {
   NodelActionDefinition,
@@ -294,6 +295,37 @@ describe('nodel-bindings', () => {
       }
     }, expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(document.body.textContent).toContain('Saved');
+  });
+
+  it.each(['disconnect', 'change owner'] as const)('does not invalidate when the pending save becomes stale (%s)', async (change) => {
+    const pathname = window.location.pathname;
+    history.replaceState(null, '', '/nodes/BindingOwner/');
+    const received = vi.fn();
+    const unsubscribe = subscribeBindingInvalidations(window, received);
+    try {
+      const save = deferred<unknown>();
+      bindingsMock.getNodeRemoteSchema.mockResolvedValue(bindingSchema);
+      bindingsMock.getNodeRemoteBindings.mockResolvedValue({ actions: { setLevel: { node: 'RemoteTarget', action: 'Dim' } } });
+      bindingsMock.saveNodeRemoteBindings.mockReturnValueOnce(save.promise);
+      const component = await mountBindings();
+      await setInputValue(rowInputs(rowAt('actions', 0, 'set level')).target, 'Bright');
+
+      submitForm();
+      await waitFor(() => bindingsMock.saveNodeRemoteBindings.mock.calls.length === 1);
+      expect(received).not.toHaveBeenCalled();
+      if (change === 'disconnect') {
+        component.remove();
+        expect(bindingsMock.saveNodeRemoteBindings.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+      } else {
+        history.replaceState(null, '', '/nodes/OtherOwner/');
+      }
+      save.resolve({});
+      await flush();
+      expect(received).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+      history.replaceState(null, '', pathname);
+    }
   });
 
   it('enables Select Unset from saved status without runtime evidence and honors current filters', async () => {

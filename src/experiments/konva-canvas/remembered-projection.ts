@@ -1,15 +1,17 @@
 import { createCardFootprint, footprintHeight, FOOTPRINT_GUTTER, MAX_PORT_ROWS, MAX_PHYSICAL_PORT_ROWS, type FootprintPreference } from './card-footprint';
 import { ownerFromName } from './enrichment-transport';
 import { cardHeight, NODE_WIDTH, type FixtureNode, type Point } from './fixture';
-import { applyRemoteDiscovery, buildLocalGraph, type LocalGraph, type LocalGraphNode } from './local-graph';
+import { applyRemoteDiscovery, buildLocalGraph, localGraphBindingId, localGraphExactAssignment, localGraphNodeId, localGraphOwnerIndex, localGraphPortId, localNodeKey, writeLocalGraphConnection, type LocalGraph, type LocalGraphNode } from './local-graph';
+import { assertLocalInventoryMembership, type LocalSnapshot } from './local-snapshot';
 import { compareLocalPorts, selectLocalGraphMembership } from './local-placement';
 import { localCardId, projectLocalCard, projectLocalPort, safeRendererId, type ProjectedLocalEdge } from './local-projection';
+import { reconcileOwner } from './owner-reconciliation';
 import { applyPreviewOwnerResult, mergePreviewLocalInventory, type PreviewObservations } from './preview-coordinator';
 import { rememberedOwnerEvidence, rememberedScanWarnings, type RememberedOwnerEvidence } from './remembered-map-evidence';
 import { RememberedOverlay, type RememberedOverlayChange, type RememberedPort, type RememberedWire } from './remembered-map-overlay';
 import type { RememberedAssignment, RememberedCard } from './remembered-map-model';
 import type { RememberedViewState } from './remembered-view-state';
-import type { RemoteEnrichmentBatch } from './remote-enrichment';
+import type { RemoteDiscovery, RemoteEnrichmentBatch, RemoteEnrichmentResult } from './remote-enrichment';
 import type { SessionCardPosition } from './session-layout';
 
 export const graphIdForKey = (key: string) => ownerFromName('', key).id;
@@ -33,6 +35,134 @@ export function projectRememberedWire(wire: RememberedWire): ProjectedLocalEdge 
   return { id: rememberedEdgeId(wire.id), from, to, rememberedAssignment: wire.row,
     selfLoop: wire.row.ownerKey === wire.row.targetKey, bindingKind: wire.row.kind,
     bindingAlias: wire.row.alias, ownerId: wire.row.kind === 'action' ? from.nodeId : to.nodeId, historical: wire.evidence === 'historical' };
+}
+
+const lastSeen = new WeakMap<LocalGraphNode, number>();
+const historicalSince = new WeakMap<LocalGraphNode, number>();
+
+export const lastKnownAt = (node: LocalGraphNode) => historicalSince.get(node);
+
+export function noteNodeObservation(node: LocalGraphNode, at: number): boolean {
+  lastSeen.set(node, at);
+  return historicalSince.delete(node);
+}
+
+export function noteLocalObservation(node: LocalGraphNode, at: number): void {
+  if (node.origin === 'local') noteNodeObservation(node, at);
+}
+
+/** Withdrawal of host evidence cannot prove a binding absent. Preserve identity and owned rows. */
+function markLastKnown(graph: LocalGraph, node: LocalGraphNode, at: number, historicalWires: string[]): void {
+  if (!historicalSince.has(node)) historicalSince.set(node, lastSeen.get(node) ?? at);
+  node.origin = 'referenced';
+  node.bindingsRead = 'not-requested';
+  delete node.localPathName;
+  delete node.localReadFailure;
+  delete node.inspectionState;
+  delete node.lookupState;
+  delete node.hostEvidence;
+  delete node.displayFailure;
+  for (const id of localGraphOwnerIndex(graph).connections.get(node.id) ?? []) {
+    const wire = graph.connections.get(id)!;
+    if (wire.historical) continue;
+    writeLocalGraphConnection(graph, wire, true);
+    historicalWires.push(id);
+  }
+}
+
+/** Only the scan coordinator supplies these keys; a targeted no-route is not retirement. */
+export function retireRemoteOwners(graph: LocalGraph, keys: ReadonlySet<string>, at: number) {
+  const missing: LocalGraphNode[] = [], historicalWires: string[] = [];
+  for (const key of keys) {
+    const node = graph.nodes.get(localGraphNodeId(key));
+    if (!node || node.key !== key || node.origin !== 'referenced' || historicalSince.has(node)) continue;
+    markLastKnown(graph, node, at, historicalWires);
+    missing.push(node);
+  }
+  return { missing, historicalWires };
+}
+
+/** A refreshed inventory proves membership/addressability, not a new read.
+ * Shared by both projections without loading the live renderer during startup. */
+export function mergeRefreshLocalInventory(graph: LocalGraph, snapshot: LocalSnapshot, at: number) {
+  assertLocalInventoryMembership(snapshot);
+  const changed: LocalGraphNode[] = [];
+  const listed = new Set<string>();
+  const missing: LocalGraphNode[] = [];
+  const historicalWires: string[] = [];
+  const newLocals = snapshot.owners.filter(({ name, localPathName }) => {
+    const id = localGraphNodeId(localNodeKey(name));
+    listed.add(id);
+    const node = graph.nodes.get(id);
+    if (node?.origin !== 'local') return true;
+    noteLocalObservation(node, at);
+    const path = localPathName || undefined;
+    if (node.name === name && node.localPathName === path) return false;
+    node.name = name;
+    if (path === undefined) delete node.localPathName;
+    else node.localPathName = path;
+    changed.push(node);
+    return false;
+  });
+  if (newLocals.length) for (const node of mergePreviewLocalInventory(graph, { ...snapshot, owners: newLocals })) {
+    noteLocalObservation(node, at);
+    changed.push(node);
+  }
+  if (snapshot.inventory?.state === 'complete' && !snapshot.inventory.discardedRows) for (const node of graph.nodes.values()) {
+    if (node.origin !== 'local' || listed.has(node.id)) continue;
+    markLastKnown(graph, node, at, historicalWires);
+    missing.push(node);
+    changed.push(node);
+  }
+  return { changed, missing, historicalWires };
+}
+
+export function applyRefreshDiscovery(graph: LocalGraph, discovery: RemoteDiscovery, at: number): readonly string[] {
+  const { nodeIds } = applyRemoteDiscovery(graph, discovery);
+  const { id, key, name } = discovery.owner;
+  const node = graph.nodes.get(id);
+  if (discovery.lookupState === 'found' && node?.key === key && id === localGraphNodeId(key) && key === localNodeKey(name) &&
+    noteNodeObservation(node, at) && !nodeIds.includes(id)) return [...nodeIds, id];
+  return nodeIds;
+}
+
+/** Test after publication against the accepted graph, not a scan's temporary graph. */
+export function isOwnerRefreshObservation(graph: LocalGraph, result: RemoteEnrichmentResult<LocalGraph>): boolean {
+  if (result.outcome === 'cutoff' || (result.outcome === 'unsuccessful' && result.reason === 'lookup-interrupted')) return false;
+  const { id, key, name } = result.owner;
+  const owner = graph.nodes.get(id);
+  return owner?.key === key && id === localGraphNodeId(key) && key === localNodeKey(name) &&
+    (owner.origin === 'local' ? result.source === 'local' : result.source === 'remote');
+}
+
+export function noteRefreshedOwner(graph: LocalGraph, result: RemoteEnrichmentResult<LocalGraph>, at: number): boolean {
+  const node = graph.nodes.get(result.owner.id);
+  if (!node) return false;
+  if (node.origin === 'local') {
+    if (result.outcome === 'read' || result.outcome === 'partial') noteLocalObservation(node, at);
+    return false;
+  }
+  return (result.outcome === 'read' || result.outcome === 'partial' || result.lookupState === 'found') && noteNodeObservation(node, at);
+}
+
+/** Match the overlay's positive evidence to rows accepted by the logical cut.
+ * Cached-only assignments remain eligible for deletion only on a complete read. */
+function refreshEvidence(graph: LocalGraph, result: RemoteEnrichmentResult<LocalGraph>): RememberedOwnerEvidence {
+  const { assignments: prepared, liveOnly: preparedLiveOnly, ...evidence } = rememberedOwnerEvidence(result);
+  let complete = evidence.coverage === 'complete' && graph.nodes.get(result.owner.id)?.inspectionState === 'read';
+  const accept = (rows: readonly RememberedAssignment[]) => rows.flatMap(row => {
+    const accepted = graph.connections.get(localGraphBindingId(row.ownerKey, row.kind, row.alias));
+    const endpointId = localGraphPortId(row.targetKey, `local-${row.kind}`, row.endpoint);
+    if (accepted && !accepted.historical && (row.kind === 'action' ? accepted.toPortId : accepted.fromPortId) === endpointId) {
+      const exact = localGraphExactAssignment(accepted);
+      return [{ ...row, endpoint: exact?.endpoint ?? row.endpoint }];
+    }
+    complete = false;
+    return [];
+  });
+  const assignments = accept(prepared), liveOnly = accept(preparedLiveOnly ?? []);
+  return { ...evidence, coverage: evidence.coverage === 'complete' && !complete ? 'partial' : evidence.coverage,
+    assignments, ...(liveOnly.length ? { liveOnly } : {}) };
 }
 
 /** The bounded late-placement search checks nearby card rectangles only. */
@@ -178,6 +308,11 @@ interface RememberedSceneBatch {
   readonly wires: readonly { id: string; edge?: ProjectedLocalEdge }[];
 }
 
+export interface RememberedRefreshCut {
+  readonly cards: Set<string>;
+  readonly wires: Set<string>;
+}
+
 /** Display projection owns the historical overlay and scene work, not scheduler admission.
  * The live graph transfers exactly once. Unmounted cards/wires stay in the work queue. */
 export class RememberedProjection {
@@ -226,6 +361,7 @@ export class RememberedProjection {
     if (graph.nodes.size || owners.length) this.finishHistory();
     this.graph = graph;
     const membership = selectLocalGraphMembership(graph);
+    for (const node of graph.nodes.values()) if (lastKnownAt(node) === undefined) noteNodeObservation(node, at);
     this.observe(graph.nodes.values(), at);
     for (const owner of owners) { this.change(this.overlay.reconcileOwner(owner)); this.inspected?.(owner); }
     for (const id of membership.deferred) {
@@ -274,12 +410,15 @@ export class RememberedProjection {
     return true;
   }
 
-  patch(batch: RemoteEnrichmentBatch<LocalGraph>, at: number): void {
+  patch(batch: RemoteEnrichmentBatch<LocalGraph>, at: number): RememberedRefreshCut | undefined {
     const graph = this.graph;
     if (!graph) return;
-    if (batch.localSnapshot || batch.discoveries.length || batch.results.length) this.finishHistory();
+    const retiredKeys = batch.refresh ? batch.retiredKeys : undefined;
+    if (batch.localSnapshot || batch.discoveries.length || (!batch.refresh && batch.results.length)) this.finishHistory();
     const fresh = new Set<LocalGraphNode>();
     const shown = new Set<string>();
+    const evidence: RememberedOwnerEvidence[] = [];
+    const refresh = batch.refresh ? { cards: new Set<string>(), wires: new Set<string>() } : undefined;
     const add = (id: string, immediate: boolean) => {
       const node = graph.nodes.get(id);
       if (!node) return;
@@ -287,25 +426,50 @@ export class RememberedProjection {
       if (immediate || this.showAll || graph.nodes.size <= 40 || this.overlay.displayedCard(node.key)) shown.add(node.key);
       else this.deferred.add(node.key);
     };
-    if (batch.localSnapshot) for (const node of mergePreviewLocalInventory(graph, batch.localSnapshot)) add(node.id, true);
-    for (const discovery of batch.discoveries) {
-      for (const id of applyRemoteDiscovery(graph, discovery).nodeIds) add(id, discovery.lookupState !== 'pending' && discovery.lookupState !== 'found');
+    if (batch.localSnapshot) {
+      if (refresh) {
+        const { changed, missing } = mergeRefreshLocalInventory(graph, batch.localSnapshot, at);
+        for (const node of changed) add(node.id, true);
+        for (const { key } of missing) evidence.push({ ownerKey: key, assignments: [], coverage: 'pending' });
+      } else for (const node of mergePreviewLocalInventory(graph, batch.localSnapshot)) {
+        noteLocalObservation(node, at);
+        add(node.id, true);
+      }
     }
-    const evidence: RememberedOwnerEvidence[] = [];
+    for (const discovery of batch.discoveries) {
+      const changed = refresh ? applyRefreshDiscovery(graph, discovery, at) : applyRemoteDiscovery(graph, discovery).nodeIds;
+      for (const id of changed) add(id, discovery.lookupState !== 'pending' && discovery.lookupState !== 'found');
+    }
+    if (retiredKeys?.size) for (const node of retireRemoteOwners(graph, retiredKeys, at).missing) {
+      this.finishHistory();
+      if (this.overlay.displayedCard(node.key)) add(node.id, true);
+      evidence.push({ ownerKey: node.key, assignments: [], coverage: 'pending' });
+    }
     for (const result of batch.results) {
-      const delta = applyPreviewOwnerResult(graph, result);
-      add(result.owner.id, true);
+      if (refresh && !isOwnerRefreshObservation(graph, result)) continue;
+      if (refresh && retiredKeys?.has(result.owner.key)) continue; // The explicit retirement cut already withdrew this source.
+      if (refresh) this.finishHistory(); // Rejected results must not drain unrelated saved history.
+      const delta = refresh ? reconcileOwner(graph, result) : applyPreviewOwnerResult(graph, result);
+      if (!refresh || noteRefreshedOwner(graph, result, at)) add(result.owner.id, true);
       for (const id of delta.nodeIds) add(id, true);
       for (const id of delta.portIds) {
         const port = graph.ports.get(id);
         if (port) add(port.nodeId, true);
       }
-      evidence.push(rememberedOwnerEvidence(result));
+      evidence.push(refresh ? refreshEvidence(graph, result) : rememberedOwnerEvidence(result));
     }
-    this.observe(fresh, at);
-    for (const owner of evidence) { this.change(this.overlay.reconcileOwner(owner)); this.inspected?.(owner); }
-    for (const key of shown) this.show(key);
+    this.observe(refresh ? [...fresh].filter(node => {
+      const before = this.overlay.displayedCard(node.key);
+      return lastKnownAt(node) === undefined && (before?.evidence !== 'live' || before.card.name !== node.name);
+    }) : fresh, at, refresh);
+    if (refresh) for (const { key } of fresh) if (this.visible.has(key)) {
+      this.changedCards.add(key, this.nearCard(key));
+      refresh.cards.add(key);
+    }
+    for (const owner of evidence) { this.change(this.overlay.reconcileOwner(owner), refresh); this.inspected?.(owner); }
+    for (const key of shown) this.show(key, refresh);
     for (const warning of rememberedScanWarnings(batch)) this.state.warn(warning);
+    return refresh;
   }
 
   revealAll() {
@@ -317,12 +481,15 @@ export class RememberedProjection {
 
   clearHistory(): string[] {
     this.historyTail = undefined;
-    const change = this.overlay.clearHistory();
     const removed: string[] = [];
-    // The renderer's historical badge can lag behind live promotion. Only
-    // discard mounted cards the overlay actually removed, not pending patches.
-    for (const [key, row] of change.cards) if (!row && this.visible.has(key)) removed.push(rememberedCardId(key));
-    this.change(change);
+    const apply = (change: RememberedOverlayChange) => {
+      for (const [key, row] of change.cards) if (!row && this.visible.has(key)) removed.push(rememberedCardId(key));
+      this.change(change);
+    };
+    // A card retired during this session is saved-only too, even though the
+    // overlay originally observed it live. Only this explicit clear removes it.
+    for (const node of this.graph?.nodes.values() ?? []) if (lastKnownAt(node) !== undefined) apply(this.overlay.forgetCommitted(node.key));
+    apply(this.overlay.clearHistory());
     return removed;
   }
 
@@ -337,21 +504,27 @@ export class RememberedProjection {
   }
 
   take(height: number, place: (key: string, card: FixtureNode, preferred?: Point, pinned?: boolean) => Point,
-    cardLimit = 8, wireLimit = 32, includeFar = true): RememberedSceneBatch {
+    cardLimit = 8, wireLimit = 32, includeFar = true, refresh?: RememberedRefreshCut): RememberedSceneBatch {
     const cards: FixtureNode[] = [];
     const savedCards = new Map<string, RememberedCard>();
     const savedAssignments = new Map<string, RememberedAssignment>();
-    const cardKeys = this.changedCards.take(cardLimit, false);
-    cardKeys.push(...this.cards.take(cardLimit - cardKeys.length, false));
-    if (includeFar) {
-      cardKeys.push(...this.changedCards.take(cardLimit - cardKeys.length));
-      cardKeys.push(...this.cards.take(cardLimit - cardKeys.length));
+    const cardKeys = refresh ? [...refresh.cards] : this.changedCards.take(cardLimit, false);
+    if (refresh) {
+      for (const key of cardKeys) { this.cards.delete(key); this.changedCards.delete(key); }
+    } else {
+      cardKeys.push(...this.cards.take(cardLimit - cardKeys.length, false));
+      if (includeFar) {
+        cardKeys.push(...this.changedCards.take(cardLimit - cardKeys.length));
+        cardKeys.push(...this.cards.take(cardLimit - cardKeys.length));
+      }
     }
     for (const key of cardKeys) {
       const display = this.overlay.displayedCard(key);
       if (!display) continue;
       const graphId = graphIdForKey(key);
-      const live = this.graph?.nodes.get(graphId);
+      const node = this.graph?.nodes.get(graphId);
+      const historicalAt = node ? lastKnownAt(node) : undefined;
+      const live = historicalAt === undefined ? node : undefined;
       const logicalPorts = [...this.overlay.portsFor(key)];
       const ports = logicalPorts.map(port => ({ id: port.id, nodeId: graphId, kind: port.kind,
         name: port.name, evidence: port.kind.startsWith('local') ? 'referenced-endpoint' as const : 'configured-alias' as const }))
@@ -360,11 +533,11 @@ export class RememberedProjection {
         ports, { x: 0, y: 0 }, live ? height : undefined);
       card.logicalKey = key;
       if (!live) {
-        card.lastSeenAt = display.card.lastSeenAt;
+        card.lastSeenAt = Math.max(display.card.lastSeenAt, historicalAt ?? 0);
         card.footprint = createCardFootprint(ports, true, height, this.state.footprintPreference(key));
         card.displayStatus = card.displayQualifier = 'Unconfirmed / last seen';
         card.hostDescription = 'Saved map; current host and bindings are unconfirmed.';
-        card.tooltip = `Unconfirmed. Last seen ${new Date(Math.min(8.64e15, display.card.lastSeenAt)).toISOString()}.`;
+        card.tooltip = `Unconfirmed. Last seen ${new Date(Math.min(8.64e15, card.lastSeenAt)).toISOString()}.`;
       }
       if (!this.visible.has(key)) {
         const saved = this.state.pending.get(key);
@@ -375,6 +548,7 @@ export class RememberedProjection {
         if (observation) { savedCards.set(key, observation); this.unmountedEvidence.delete(key); }
         for (const wire of this.overlay.wiresFor(key)) if (this.readyWire(wire)) {
           this.wires.add(wire.id, this.nearWire(wire));
+          refresh?.wires.add(wire.id);
           const assignment = this.unmountedAssignments.get(wire.id);
           if (assignment) { savedAssignments.set(wire.id, assignment); this.unmountedAssignments.delete(wire.id); }
         }
@@ -383,10 +557,9 @@ export class RememberedProjection {
       cards.push(card);
     }
     const wires: RememberedSceneBatch['wires'][number][] = [];
-    const changed = [...this.changedWires];
-    this.changedWires.clear();
-    for (const id of changed) this.wires.delete(id);
-    for (const id of [...changed, ...this.wires.take(wireLimit, includeFar)]) {
+    const changed = [...(refresh?.wires ?? this.changedWires)];
+    for (const id of changed) { this.wires.delete(id); this.changedWires.delete(id); }
+    for (const id of refresh ? changed : [...changed, ...this.wires.take(wireLimit, includeFar)]) {
       const wire = this.overlay.displayedWire(id);
       if (wire && this.readyWire(wire)) {
         if (this.publishedPorts.get(wire.from.cardKey)?.has(wire.from.id) && this.publishedPorts.get(wire.to.cardKey)?.has(wire.to.id)) {
@@ -401,7 +574,7 @@ export class RememberedProjection {
       }
       if (this.mountedWires.delete(id)) wires.push({ id: rememberedEdgeId(id) });
     }
-    this.state.stage({ cards: savedCards, assignments: savedAssignments });
+    if (savedCards.size || savedAssignments.size) this.state.stage({ cards: savedCards, assignments: savedAssignments });
     return { cards, wires };
   }
 
@@ -423,14 +596,14 @@ export class RememberedProjection {
     return graph;
   }
 
-  private observe(nodes: Iterable<LocalGraphNode>, at: number) {
-    this.change(this.overlay.observeCards(Array.from(nodes, ({ key, name }) => ({ key, name, lastSeenAt: at })), true));
+  private observe(nodes: Iterable<LocalGraphNode>, at: number, refresh?: RememberedRefreshCut) {
+    this.change(this.overlay.observeCards(Array.from(nodes, ({ key, name }) => ({ key, name, lastSeenAt: at })), true), refresh);
   }
 
-  private show(key: string) {
+  private show(key: string, refresh?: RememberedRefreshCut) {
     this.deferred.delete(key);
     this.livePromoted.add(key);
-    this.change(this.overlay.markDisplayed([key]));
+    this.change(this.overlay.markDisplayed([key]), refresh);
   }
 
   private readyWire(wire: RememberedWire) { return this.visible.has(wire.row.ownerKey) && this.visible.has(wire.row.targetKey); }
@@ -440,7 +613,7 @@ export class RememberedProjection {
     return point ? this.isNear(point) : this.livePromoted.has(key);
   }
 
-  private change(change: RememberedOverlayChange) {
+  private change(change: RememberedOverlayChange, refresh?: RememberedRefreshCut) {
     for (const warning of change.warnings) this.state.warn(warning);
     const savedCards = new Map<string, RememberedCard | null>();
     const savedAssignments = new Map<string, RememberedAssignment | null>();
@@ -454,9 +627,10 @@ export class RememberedProjection {
       if (row && (!this.visible.has(row.ownerKey) || !this.visible.has(row.targetKey))) this.unmountedAssignments.set(id, row);
       else savedAssignments.set(id, row);
     }
-    this.state.stage({ cards: savedCards, assignments: savedAssignments });
+    if (savedCards.size || savedAssignments.size) this.state.stage({ cards: savedCards, assignments: savedAssignments });
     for (const [key, card] of change.cards) {
       if (card) {
+        refresh?.cards.add(key);
         this.deferred.delete(key);
         if (this.visible.has(key)) this.changedCards.add(key, this.nearCard(key));
         else this.cards.add(key, card.evidence === 'live' || this.nearCard(key));
@@ -467,9 +641,18 @@ export class RememberedProjection {
     }
     for (const port of [...change.portsAdded, ...change.portsRemoved]) if (this.visible.has(port.cardKey)) {
       this.changedCards.add(port.cardKey, this.nearCard(port.cardKey));
+      refresh?.cards.add(port.cardKey);
     }
     for (const changeWire of change.wires) {
       const wire = 'wire' in changeWire ? changeWire.wire : changeWire.before;
+      refresh?.wires.add(wire.id);
+      if (refresh && 'wire' in changeWire) {
+        // A replacement can target a card queued by startup. Publish the
+        // necessary endpoint rows before publishing the replacement wire.
+        for (const key of [wire.from.cardKey, wire.to.cardKey]) {
+          if (this.overlay.displayedCard(key) && !this.visible.has(key)) refresh.cards.add(key);
+        }
+      }
       if (changeWire.op === 'remove') this.unmountedAssignments.delete(wire.id);
       if (this.mountedWires.has(wire.id)) { this.changedWires.add(wire.id); this.wires.add(wire.id, true); }
       else if (this.readyWire(wire)) this.wires.add(wire.id, this.nearWire(wire));

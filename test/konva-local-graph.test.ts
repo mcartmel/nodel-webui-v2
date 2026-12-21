@@ -797,9 +797,9 @@ describe('local topology graph, layout, and renderer projection', () => {
     expect([...graph.nodes.values()].some((node) => node.name === 'Failed Owner' && node.bindingsRead === 'unread')).toBe(true);
     expect([...graph.nodes.values()].some((node) => node.name === 'Other')).toBe(false);
     expect(graph.connections.size).toBe(2);
-    expect(graph.incompleteAssignments).toBe(0);
+    expect(graph.incompleteAssignments).toBe(1);
     expect(graph.nodes.get(JSON.stringify(['node', localNodeKey('Owner')]))?.bindingCounts).toEqual({ set: 2, total: 5 });
-    expect(projectLocalGraph(graph).summary).not.toContain('incomplete');
+    expect(projectLocalGraph(graph).summary).toContain('incomplete');
     const cards = new Map(projectLocalGraph(graph).nodes.map(({ name, displayStatus }) => [name, displayStatus]));
     expect(cards.get('Failed Owner')).toBe('Unreachable');
     expect(cards.get('Invalid Owner')).toBe('Invalid response');
@@ -1205,7 +1205,7 @@ describe('local topology graph, layout, and renderer projection', () => {
     expect(setRemoteOwnerState(left.graph, alpha!.id, { lookup: 'found' }).nodeIds).toEqual([alpha!.id]);
   });
 
-  it('treats half-configured aliases as unset without diagnostics, nodes, or lookup eligibility', () => {
+  it('treats node-only aliases as unset and endpoint-only aliases as incomplete', () => {
     const owner = { id: JSON.stringify(['node', localNodeKey('Alpha')]), key: localNodeKey('Alpha'), name: 'Alpha' };
     const graph = buildLocalGraph({ locals: [{ name: 'Room', readState: 'read', actions: [{ alias: 'Alpha', node: 'Alpha', endpoint: 'Use' }] }] });
     const alpha = graph.eligibleRemoteOwners[0]!;
@@ -1213,20 +1213,20 @@ describe('local topology graph, layout, and renderer projection', () => {
       TargetOnly: { node: 'Unresolved Target' },
       EndpointOnly: { action: 'Unresolved Endpoint' },
       Unbound: {}
-    } };
+    }, events: {} };
     const remote = prepareRemoteOwnerInspection(owner, halfConfigured);
-    expect(remote.outcome).toBe('read');
-    expect(remote.prepared.incompleteAssignments).toBe(0);
+    expect(remote.outcome).toBe('partial');
+    expect(remote.prepared.incompleteAssignments).toBe(1);
     expect(remote.prepared.conflicts).toEqual([]);
     expect(remote.prepared.connections.size).toBe(0);
     expect([...remote.prepared.nodes.values()].map(({ name }) => name)).toEqual(['Alpha']);
     expect(remote.prepared.eligibleRemoteOwners).toEqual([]);
     expect(remote.prepared.nodes.get(owner.id)?.bindingCounts).toEqual({ set: 0, total: 3 });
-    applyRemoteOwnerInspection(graph, alpha.id, { status: 'read', bindings: halfConfigured });
+    applyRemoteOwnerInspection(graph, alpha.id, { status: 'partial', bindings: halfConfigured });
     const projection = projectLocalGraph(graph);
-    expect(projection.nodes.find(({ name }) => name === 'Alpha')?.displayStatus).toBe('');
-    expect(projection.nodes.find(({ name }) => name === 'Alpha')?.tooltip).toContain('Inspection succeeded; 3 configured bindings, 3 unassigned bindings.');
-    expect(projection.summary).not.toContain('incomplete');
+    expect(projection.nodes.find(({ name }) => name === 'Alpha')?.displayStatus).toBe('Bindings partially loaded');
+    expect(projection.nodes.find(({ name }) => name === 'Alpha')?.tooltip).toContain('Bindings partially loaded.');
+    expect(projection.summary).toContain('incomplete');
   });
 
   it('keeps malformed assignment values partial instead of treating them as unset', () => {
@@ -1250,8 +1250,8 @@ describe('local topology graph, layout, and renderer projection', () => {
     ] }] });
     const room = [...graph.nodes.values()].find(({ name }) => name === 'Room')!;
     expect(room.bindingCounts).toEqual({ set: 1, total: 2 });
-    expect(projectLocalGraph(graph).nodes.find(({ name }) => name === 'Room')?.displayStatus).toBe('');
-    expect(projectLocalGraph(graph).nodes.find(({ name }) => name === 'Room')?.tooltip).toContain('Inspection succeeded; 2 configured bindings, 1 unassigned binding.');
+    expect(projectLocalGraph(graph).nodes.find(({ name }) => name === 'Room')?.displayStatus).toBe('Bindings partially loaded');
+    expect(projectLocalGraph(graph).nodes.find(({ name }) => name === 'Room')?.tooltip).toContain('Bindings partially loaded.');
 
     const allSet = buildLocalGraph({ locals: [{ name: 'Room', readState: 'read', events: [
       { alias: 'First', node: 'Peer', endpoint: 'Changed' },
@@ -1393,7 +1393,10 @@ describe('local topology graph, layout, and renderer projection', () => {
     expect([nodes.iterations, ports.iterations, connections.iterations, conflicts.iterations]).toEqual([0, 0, 0, 0]);
   });
 
-  it('hands recursive inventory and binding results into the graph once', async () => {
+  it.each([
+    { label: 'complete endpoint', missingEndpoint: false, alphaOutcome: 'read' },
+    { label: 'node-only is explicitly unassigned', missingEndpoint: true, alphaOutcome: 'read' }
+  ] as const)('hands recursive inventory and binding results into the graph once ($label)', async ({ missingEndpoint, alphaOutcome }) => {
     const origin = 'https://topology.test';
     const local = buildLocalGraph({ locals: [{ name: 'Room', readState: 'read',
       actions: [
@@ -1411,15 +1414,19 @@ describe('local topology graph, layout, and renderer projection', () => {
         const { name } = JSON.parse(String(init?.body)) as { name: string };
         return new Response(JSON.stringify([{ node: name, address: `${origin}/nodes/${name}/` }]), { headers: { 'Content-Type': 'application/json' } });
       }
-      if (url === `${origin}/nodes/Alpha/REST/remote`) return new Response(JSON.stringify({ actions: {
-        'To Beta': { node: 'Beta', action: 'Power' },
-        'To Gamma': { node: 'Gamma', action: 'Run' },
-        'Gamma only': { node: 'Gamma' }
-      } }), { headers: { 'Content-Type': 'application/json' } });
-      if (url === `${origin}/nodes/Beta/REST/remote`) return new Response(JSON.stringify({ events: {
-        'Gamma changed': { node: 'Gamma', event: 'Changed' }
-      } }), { headers: { 'Content-Type': 'application/json' } });
-      if (url === `${origin}/nodes/Gamma/REST/remote`) return Response.json({});
+      if (url === `${origin}/nodes/Alpha/REST/remote`) return new Response(JSON.stringify({
+        actions: {
+          'To Beta': { node: 'Beta', action: 'Power' },
+          'To Gamma': { node: 'Gamma', action: 'Run' },
+          ...(missingEndpoint ? { 'Gamma only': { node: 'Gamma' } } : {})
+        },
+        events: {}
+      }), { headers: { 'Content-Type': 'application/json' } });
+      if (url === `${origin}/nodes/Beta/REST/remote`) return new Response(JSON.stringify({
+        actions: {},
+        events: { 'Gamma changed': { node: 'Gamma', event: 'Changed' } }
+      }), { headers: { 'Content-Type': 'application/json' } });
+      if (url === `${origin}/nodes/Gamma/REST/remote`) return Response.json({ actions: {}, events: {} });
       throw new Error(`Unexpected request ${url}`);
     });
     const readResults: string[] = [];
@@ -1436,7 +1443,7 @@ describe('local topology graph, layout, and renderer projection', () => {
     });
     await handle.idle;
 
-    expect(readResults.sort()).toEqual(['Alpha:read', 'Beta:read', 'Gamma:read']);
+    expect(readResults.sort()).toEqual([`Alpha:${alphaOutcome}`, 'Beta:read', 'Gamma:read']);
     const requests = fetcher.mock.calls.map(([input, init]) => [init?.method, String(input)]);
     expect(requests).toContainEqual(['POST', `${origin}/REST/nodeURLs`]);
     expect(requests).toContainEqual(['POST', `${origin}/REST/nodeURLsForNode`]);
@@ -1448,6 +1455,7 @@ describe('local topology graph, layout, and renderer projection', () => {
     expect(local.eligibleRemoteOwners.some(({ key }) => key === localNodeKey('Gamma'))).toBe(false); // Stage-A seed remains immutable.
     expect([...local.connections.values()]).toHaveLength(6); // Three local + two Alpha + one Beta binding.
     expect([...local.connections.values()].some((edge) => edge.ownerId === JSON.stringify(['node', localNodeKey('Alpha')]) && edge.alias === 'Gamma only')).toBe(false);
+    expect([...local.connections.values()].filter((edge) => edge.ownerId === JSON.stringify(['node', localNodeKey('Alpha')]))).toHaveLength(2);
     const summary = remoteInspectionSummary(local);
     expect(summary).toMatchObject({ eligible: 2, inspected: 2, partial: 0, failed: 0, cutoff: 0, notInspected: 0 });
     expect(summary.lookup.found).toBe(2);

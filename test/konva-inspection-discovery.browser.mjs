@@ -32,16 +32,17 @@ try {
         return route.fulfill({ json: { nodes: { Owner: {}, Peer: {}, Next: {}, Late: {} } } });
       }
       if (url.pathname === '/REST/nodeURLs') return route.fulfill({ json: [] });
+      if (url.pathname === '/nodes/Owner/REST/remoteActions') return route.fulfill({ json: {} });
       if (url.pathname === '/nodes/Owner/REST/remote') {
         await owner.promise;
         const power = scenario.startsWith('retarget') ? { node: 'Next', action: 'Start' } : { node: 'Peer', action: 'On' };
-        return route.fulfill({ json: { actions: scenario === 'unset' ? {} : { Power: power } } });
+        return route.fulfill({ json: { actions: scenario === 'unset' ? {} : { Power: power }, events: {} } });
       }
       if (url.pathname === '/nodes/Late/REST/remote') {
         await late.promise;
-        return route.fulfill({ json: { actions: { Added: { node: 'Next', action: 'Receive' } } } });
+        return route.fulfill({ json: { actions: { Added: { node: 'Next', action: 'Receive' } }, events: {} } });
       }
-      if (/^\/nodes\/(Peer|Next)\/REST\/remote$/.test(url.pathname)) return route.fulfill({ json: {} });
+      if (/^\/nodes\/(Peer|Next)\/REST\/remote$/.test(url.pathname)) return route.fulfill({ json: { actions: {}, events: {} } });
       if (/\/REST(?:\/|$)/i.test(url.pathname)) { errors.push(`Unexpected REST ${url.pathname}`); return route.abort(); }
       return route.continue();
     });

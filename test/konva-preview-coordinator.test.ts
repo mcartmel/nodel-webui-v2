@@ -1,13 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NodelRemoteBindings } from '../src/api/nodel-types';
+import { captureBindingInvalidation } from '../src/data/binding-invalidation';
+import { TopologyRefresh } from '../src/experiments/konva-canvas/topology-refresh';
 import {
-  mergePreviewLocalInventory, startLocalPreview, startRememberedLocalPreview, type PreviewCache, type PreviewCallbacks, type PreviewRelease,
+  mergePreviewLocalInventory, startLocalPreview, startRememberedLocalPreview, type PreviewCache, type PreviewCallbacks, type PreviewRefreshMount, type PreviewRelease,
   type PreviewRenderer, type RememberedPreviewCallbacks, type RememberedPreviewRenderer
 } from '../src/experiments/konva-canvas/preview-coordinator';
 import { applyRemoteDiscovery, applyRemoteEnrichmentResult, type LocalGraph } from '../src/experiments/konva-canvas/local-graph';
 import { createEnrichmentLimiter, type RemoteEnrichmentMeasurement, type RemoteEnrichmentTiming } from '../src/experiments/konva-canvas/remote-enrichment';
 import { ownerFromName, type RemoteEnrichmentReaders } from '../src/experiments/konva-canvas/enrichment-transport';
-import { RememberedScanEvidence } from '../src/experiments/konva-canvas/remembered-map-evidence';
+import { rememberedOwnerEvidence, RememberedScanEvidence } from '../src/experiments/konva-canvas/remembered-map-evidence';
+import { RememberedOverlay, type RememberedOverlayChange } from '../src/experiments/konva-canvas/remembered-map-overlay';
+import { assignmentKey } from '../src/experiments/konva-canvas/remembered-map-model';
 
 const timing: RemoteEnrichmentTiming = {
   now: () => performance.now(), setTimer: (fn, delay) => window.setTimeout(fn, delay), clearTimer: window.clearTimeout.bind(window),
@@ -18,6 +22,7 @@ const listing = (names: readonly string[]) => names.map((name) => ({ node: name,
 const localListing = (names: readonly string[]) => ({ nodes: Object.fromEntries(names.map((name) => [name, { name }])) });
 const id = (name: string) => ownerFromName(name).id;
 const response = (data: unknown) => Response.json(data);
+const emptyBindings = { actions: {}, events: {} };
 const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 
 function deferred<T>() {
@@ -81,9 +86,10 @@ const savedMap = {
   layout: { cards: new Map([[ownerFromName('History').key, { x: 14, y: 22, pinned: true }]]), camera: { cx: 9, cy: 7, scale: 1 } }
 } satisfies PreviewCache;
 
-function rememberedHarness({ budget = 1_500, shouldAttach = true,
-  readCache, readers }: { budget?: number; shouldAttach?: boolean; readCache?: (signal: AbortSignal) => Promise<PreviewCache | undefined>;
-    readers?: RemoteEnrichmentReaders } = {}) {
+function rememberedHarness({ budget = 1_500, shouldAttach = true, readCache, readers, acceptStartupOwner }: {
+  budget?: number; shouldAttach?: boolean; readCache?: (signal: AbortSignal) => Promise<PreviewCache | undefined>;
+  readers?: RemoteEnrichmentReaders; acceptStartupOwner?: PreviewCallbacks['acceptStartupOwner'];
+} = {}) {
   const storage = deferred<PreviewCache | undefined>();
   const read = vi.fn(readCache ?? (() => storage.promise));
   const { latch, released } = makeLatch(budget);
@@ -92,15 +98,19 @@ function rememberedHarness({ budget = 1_500, shouldAttach = true,
     progress: vi.fn<PreviewCallbacks['progress']>(),
     painted: vi.fn<RememberedPreviewCallbacks['painted']>(() => { trace.push('painted'); }),
     settled: vi.fn<RememberedPreviewCallbacks['settled']>((empty) => { trace.push(`settled:${empty}`); }),
-    failed: vi.fn(), cacheFailed: vi.fn()
+    failed: vi.fn(), cacheFailed: vi.fn(), ...(acceptStartupOwner ? { acceptStartupOwner } : {})
   };
-  const run = startRememberedLocalPreview(latch, callbacks, { timing, limiter: createEnrichmentLimiter(timing), readCache: read, ...(readers ? { readers } : {}) });
+  const accepted = vi.fn<PreviewCallbacks['progress']>();
+  const run = startRememberedLocalPreview(latch, callbacks, { timing, limiter: createEnrichmentLimiter(timing), readCache: read, accepted,
+    ...(readers ? { createReaders: () => readers } : {}) });
   let graph: LocalGraph | undefined;
   let onDraw: (() => void) | undefined;
+  let refreshMount: PreviewRefreshMount | undefined;
   let nodesAtHandoff: string[] | undefined;
   let wiresAtHandoff: number | undefined;
   const renderer = {
     connected: ({ connections }) => connections.size > 0,
+    setRefreshMount(mount) { refreshMount = mount; },
     mountLive: vi.fn<RememberedPreviewRenderer['mountLive']>((accepted, drawn) => {
       trace.push('mount-live'); graph = accepted; onDraw = drawn; return true;
     }),
@@ -121,7 +131,8 @@ function rememberedHarness({ budget = 1_500, shouldAttach = true,
   } satisfies RememberedPreviewRenderer;
   const attach = () => run.attach(renderer);
   if (shouldAttach) attach();
-  return { storage, read, released, trace, callbacks, run, renderer, attach, draw: () => onDraw?.(), graph: () => graph!,
+  return { storage, read, released, trace, callbacks, accepted, run, renderer, attach, draw: () => onDraw?.(), graph: () => graph!,
+    refreshMount: (perform: Parameters<PreviewRefreshMount>[0]) => refreshMount?.(perform),
     handoff: () => ({ nodes: nodesAtHandoff, wires: wiresAtHandoff }) };
 }
 
@@ -129,14 +140,43 @@ beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'perf
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('single-generation local preview', () => {
+  it('owns a late refresh mount and publishes deferred cache into that same live stage', async () => {
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async url =>
+      response(String(url) === '/REST' ? localListing([]) : [])));
+    const test = rememberedHarness();
+    await advance(100);
+    expect(test.callbacks.settled).toHaveBeenCalledExactlyOnceWith('confirmed', 'confirmed-empty');
+    expect(test.run.mounted).toBe(false);
+    const graph = test.callbacks.progress.mock.lastCall![0];
+    applyRemoteDiscovery(graph, { owner: ownerFromName('Root'), lookupState: 'found' });
+    // Canvas resumes first and may consume a queued batch before the preview.
+    test.run.freeze();
+    let draw!: () => void;
+    expect(test.refreshMount(drawn => { draw = drawn; return true; })).toBe(true);
+    expect(test.run.mounted).toBe(true);
+    draw();
+    test.storage.resolve(savedMap);
+    await advance(1);
+    expect(test.callbacks.painted).not.toHaveBeenCalled();
+    expect(test.renderer.addHistory).not.toHaveBeenCalled();
+    test.run.resume();
+    expect(test.callbacks.painted).toHaveBeenCalledExactlyOnceWith('live');
+    expect(test.renderer.addHistory).toHaveBeenCalledExactlyOnceWith({ observations: savedMap.observations, pendingCards: savedMap.layout.cards });
+    expect(test.renderer.mountLive).not.toHaveBeenCalled();
+    expect(test.renderer.mountCached).not.toHaveBeenCalled();
+    expect(test.renderer.catchUp).not.toHaveBeenCalled();
+    expect(test.callbacks.failed).not.toHaveBeenCalled();
+    test.run.cancel();
+  });
+
   it('starts GET and POST together and first mounts a local event wire while only POST is held', async () => {
     const http = deferred<Response>();
     const local = deferred<Response>();
     const fetcher = vi.fn<typeof fetch>().mockImplementation(async (url) => {
       if (String(url) === '/REST') return local.promise;
       if (String(url).endsWith('/REST/nodeURLs')) return http.promise;
-      if (String(url).includes('/Subscriber/')) return response({ events: { ready: { node: 'Publisher', event: 'ready' } } });
-      return response({});
+      if (String(url).includes('/Subscriber/')) return response({ ...emptyBindings, events: { ready: { node: 'Publisher', event: 'ready' } } });
+      return response(emptyBindings);
     });
     vi.stubGlobal('fetch', fetcher);
     const test = harness();
@@ -191,7 +231,7 @@ describe('single-generation local preview', () => {
     const fetcher = vi.fn<typeof fetch>().mockImplementation(async (url) => {
       if (String(url) === '/REST') return local.promise;
       if (String(url).endsWith('/REST/nodeURLs')) return response(listing(['Studio', 'Remote']));
-      return response({});
+      return response(emptyBindings);
     });
     vi.stubGlobal('fetch', fetcher);
     const test = harness(0);
@@ -218,47 +258,48 @@ describe('single-generation local preview', () => {
       if (url === '/REST') return response(localListing(['Root', 'Other']));
       if (url.endsWith('/REST/nodeURLs')) return http.promise;
       if (url.includes('/Other/')) return pendingLocal.promise;
-      return response({ actions: { start: { node: 'Other', action: 'start' } } });
+      return response({ ...emptyBindings, actions: { start: { node: 'Other', action: 'start' } } });
     }));
     const test = harness();
     await advance(100);
     expect(test.callbacks.progress.mock.lastCall?.[0].connections.size).toBe(1);
     expect(test.released).not.toHaveBeenCalled();
-    pendingLocal.resolve(response({}));
+    pendingLocal.resolve(response(emptyBindings));
     await advance(40);
     expect(test.released).toHaveBeenCalledExactlyOnceWith('local-connected');
     expect(test.limiter.active).toBe(1);
   });
 
-  it('revokes exact-first host provenance when bulk discovery adds a second host, before the owner read settles', async () => {
+  it('withholds exact-first host provenance until bulk alternatives are compared', async () => {
     const bulk = deferred<Response>();
     const read = deferred<Response>();
     const fetcher = vi.fn<typeof fetch>().mockImplementation(async (input) => {
       const url = String(input);
       if (url === '/REST') return response(localListing(['Root']));
       if (url.endsWith('/REST/nodeURLs')) return bulk.promise;
-      if (url.includes('/Root/')) return response({ events: { ready: { node: 'Target', event: 'ready' } } });
+      if (url.includes('/Root/')) return response({ ...emptyBindings, events: { ready: { node: 'Target', event: 'ready' } } });
       if (url.endsWith('/REST/nodeURLsForNode')) return response(listing(['Target']));
+      if (url.endsWith('/REST') || url.startsWith('https://second.test')) return response(emptyBindings);
       return read.promise;
     });
     vi.stubGlobal('fetch', fetcher);
     const test = harness(0);
     await advance(150);
     const target = test.graph().nodes.get(id('Target'));
-    expect(target?.hostEvidence).toBe('remote.test');
+    expect(target).not.toHaveProperty('hostEvidence');
     expect(test.starts().filter(({ operation }) => operation === 'remote-read')).toHaveLength(0);
 
     bulk.resolve(response([{ node: 'Target', address: 'https://second.test/nodes/Target/' }]));
-    await advance(150);
+    await advance(900);
     expect(test.patch.mock.calls.flatMap(([batch]) => batch.discoveries)).toContainEqual(expect.objectContaining({ hostEvidence: null }));
     expect(target).not.toHaveProperty('hostEvidence');
     expect(test.starts().filter(({ operation }) => operation === 'remote-read')).toHaveLength(1);
 
-    read.resolve(response({}));
-    await advance(150);
-    expect(target).not.toHaveProperty('hostEvidence');
+    read.resolve(response(emptyBindings));
+    await advance(500);
+    expect(target?.hostEvidence).toBe('remote.test');
     expect(test.patch.mock.calls.flatMap(([batch]) => batch.results).filter(({ owner }) => owner.id === id('Target'))).toHaveLength(1);
-    expect(fetcher).toHaveBeenCalledTimes(5);
+    expect(fetcher).toHaveBeenCalledTimes(8);
   });
 
   it.each([false, true])('looks up a direct event owner while POST is held and honors subsequent path conflicts (%s)', async (conflict) => {
@@ -267,12 +308,12 @@ describe('single-generation local preview', () => {
       const url = String(input);
       if (url === '/REST') return response(localListing(['Root']));
       if (url.endsWith('/REST/nodeURLs')) return bulk.promise;
-      if (url.includes('/Root/')) return response({ events: { ready: { node: 'Target', event: 'ready' } } });
+      if (url.includes('/Root/')) return response({ ...emptyBindings, events: { ready: { node: 'Target', event: 'ready' } } });
       if (url.endsWith('/REST/nodeURLsForNode')) {
         expect(JSON.parse(String(request?.body))).toEqual({ name: 'Target' });
         return response(listing(['Target']));
       }
-      return response({});
+      return response(emptyBindings);
     });
     vi.stubGlobal('fetch', fetcher);
     const test = harness(0);
@@ -301,14 +342,14 @@ describe('single-generation local preview', () => {
     expect(test.callbacks.painted).not.toHaveBeenCalled();
   });
 
-  it('retains all physical reservations and never replans or replays an accepted result across BFCache', async () => {
+  it('retains physical reservations and resumes only unaccepted owner work across BFCache', async () => {
     const http = deferred<Response>();
     const bob = deferred<Response>();
     const fetcher = vi.fn<typeof fetch>().mockImplementation(async (url) => {
       if (String(url) === '/REST') return response(localListing(['Alice', 'Bob']));
       if (String(url).endsWith('/REST/nodeURLs')) return http.promise;
       if (String(url).includes('/Bob/')) return bob.promise;
-      return response({ actions: { start: { node: 'Bob', action: 'start' } } });
+      return response({ ...emptyBindings, actions: { start: { node: 'Bob', action: 'start' } } });
     });
     vi.stubGlobal('fetch', fetcher);
     const test = harness(0);
@@ -317,8 +358,9 @@ describe('single-generation local preview', () => {
     const original = test.graph();
     test.run.freeze();
     expect(test.limiter.active).toBe(2);
+    expect(fetcher.mock.calls.find(([url]) => String(url).includes('/Bob/'))?.[1]?.signal?.aborted).toBe(true);
     http.resolve(response(listing(['New'])));
-    bob.resolve(response({}));
+    bob.resolve(response(emptyBindings));
     await advance(50);
     expect(test.limiter.active).toBe(0);
     expect(fetcher).toHaveBeenCalledTimes(4);
@@ -328,8 +370,96 @@ describe('single-generation local preview', () => {
     expect(test.mount).toHaveBeenCalledTimes(1);
     expect(test.callbacks.painted).toHaveBeenCalledTimes(1);
     expect(test.callbacks.settled).toHaveBeenCalledExactlyOnceWith(false);
-    expect(fetcher.mock.calls.filter(([url]) => String(url).includes('/Bob/'))).toHaveLength(1);
+    expect(fetcher.mock.calls.filter(([url]) => String(url).includes('/Alice/'))).toHaveLength(1);
+    const bobPath = `${window.location.origin}/nodes/Bob/REST/remote`;
+    expect(fetcher.mock.calls.map(([url]) => String(url)).filter(url => url.includes('/Bob/'))).toEqual([bobPath, bobPath]);
     expect(test.patch.mock.calls.flatMap(([batch]) => batch.results).filter(({ owner }) => owner.id === id('Bob'))).toHaveLength(1);
+  });
+
+  it('restarts an interrupted scan with fresh local and remote authority on the same stage', async () => {
+    const oldRead = deferred<Response>();
+    const local = deferred<Response>();
+    const bulk = deferred<Response>();
+    let reconnected = false;
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async input => {
+      const url = String(input);
+      if (url === '/REST') return reconnected ? local.promise : response(localListing(['Local']));
+      if (url.endsWith('/nodeURLs')) return reconnected ? bulk.promise : response(listing(['Remote']));
+      return reconnected ? response(emptyBindings) : oldRead.promise;
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const test = harness(0);
+    const urls = () => fetcher.mock.calls.map(([url]) => String(url));
+    await advance(100);
+    test.draw();
+    const graph = test.graph();
+    const destinations = test.callbacks.progress.mock.lastCall![1].uiDestinations!;
+    expect(destinations.get(ownerFromName('Remote').key)).toBe(`${origin}/nodes/Remote/`);
+    expect(urls().slice(2)).toEqual([`${window.location.origin}/nodes/Local/REST/remote`, `${origin}/nodes/Remote/REST/remote`]);
+    test.run.freeze(); // The outage may arrive while already hidden.
+    test.run.offline();
+    test.run.offline();
+    expect(destinations.size).toBe(0);
+    expect(test.limiter.active).toBe(2);
+    expect(fetcher.mock.calls.slice(2).every(([, init]) => init?.signal?.aborted)).toBe(true);
+    await advance(4_000);
+    expect(fetcher).toHaveBeenCalledTimes(4);
+    reconnected = true;
+    test.run.resume();
+    await advance(40);
+    expect(test.limiter.active).toBe(4);
+    expect(urls().slice(4)).toEqual(['/REST', `${window.location.origin}/REST/nodeURLs`]);
+    bulk.resolve(response([{ node: 'Remote', address: 'https://fresh.test/nodes/Remote/' }]));
+    await advance(100);
+    expect(fetcher).toHaveBeenCalledTimes(6);
+    local.resolve(response(localListing(['New'])));
+    await advance(500);
+    expect(urls().slice(6)).toEqual([`${window.location.origin}/nodes/New/REST/remote`, 'https://fresh.test/nodes/Remote/REST/remote']);
+    expect(test.callbacks.progress.mock.lastCall![1].uiDestinations?.get(ownerFromName('Remote').key)).toBe('https://fresh.test/nodes/Remote/');
+    expect(test.callbacks.settled).toHaveBeenCalledExactlyOnceWith(false);
+    expect(test.mount).toHaveBeenCalledTimes(1);
+    expect(test.graph()).toBe(graph);
+    expect(test.limiter.active).toBe(2);
+    oldRead.resolve(response({ ...emptyBindings, actions: { stale: { node: 'Lost', action: 'start' } } }));
+    await test.run.idle;
+    expect(test.limiter.active).toBe(0);
+    expect(graph.nodes.has(id('Lost'))).toBe(false);
+    expect(test.patch.mock.calls.flatMap(([batch]) => batch.results.map(result => [batch.refresh, result.owner.name])))
+      .toEqual([[true, 'New'], [true, 'Remote']]);
+    test.run.offline();
+    test.run.resume();
+    await advance(500);
+    expect(fetcher).toHaveBeenCalledTimes(8); // Terminal startup is not a rolling refresh.
+    test.run.cancel();
+  });
+
+  it('revokes unaccepted inventory even when ordinary freeze previously kept it alive', async () => {
+    const oldLocal = deferred<Response>();
+    const oldBulk = deferred<Response>();
+    const fetcher = vi.fn<typeof fetch>().mockImplementationOnce(() => oldLocal.promise).mockImplementationOnce(() => oldBulk.promise)
+      .mockImplementation(async url => response(url === '/REST' ? localListing([]) : []));
+    vi.stubGlobal('fetch', fetcher);
+    const test = rememberedHarness();
+    test.storage.resolve(savedMap);
+    await advance(20);
+    test.draw();
+    test.run.freeze();
+    expect(fetcher.mock.calls.some(([, init]) => init?.signal?.aborted)).toBe(false);
+    test.run.offline();
+    expect(fetcher.mock.calls.every(([, init]) => init?.signal?.aborted)).toBe(true);
+    oldBulk.resolve(response(listing(['Stale'])));
+    oldLocal.resolve(response(localListing(['StaleLocal'])));
+    await advance(100);
+    test.run.resume();
+    await advance(200);
+    expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual([
+      '/REST', `${window.location.origin}/REST/nodeURLs`, '/REST', `${window.location.origin}/REST/nodeURLs`
+    ]);
+    expect(test.callbacks.settled).toHaveBeenCalledExactlyOnceWith(false, 'confirmed-empty');
+    expect(test.graph().nodes.size).toBe(0);
+    expect(test.renderer.mountCached).toHaveBeenCalledTimes(1);
+    expect(test.read).toHaveBeenCalledTimes(1);
+    test.run.cancel();
   });
 
   it('prioritizes configured event owners by shortest hop, caps the priority window at eight, and keeps normal work draining', async () => {
@@ -345,7 +475,8 @@ describe('single-generation local preview', () => {
       const url = String(input);
       if (url === '/REST') return response(localListing(['Root']));
       if (url.endsWith('/REST/nodeURLs')) return http.promise;
-      return response(bindings[url.split('/').at(-3)!] ?? {});
+      if (url.endsWith('/REST/nodeURLsForNode')) return response([]);
+      return response({ ...emptyBindings, ...bindings[url.split('/').at(-3)!] });
     });
     vi.stubGlobal('fetch', fetcher);
     const test = harness();
@@ -378,7 +509,7 @@ describe('single-generation local preview', () => {
       if (url.endsWith('/REST/nodeURLs')) return http.promise;
       if (url.endsWith('/REST/nodeURLsForNode')) return response(listing([JSON.parse(String(request?.body)).name as string]));
       const name = url.split('/').at(-3)!;
-      return name === 'B' ? heldB.promise : response(bindings[name] ?? {});
+      return name === 'B' ? heldB.promise : response({ ...emptyBindings, ...bindings[name] });
     });
     vi.stubGlobal('fetch', fetcher);
     const test = harness();
@@ -388,7 +519,7 @@ describe('single-generation local preview', () => {
       event === 'settle' && operation === 'remote-read' && ownerId === id('D')); i += 1) await advance(25);
     expect(test.starts().find(({ ownerId }) => ownerId === id('D'))).toMatchObject({ operation: 'lookup', referenceDistance: 3 });
     expect(test.starts().some(({ ownerId }) => ownerId === id('E'))).toBe(false);
-    heldB.resolve(response({ events: { closer: { node: 'D', event: 'ready' } } }));
+    heldB.resolve(response({ ...emptyBindings, events: { closer: { node: 'D', event: 'ready' } } }));
     await advance(1_000);
     expect(test.starts().find(({ ownerId }) => ownerId === id('E'))).toMatchObject({ referenceDistance: 3 });
     expect(test.starts().filter(({ ownerId, operation }) => ownerId === id('D') && operation === 'remote-read')).toHaveLength(1);
@@ -400,7 +531,7 @@ describe('single-generation local preview', () => {
       const url = String(input);
       if (url === '/REST') return stalledLocal.promise;
       if (url.endsWith('/REST/nodeURLs')) return response(listing(['Remote']));
-      return response({});
+      return response(emptyBindings);
     });
     vi.stubGlobal('fetch', fetcher);
     const test = harness(0);
@@ -424,7 +555,7 @@ describe('single-generation local preview', () => {
       const url = String(input);
       if (url === '/REST') return response(localListing(['Root']));
       if (url.endsWith('/REST/nodeURLs')) return http.promise;
-      return response({});
+      return response(emptyBindings);
     }));
     const test = harness(0);
     await advance(40);
@@ -445,6 +576,136 @@ describe('single-generation local preview', () => {
 });
 
 describe('remembered preview ordering contract', () => {
+  it('honors a same-origin save during the first local read before any frame publishes membership', async () => {
+    const here = new URL('https://local.test/nodes/Root/');
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async input => {
+      if (input === '/REST') return response(localListing(['Root']));
+      if (String(input).endsWith('/nodeURLs')) return response([]);
+      return response({ ...emptyBindings, actions: { stale: { node: 'Root', action: 'start' } } });
+    });
+    const win = Object.assign(new EventTarget(), {
+      location: here, origin: here.origin, document: { baseURI: here.href }, crypto: globalThis.crypto, CustomEvent,
+      performance, setTimeout, clearTimeout, fetch: fetcher, localStorage: { getItem: () => 'off' }
+    }) as unknown as Window;
+    vi.stubGlobal('window', win);
+    vi.stubGlobal('fetch', fetcher);
+    const refresh = new TopologyRefresh(win, '/topology-canvas.html', false, false, {
+      active: () => true, publish: vi.fn(), summary: vi.fn(), addresses: vi.fn()
+    });
+    const progress = vi.fn<PreviewCallbacks['progress']>((_graph, batch) => refresh.initial(batch));
+    const startupLocals = vi.fn<NonNullable<PreviewCallbacks['startupLocals']>>(snapshot => refresh.startupLocals(snapshot));
+    const run = startRememberedLocalPreview(makeLatch(0).latch, {
+      startupLocals, acceptStartupOwner: key => refresh.acceptStartupOwner(key), progress,
+      painted: vi.fn(), settled: vi.fn(), failed: vi.fn()
+    }, { timing, readCache: async () => undefined });
+    try {
+      await advance(10); // Dispatch and response precede the first 16 ms frame.
+      expect(progress).not.toHaveBeenCalled();
+      expect(fetcher.mock.calls[2]?.[0]).toBe(`${here.origin}/nodes/Root/REST/remote`);
+      expect(startupLocals).toHaveBeenCalledTimes(1);
+      expect(startupLocals.mock.invocationCallOrder[0]).toBeLessThan(fetcher.mock.invocationCallOrder[2]!);
+      captureBindingInvalidation(win)!();
+      expect(refresh.acceptStartupOwner(ownerFromName('Root').key)).toBe(false);
+      await advance(40);
+      const [graph, batch] = progress.mock.lastCall!;
+      expect(batch).toMatchObject({ finish: 'complete', results: [], counts: { total: 1, pending: 1, read: 0 } });
+      expect(batch.localSnapshot).toBe(startupLocals.mock.calls[0]![0]);
+      expect(graph.nodes.get(id('Root'))?.bindingsRead).toBe('unread');
+      expect(graph.connections.size).toBe(0);
+      expect(run.scan.permit(ownerFromName('Other').key)).toBeUndefined();
+    } finally { run.cancel(); refresh.dispose(); }
+  });
+
+  it.each([
+    { title: 'missing events', body: { actions: { go: { node: 'Root', action: 'go' } } }, outcome: 'partial', connections: 1 },
+    { title: 'null events', body: { actions: {}, events: null }, outcome: 'partial', connections: 0 },
+    { title: 'unknown envelope', body: {}, outcome: 'unsuccessful', connections: 0 },
+    { title: 'explicit empty maps', body: emptyBindings, outcome: 'read', connections: 0 }
+  ])('requires complete section coverage before deleting remembered wires: $title', async ({ body, outcome, connections }) => {
+    const ownerRead = deferred<Response>();
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async url => {
+      if (String(url) === '/REST') return response(localListing(['Root']));
+      if (String(url).endsWith('/nodeURLs')) return response([]);
+      return ownerRead.promise;
+    }));
+    const overlay = new RememberedOverlay(savedMap.observations);
+    const old = assignmentKey(savedMap.observations.assignments[0]!);
+    const staged = vi.fn<(assignments: RememberedOverlayChange['persist']['assignments']) => void>();
+    const test = rememberedHarness();
+    test.accepted.mockImplementation((_graph, batch) => {
+      for (const result of batch.results) staged(overlay.reconcileOwner(rememberedOwnerEvidence(result)).persist.assignments);
+    });
+    test.storage.resolve(savedMap);
+    await advance(35);
+    test.draw();
+    expect(overlay.displayedWire(old)?.evidence).toBe('historical');
+    ownerRead.resolve(response(body));
+    await advance(150);
+    expect(test.accepted.mock.calls.flatMap(([, batch]) => batch.results)).toMatchObject([{ outcome }]);
+    expect(test.graph().connections.size).toBe(connections);
+    if (outcome === 'read') {
+      expect(overlay.displayedWire(old)).toBeUndefined();
+      expect(staged.mock.lastCall?.[0]?.get(old)).toBeNull();
+      expect(test.run.scan.permit(ownerFromName('History').key)?.check()).toBe(true);
+    } else {
+      expect(overlay.displayedWire(old)?.evidence).toBe('historical');
+      expect(staged.mock.lastCall?.[0]?.has(old) ?? false).toBe(false);
+      expect(test.run.scan.permit(ownerFromName('History').key)).toBeUndefined();
+    }
+    test.run.cancel();
+  });
+
+  it.each([
+    { phase: 'before handoff', shouldAttach: false, body: { ...emptyBindings, actions: { stale: { node: 'Peer', action: 'go' } } } },
+    { phase: 'after handoff', shouldAttach: true, body: emptyBindings }
+  ])('withholds a startup response superseded by a save $phase', async ({ shouldAttach, body }) => {
+    const oldRead = deferred<Response>();
+    const tail = deferred<Response>();
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async input => {
+      const url = String(input);
+      if (url === '/REST') return response(localListing(['Root', 'Peer']));
+      if (url.endsWith('/nodeURLs')) return response([]);
+      return url.includes('/Root/') ? oldRead.promise : tail.promise;
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const overlay = new RememberedOverlay(savedMap.observations);
+    const root = ownerFromName('Root');
+    const peer = ownerFromName('Peer');
+    const old = assignmentKey(savedMap.observations.assignments[0]!);
+    const dirty = new Set<string>();
+    const acceptStartupOwner = vi.fn((key: string) => !dirty.has(key));
+    const test = rememberedHarness({ shouldAttach, budget: 0, acceptStartupOwner });
+    test.accepted.mockImplementation((_graph, batch) => {
+      for (const result of batch.results) overlay.reconcileOwner(rememberedOwnerEvidence(result));
+    });
+    await advance(40);
+    test.draw();
+    expect(fetcher.mock.calls.some(([url]) => String(url).includes('/Root/'))).toBe(true);
+    expect(test.run.mounted).toBe(shouldAttach);
+    dirty.add(root.key); // Parent save invalidation arrives while the owner response is held.
+    oldRead.resolve(response(body));
+    await advance(60);
+    expect(acceptStartupOwner).toHaveBeenCalledWith(root.key);
+    expect(test.callbacks.progress.mock.lastCall?.[1].counts).toMatchObject({ total: 2, pending: 2, read: 0 });
+    expect(test.callbacks.progress.mock.lastCall?.[0].nodes.get(root.id)?.origin).toBe('local');
+    if (!shouldAttach) { test.attach(); test.draw(); }
+    tail.resolve(response(emptyBindings));
+    await advance(100);
+    const terminal = test.callbacks.progress.mock.lastCall!;
+    expect(terminal[1]).toMatchObject({ finish: 'complete', counts: { total: 2, pending: 1, read: 1 } });
+    for (const batches of [test.accepted.mock.calls.map(([, batch]) => batch),
+      test.callbacks.progress.mock.calls.map(([, batch]) => batch), test.renderer.patch.mock.calls.map(([batch]) => batch)]) {
+      expect(batches.flatMap(batch => batch.results.map(result => result.owner.key))).toEqual([peer.key]);
+    }
+    expect(test.graph().nodes.get(root.id)?.bindingsRead).toBe('unread');
+    expect(test.graph().connections.size).toBe(0);
+    expect(overlay.displayedWire(old)?.evidence).toBe('historical');
+    expect(test.run.scan.eligibility(root.key)).toBe('present');
+    expect(test.run.scan.permit(ownerFromName('History').key)).toBeUndefined();
+    expect(test.callbacks.settled).toHaveBeenCalledExactlyOnceWith(false, 'incomplete');
+    test.run.cancel();
+  });
+
   it.each([true, false])('requires start-to-finish evidence and retains pre-handoff conflict=%s', async (conflict) => {
     const tail = deferred<NodelRemoteBindings>();
     const roots = ['Alpha', 'Beta'].map((name) => ownerFromName(name));
@@ -453,7 +714,7 @@ describe('remembered preview ordering contract', () => {
       inventory: () => Promise.resolve({ advertisements: roots.map((owner) => ({ owner, advertised: true,
         issues: conflict && owner.name === 'Alpha' ? ['identity-conflict'] : [], routes: [{ url: `${origin}/${owner.name}`, origin }] })), rows: 2, discardedRows: 0 }),
       lookup: () => Promise.resolve({ advertised: false, issues: [], routes: [] }),
-      read: (owner) => owner.name === 'Beta' ? tail.promise : Promise.resolve({})
+      read: (owner) => owner.name === 'Beta' ? tail.promise : Promise.resolve(emptyBindings)
     } });
     const late = new RememberedScanEvidence();
     await advance(100);
@@ -464,7 +725,7 @@ describe('remembered preview ordering contract', () => {
     test.callbacks.progress.mockImplementation((graph, batch) => late.update(graph, batch));
     test.attach();
     expect(test.renderer.mountLive).toHaveBeenCalledOnce();
-    tail.resolve({});
+    tail.resolve(emptyBindings);
     await advance(100);
     const terminal = test.callbacks.progress.mock.lastCall!;
     expect(test.run.mounted).toBe(true);
@@ -490,8 +751,8 @@ describe('remembered preview ordering contract', () => {
       const url = String(input);
       if (url === '/REST') return local.promise;
       if (url.endsWith('/REST/nodeURLs')) return remote.promise;
-      if (url.includes('/Root/')) return response({ actions: { send: { node: 'Peer', action: 'go' } } });
-      return response({});
+      if (url.includes('/Root/')) return response({ ...emptyBindings, actions: { send: { node: 'Peer', action: 'go' } } });
+      return response(emptyBindings);
     });
     vi.stubGlobal('fetch', fetcher);
     const test = rememberedHarness();
@@ -530,7 +791,7 @@ describe('remembered preview ordering contract', () => {
   it('mounts and settles live data without waiting for late cache, then delivers history but no camera', async () => {
     vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async (input) => {
       const url = String(input);
-      return response(url === '/REST' ? localListing(['Root']) : url.endsWith('/REST/nodeURLs') ? [] : {});
+      return response(url === '/REST' ? localListing(['Root']) : url.endsWith('/REST/nodeURLs') ? [] : emptyBindings);
     }));
     const test = rememberedHarness({ budget: 0 });
     await advance(250);
@@ -554,7 +815,7 @@ describe('remembered preview ordering contract', () => {
     const local = deferred<Response>();
     vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async (input) => {
       const url = String(input);
-      return url === '/REST' ? local.promise : response(url.endsWith('/REST/nodeURLs') ? [] : {});
+      return url === '/REST' ? local.promise : response(url.endsWith('/REST/nodeURLs') ? [] : emptyBindings);
     }));
     const test = rememberedHarness({ shouldAttach: false });
     const liveReady = () => local.resolve(response(localListing(['Root'])));
@@ -575,7 +836,7 @@ describe('remembered preview ordering contract', () => {
   it.each(['sync', 'async'] as const)('reports %s cache failure without treating it as a renderer failure', async (kind) => {
     vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async (input) => {
       const url = String(input);
-      return response(url === '/REST' ? localListing(['Root']) : url.endsWith('/REST/nodeURLs') ? [] : {});
+      return response(url === '/REST' ? localListing(['Root']) : url.endsWith('/REST/nodeURLs') ? [] : emptyBindings);
     }));
     const test = rememberedHarness(kind === 'sync' ? { readCache: () => { throw new Error('Storage blocked'); } } : {});
     if (kind === 'async') test.storage.reject(new Error('Storage blocked'));
@@ -659,7 +920,7 @@ describe('remembered preview ordering contract', () => {
   it('hydrates late cache only once when a settled live view returns from freeze', async () => {
     vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async (input) => {
       const url = String(input);
-      return response(url === '/REST' ? localListing(['Root']) : url.endsWith('/REST/nodeURLs') ? [] : {});
+      return response(url === '/REST' ? localListing(['Root']) : url.endsWith('/REST/nodeURLs') ? [] : emptyBindings);
     }));
     const test = rememberedHarness();
     await advance(250);
