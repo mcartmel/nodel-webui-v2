@@ -135,7 +135,7 @@ interface ChooserModel {
   footprintRows?: number;
   fittedRows?: number;
   footprintConstraint?: string;
-  savedMap?: { canRemove: boolean; detail: string };
+  savedMap?: { canRemove: boolean; detail: string; label?: string; lastSeenAt?: number; scope?: string };
 }
 
 type BindingRef = NonNullable<ChooserContext['binding']>;
@@ -291,6 +291,11 @@ export class BindingChooser {
   private readonly nodeMenu = part('div', 'canvas-binding-node-menu nodel-popover');
   private readonly refreshBindings = this.button('Refresh bindings', () => this.refreshOwnerBindings());
   private readonly diagnosticsStatus = part('p', 'canvas-binding-diagnostics-status');
+  private readonly diagnosticsLabel = part('span', 'canvas-binding-diagnostics-label');
+  private readonly diagnosticsTime = document.createElement('time');
+  private readonly diagnosticsCoverage = part('span', 'canvas-binding-diagnostics-coverage');
+  private readonly diagnosticsDetails = document.createElement('nodel-collapse');
+  private readonly diagnosticsDetailContent = part('div', 'canvas-binding-diagnostics-detail');
   private readonly addressDisclosure = document.createElement('nodel-collapse');
   private readonly addressContent = part('div', 'canvas-binding-address-content');
   private readonly sizeButton = this.button('Card size', () => this.toggleAuxiliary('size'), 'size', true);
@@ -304,6 +309,7 @@ export class BindingChooser {
   private readonly customMinus = this.button('Decrease physical port rows', () => this.stepCustom(-1), 'minus');
   private readonly customPlus = this.button('Increase physical port rows', () => this.stepCustom(1), 'plus');
   private readonly dismissButton = this.button('Close', () => this.restoreInspection(true), 'close');
+  private readonly savedSection = part('section', 'canvas-binding-saved-section');
   private readonly savedDetail = document.createElement('p');
   private readonly remove = this.button('Remove from saved map', () => { if (this.context) this.actions.forget?.(this.context); });
   private page = 0;
@@ -397,11 +403,17 @@ export class BindingChooser {
     this.sizing.append(modes, stepper, this.constraint);
     this.refreshBindings.classList.add('nodel-menu-item');
     this.diagnosticsStatus.setAttribute('aria-live', 'polite');
+    this.diagnosticsStatus.append(this.diagnosticsLabel, this.diagnosticsTime, this.diagnosticsCoverage);
+    this.diagnosticsDetails.className = 'canvas-binding-details';
+    this.diagnosticsDetails.setAttribute('label', 'Details');
+    this.diagnosticsDetails.append(this.diagnosticsDetailContent);
     this.addressDisclosure.className = 'canvas-binding-address';
     this.addressDisclosure.setAttribute('label', 'Address diagnostics');
     this.addressDisclosure.hidden = true;
     this.addressDisclosure.append(this.addressContent);
-    this.nodeMenu.append(this.refreshBindings, this.diagnosticsStatus, this.addressDisclosure, this.sizeButton, this.sizing, this.savedDetail, this.remove);
+    this.savedSection.append(this.savedDetail, this.remove);
+    this.nodeMenu.append(this.refreshBindings, this.sizeButton, this.sizing, this.diagnosticsStatus,
+      this.diagnosticsDetails, this.addressDisclosure, this.savedSection);
 
     this.list.setAttribute('role', 'list'); // Preserve list semantics under list-style:none (WebKit).
     this.pageText.id = 'topology-binding-page';
@@ -858,24 +870,68 @@ export class BindingChooser {
     return `${hours}h ago`;
   }
 
+  private formatLocalTime(at: number): string {
+    const date = new Date(at);
+    return Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat(undefined, {
+      day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'
+    }).format(date) : 'time unavailable';
+  }
+
+  private setTime(element: HTMLTimeElement, label: string, at: number | undefined): void {
+    if (at === undefined || !Number.isFinite(at)) {
+      element.textContent = '';
+      element.hidden = true;
+      element.removeAttribute('datetime');
+      element.removeAttribute('title');
+      element.removeAttribute('aria-label');
+      return;
+    }
+    const date = new Date(at);
+    element.hidden = false;
+    element.textContent = `${label} ${this.formatLocalTime(at)}`;
+    if (!Number.isFinite(date.getTime())) {
+      element.removeAttribute('datetime');
+      element.removeAttribute('title');
+      element.setAttribute('aria-label', `${label} time unavailable`);
+      return;
+    }
+    const exact = date.toLocaleString();
+    element.dateTime = date.toISOString();
+    element.title = exact;
+    element.setAttribute('aria-label', `${label} ${exact}`);
+  }
+
   private updateDiagnosticsStatus(): void {
     const key = this.context && this.diagnosticKey(this.context.nodeId);
     const owner = key ? this.actions.diagnostics?.()?.owners.get(key) : undefined;
-    if (!owner) {
-      text(this.diagnosticsStatus, 'No owner check recorded yet. Current node presence is unconfirmed; refresh or retry bindings to check this owner.');
-      this.diagnosticsStatus.dataset.state = 'unknown';
-      return;
-    }
-    const presence = owner.presence ? presenceLabels[owner.presence] : owner.lastConfirmedAt === undefined ? 'Presence not confirmed' : 'Present on last confirmed check';
-    const availability = owner.unavailable ? `Inspection unavailable · Last attempt ${this.age(owner.lastAttempt)}.` : owner.checking ? 'Owner check in progress.' :
-      `Last owner check ${this.age(owner.lastRead ?? owner.lastAttempt)}.`;
-    const coverage = owner.eligible ? `Runtime status coverage: ${owner.samples.length}/${owner.eligible} sampled.` : 'No runtime status samples yet.';
-    const reason = owner.samples.find(sample => sample.fault)?.reason;
-    text(this.diagnosticsStatus, `${presence}. Last confirmed ${this.age(owner.lastConfirmedAt)}. ${availability} ${reason ? `Latest reported reason: ${reason}.` : ''} ${coverage}`);
-    this.diagnosticsStatus.dataset.state = owner.presence ?? (owner.unavailable ? 'unavailable' : owner.checking ? 'checking' : 'present');
-    const address = owner.address;
+    const address = owner?.address;
     this.addressDisclosure.hidden = !address;
     this.addressContent.replaceChildren();
+    const presence = !owner ? 'Presence unconfirmed' : owner.checking ? 'Checking' : owner.unavailable ? 'Inspection unavailable'
+      : owner.presence ? presenceLabels[owner.presence] : owner.lastConfirmedAt === undefined ? 'Presence unconfirmed' : 'Present';
+    const fault = owner?.samples.find(sample => sample.fault);
+    const stamp = owner?.lastConfirmedAt;
+    const model = this.context ? this.actions.read(this.context, this.temporary) : undefined;
+    const saved = model?.savedMap;
+    this.diagnosticsLabel.textContent = saved?.label ?? `${presence}${fault ? ' · Wiring fault' : ''}`;
+    this.setTime(this.diagnosticsTime, saved ? 'Last seen' : 'Last confirmed', saved?.lastSeenAt ?? stamp);
+    this.diagnosticsCoverage.textContent = owner?.eligible ? `${owner.samples.length}/${owner.eligible} sampled` : '';
+    this.diagnosticsCoverage.hidden = !owner?.eligible;
+    this.diagnosticsStatus.dataset.state = owner?.presence ?? (owner?.unavailable ? 'unavailable' : owner?.checking ? 'checking' : owner?.lastConfirmedAt === undefined ? 'unknown' : 'present');
+    const availability = owner?.unavailable ? `Inspection unavailable. Last attempt ${this.age(owner.lastAttempt)}.` : owner?.checking ? 'Owner check in progress.' :
+      owner ? `Last owner check ${this.age(owner.lastRead ?? owner.lastAttempt)}.` : 'No owner check recorded yet. Current node presence is unconfirmed; refresh or retry bindings to check this owner.';
+    const coverage = owner?.eligible ? `Runtime status coverage: ${owner.samples.length}/${owner.eligible} sampled.` : 'No runtime status samples yet.';
+    this.diagnosticsDetailContent.replaceChildren();
+    const detail = document.createElement('p');
+    detail.textContent = [saved ? `Node status: ${presence}.` : '', availability,
+      stamp === undefined ? '' : `Last confirmed ${this.formatLocalTime(stamp)}.`,
+      fault ? `Latest reported reason: ${fault.reason}.` : '', coverage].filter(Boolean).join(' ');
+    this.diagnosticsDetailContent.append(detail);
+    if (saved?.scope) {
+        const scope = document.createElement('p');
+        scope.textContent = `Scan scope: ${saved.scope}`;
+        this.diagnosticsDetailContent.append(scope);
+    }
     if (!address) return;
     const state = address.state === 'selected' ? 'Bindings readable'
       : address.state === 'conflict' ? 'Conflicting configurations'
@@ -1086,10 +1142,13 @@ export class BindingChooser {
       : `Requested ${model.footprintRows} rows; fitted ${model.fittedRows}. Hidden ports remain available in overflow.`;
     text(this.constraint, [model.footprintConstraint, rows].filter(Boolean).join(' '));
     this.constraint.hidden = !this.constraint.textContent;
-    this.savedDetail.hidden = !model.savedMap;
+    this.savedSection.hidden = !model.savedMap;
+    this.savedDetail.hidden = !model.savedMap?.detail;
     text(this.savedDetail, model.savedMap?.detail ?? '');
     this.remove.hidden = !model.savedMap?.canRemove || !this.actions.forget;
     this.refreshBindings.hidden = !diagnosticsAvailable || !!this.context?.overlap;
+    this.diagnosticsStatus.hidden = (!diagnosticsAvailable && !model.savedMap) || !!this.context?.overlap;
+    this.diagnosticsDetails.hidden = (!diagnosticsAvailable && !model.savedMap?.scope) || !!this.context?.overlap;
     this.updateDiagnosticsStatus();
     // The detail footer stays fixed while its body scrolls.
     if (list || this.temporary) {
@@ -1337,7 +1396,11 @@ export class BindingChooser {
       const focused = this.panel.contains(document.activeElement);
       this.auxiliary = current === 'size' ? 'menu' : undefined;
       this.render(false);
-      if (restore && focused) this.focus(current === 'size' ? this.sizeButton : current === 'menu' ? this.menu : this.filterButton);
+      if (restore && focused) {
+        const trigger = current === 'size' ? this.sizeButton : current === 'menu' ? this.menu : this.filterButton;
+        this.focus(trigger);
+        trigger.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      }
       return true;
     }
     return this.restoreInspection(restore);
@@ -1399,6 +1462,7 @@ export class BindingChooser {
   destroy(): void { this.close(false); document.removeEventListener('pointerdown', this.outsidePointer); this.panel.remove(); }
 
   private readonly outsidePointer = (event: PointerEvent) => {
+    if (event.target instanceof Element && event.target.closest('[data-remembered-confirmation]')) return;
     if (!(event.target instanceof Node) || this.panel.contains(event.target)) return;
     if (this.temporary) this.restoreInspection(false);
     else if (this.auxiliary) { this.auxiliary = undefined; this.refresh(); }

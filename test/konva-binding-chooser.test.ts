@@ -111,7 +111,7 @@ describe('Konva overflow binding chooser', () => {
     const owner: OwnerDiagnostics = { name: 'Subscriber', address, eligible: 0, samples: [] };
     const diagnostics: TopologyDiagnostics = { owners: new Map([['Subscriber', owner]]), background: false, scanning: false,
       lastInventory: undefined, lastPass: undefined, complete: true, refresh: vi.fn(), inspect: vi.fn(), setBackground: vi.fn(), subscribe: () => () => undefined };
-    const { ui, host, subscriber } = inspector(fixture, { diagnostics: () => diagnostics });
+    const { ui, host, subscriber, publisher } = inspector(fixture, { diagnostics: () => diagnostics });
     ui.inspect({ nodeId: subscriber.id }, true);
     control(host, 'Node menu').click();
     const collapse = host.querySelector<HTMLElement>('nodel-collapse.canvas-binding-address')!;
@@ -127,6 +127,17 @@ describe('Konva overflow binding chooser', () => {
     expect(collapse.querySelector('a')).toBeNull();
     expect(collapse.querySelector('script')).toBeNull();
     expect(collapse.textContent).not.toContain('CORS failure');
+
+    ui.inspect({ nodeId: publisher.id }, true);
+    control(host, 'Node menu').click();
+    expect(host.querySelector('.canvas-binding-diagnostics-label')?.textContent).toBe('Presence unconfirmed');
+    expect(host.querySelector('.canvas-binding-details')?.textContent).toContain('No owner check recorded yet');
+    expect(collapse.hidden).toBe(true);
+    expect(collapse.textContent).not.toContain('node.example');
+
+    ui.inspect({ nodeId: subscriber.id }, true);
+    expect(collapse.hidden).toBe(false);
+    expect(collapse.textContent).toContain(address.selected);
     ui.destroy();
   });
 
@@ -150,8 +161,11 @@ describe('Konva overflow binding chooser', () => {
     expect(inspectionChanged).toHaveBeenCalledTimes(1);
 
     control(host, 'Node menu').click();
-    expect(host.textContent).toContain('No longer discovered');
-    expect(host.textContent).toContain('Inspection unavailable · Last attempt');
+    expect(host.querySelector('.canvas-binding-diagnostics-label')?.textContent).toBe('Inspection unavailable');
+    expect(host.querySelector('.canvas-binding-diagnostics-status')?.textContent).not.toContain('Last attempt');
+    const details = host.querySelector<HTMLElement>('nodel-collapse.canvas-binding-details')!;
+    expect(details.getAttribute('label')).toBe('Details');
+    expect(details.textContent).toContain('Inspection unavailable. Last attempt');
     control(host, 'Refresh bindings').click();
     expect(refresh).toHaveBeenCalledExactlyOnceWith('Subscriber');
 
@@ -175,6 +189,83 @@ describe('Konva overflow binding chooser', () => {
     expect(host.querySelector('.canvas-binding-wiring-status')?.textContent).toContain('Last reported runtime state: Wired.');
     expect(host.querySelector('.canvas-binding-wiring-status')?.getAttribute('data-fault')).toBe('false');
     expect(inspectionChanged).toHaveBeenCalledTimes(2); // The explicit row selection only.
+    ui.destroy();
+  });
+
+  it('shows saved-map removal separately with one accessible local-time stamp and short policy detail', () => {
+    const fixture = scene();
+    const at = new Date(2026, 11, 20, 7, 10).getTime();
+    let lastSeenAt = at;
+    const forget = vi.fn();
+    const owner: OwnerDiagnostics = { name: fixture.subscriber.name, presence: 'missing', lastConfirmedAt: at - 120_000,
+      lastRead: at - 1_000, eligible: 0, samples: [] };
+    const diagnostics: TopologyDiagnostics = { owners: new Map([[fixture.subscriber.id, owner]]), background: false, scanning: false,
+      lastInventory: at, lastPass: at, complete: false, refresh: vi.fn(), inspect: vi.fn(), setBackground: vi.fn(), subscribe: () => () => undefined };
+    const { ui, host, subscriber } = inspector(fixture, {
+      read: (context, temporary) => {
+        const node = fixture.nodes.get(context.nodeId);
+        if (!node) return;
+        return { name: node.name, choices: [], overflowBySide: { left: 0, right: 0 }, canExpand: false, canCompact: false,
+          ...(context.nodeId === subscriber.id && !temporary ? { savedMap: { canRemove: true, detail: 'Unconfirmed; may return if rediscovered.',
+            label: 'Unconfirmed', lastSeenAt, scope: 'HTTP advertisements only and inspectable configured bindings' } } : {}) };
+      }, diagnostics: () => diagnostics, forget
+    });
+    ui.inspect({ nodeId: subscriber.id });
+    control(host, 'Node menu').click();
+    expect(host.querySelector('.canvas-binding-saved-section time')).toBeNull();
+    const time = host.querySelector<HTMLTimeElement>('.canvas-binding-diagnostics-status time')!;
+    expect(time.textContent).toMatch(/^Last seen /);
+    expect(time.dateTime).toBe(new Date(at).toISOString());
+    expect(host.querySelector('.canvas-binding-diagnostics-label')?.textContent).toBe('Unconfirmed');
+    expect(host.querySelector('.canvas-binding-diagnostics-status')?.textContent).not.toContain('Last confirmed');
+    expect(host.querySelector('.canvas-binding-saved-section')?.textContent).toContain('may return if rediscovered');
+    expect(host.querySelector('.canvas-binding-details')?.textContent).toContain('Node status: Not seen on last check.');
+    expect(host.querySelector('.canvas-binding-details')?.textContent).toContain('Last confirmed');
+    expect(host.querySelector('.canvas-binding-details')?.textContent).toContain('Scan scope: HTTP advertisements only');
+    lastSeenAt = Number.MAX_SAFE_INTEGER;
+    expect(() => ui.refresh()).not.toThrow();
+    expect(host.querySelector('.canvas-binding-diagnostics-status time')?.textContent).toBe('Last seen time unavailable');
+    control(host, 'Remove from saved map').click();
+    expect(forget).toHaveBeenCalledOnce();
+    ui.destroy();
+  });
+
+  it('keeps More open while a remembered confirmation is active outside the chooser', () => {
+    const fixture = scene();
+    const { ui, host, subscriber } = inspector(fixture, { read: context => {
+      const node = fixture.nodes.get(context.nodeId);
+      return node && { name: node.name, choices: [], overflowBySide: { left: 0, right: 0 }, canExpand: false, canCompact: false,
+        savedMap: { canRemove: true, detail: 'Saved in this browser.' } };
+    } });
+    ui.inspect({ nodeId: subscriber.id });
+    control(host, 'Node menu').click();
+    const confirmation = document.createElement('div');
+    confirmation.dataset.rememberedConfirmation = '';
+    document.body.append(confirmation);
+    confirmation.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    expect(host.querySelector<HTMLElement>('.canvas-binding-node-menu')?.hidden).toBe(false);
+    expect(control(host, 'Node menu').getAttribute('aria-expanded')).toBe('true');
+    ui.destroy();
+  });
+
+  it.each(['390x600', '320x480'])('reveals the Card size trigger on Escape at compact viewport %s', viewport => {
+    const fixture = scene();
+    const { ui, host, subscriber } = inspector(fixture, { read: context => {
+      const node = fixture.nodes.get(context.nodeId);
+      return node && { name: node.name, choices: [], overflowBySide: { left: 0, right: 0 }, canExpand: true, canCompact: false };
+    } });
+    ui.inspect({ nodeId: subscriber.id });
+    control(host, 'Node menu').click();
+    control(host, 'Card size').click();
+    const trigger = control(host, 'Card size');
+    const reveal = vi.fn();
+    Object.defineProperty(trigger, 'scrollIntoView', { configurable: true, value: reveal });
+    const detailsSummary = host.querySelector<HTMLElement>('.canvas-binding-details summary')!;
+    detailsSummary.focus();
+    key(detailsSummary, 'Escape');
+    expect(document.activeElement).toBe(trigger);
+    expect(reveal).toHaveBeenCalledWith({ block: 'nearest', inline: 'nearest' });
+    expect(viewport).toMatch(/^(390x600|320x480)$/);
     ui.destroy();
   });
 

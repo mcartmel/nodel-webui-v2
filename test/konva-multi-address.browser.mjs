@@ -194,8 +194,10 @@ async function runFixture(origin, { multiAddress, remembered = false }) {
     await expect.poll(() => remoteReads.length).toBeGreaterThan(beforeFailoverHealthRefresh);
     await expect.poll(() => healthReads.includes(addresses[0])).toBe(true);
     const diagnostics = initialInspector.locator('.canvas-binding-diagnostics-status');
-    await expect(diagnostics).toContainText('Runtime status coverage: 1/1 sampled.');
+    await expect(initialInspector.locator('.canvas-binding-diagnostics-label')).toHaveText('Present');
+    await expect(initialInspector.locator('.canvas-binding-diagnostics-coverage')).toHaveText('1/1 sampled');
     await expect(diagnostics).not.toContainText('Latest reported reason:');
+    await expect(initialInspector.locator('nodel-collapse.canvas-binding-details')).toHaveAttribute('label', 'Details');
     await expect(diagnostics).toHaveAttribute('data-state', 'present');
     await initialInspector.getByRole('button', { name: 'Close', exact: true }).click();
     const clickReadCounts = readCounts();
