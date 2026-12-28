@@ -45,10 +45,11 @@ function ownerMap(entries: [string, ...RefreshStatusKind[]][]) {
   return new Map(entries.map(([key, ...kinds]) => [key, new Set(kinds)]));
 }
 
-function harness(run: RefreshQueueOptions['run'] = async () => true) {
+function harness(run: RefreshQueueOptions['run'] = async () => true, inView?: RefreshQueueOptions['inView'],
+  retryAt?: RefreshQueueOptions['retryAt']) {
   const time = virtualTime();
   const starts: (RefreshJob & { at: number; signal: AbortSignal })[] = [];
-  const queue = new RefreshQueue({ clock: time.clock, run(job, signal) {
+  const queue = new RefreshQueue({ clock: time.clock, ...(inView ? { inView } : {}), ...(retryAt ? { retryAt } : {}), run(job, signal) {
     starts.push({ ...job, at: time.clock.now(), signal });
     return run(job, signal);
   } });
@@ -143,6 +144,355 @@ describe('RefreshQueue', () => {
     ]);
   });
 
+  it('prioritizes inspected and visible scan statuses while giving offscreen statuses a turn', async () => {
+    const samples: string[] = [];
+    const { queue, time, jobs, starts } = harness(async () => true, (key) => {
+      samples.push(key);
+      return key.startsWith('visible');
+    });
+    queue.beginScan();
+    queue.resume();
+    await time.advance(0);
+    expect(jobs()).toEqual([]);
+    for (const [key, kinds] of ownerMap([
+      ['offscreen', 'action'], ['visible-1', 'action', 'event'], ['visible-2', 'event'], ['visible-3', 'action'],
+      ['inspected', 'event']
+    ])) queue.scanOwner(key, kinds);
+    queue.inspect('offscreen', 'inspected');
+    await time.advance(0);
+    expect(samples).toEqual(['offscreen', 'visible-1', 'visible-2', 'visible-3', 'inspected']);
+    await time.advance(5 * spacing);
+    expect(jobs()).toEqual([
+      ['inspected', 'event', 'inspector'], ['visible-1', 'action', 'background'], ['visible-1', 'event', 'background'],
+      ['visible-2', 'event', 'background'], ['offscreen', 'action', 'background'], ['visible-3', 'action', 'background']
+    ]);
+    expect(starts.map(({ at }) => at)).toEqual(Array.from({ length: 6 }, (_, i) => i * spacing));
+    expect(time.maxTimers).toBe(1);
+  });
+
+  it('isolates scan admission from the normal snapshot, overdue inventory, and queued intents', async () => {
+    const { queue, time, jobs } = harness();
+    const owners = ownerMap([['accepted', 'action', 'event'], ['old', 'event'], ['unadmitted', 'event'], ['new', 'action']]);
+    queue.setOwners(ownerMap([['accepted', 'action', 'event'], ['old', 'event']]));
+    queue.request('old', 'save');
+    queue.resume(); // Initialize the regular inventory deadlines before the scan.
+    queue.beginScan();
+    queue.setOwners(ownerMap([['accepted', 'action', 'event'], ['old', 'event'], ['unadmitted', 'event']]));
+    queue.resume();
+    await time.advance(130_000);
+    expect(jobs()).toEqual([]);
+
+    queue.scanOwner('accepted', new Set(['event']));
+    queue.request('accepted', 'manual');
+    await time.advance(0);
+    queue.scanOwner('new', new Set(['action']));
+    await time.advance(2 * spacing);
+    expect(jobs()).toEqual([['accepted', 'event', 'background'], ['new', 'action', 'background']]);
+
+    queue.setOwners(owners);
+    queue.seedChecks(owners.keys());
+    queue.endScan(); // Wake an already resumed queue.
+    await time.advance(10 * spacing);
+    expect(jobs().filter(([, , priority]) => priority === 'manual' || priority === 'save')).toEqual([
+      ['old', 'bindings', 'save'], ['old', 'event', 'save'], ['accepted', 'bindings', 'manual'],
+      ['accepted', 'action', 'manual'], ['accepted', 'event', 'manual']
+    ]);
+    expect(jobs()).toContainEqual(['', 'local', 'background']);
+    expect(jobs()).toContainEqual(['', 'http', 'background']);
+  });
+
+  it('starts initial inventory deadlines at the end of startup scan even if still suspended', async () => {
+    const { queue, time, starts } = harness();
+    queue.beginScan();
+    queue.resume();
+    await time.advance(130_000);
+    expect(starts).toHaveLength(0);
+    queue.suspend();
+    queue.endScan();
+    await time.advance(20_000);
+    expect(time.timers).toBe(0);
+    queue.resume();
+    await time.advance(39_999);
+    expect(starts).toHaveLength(0);
+    await time.advance(60_001 + spacing);
+    expect(starts.map(({ kind, at }) => [kind, at])).toEqual([
+      ['local', 190_000], ['local', 250_000], ['http', 250_000 + spacing]
+    ]);
+  });
+
+  it('suspends an active targeted job at scan start and retries its intent only after the scan', async () => {
+    const stale = deferred();
+    let attempts = 0;
+    const { queue, time, jobs, starts } = harness(({ priority }) => priority === 'save' && ++attempts === 1
+      ? stale.promise : Promise.resolve(true));
+    const owners = ownerMap([['saved'], ['accepted', 'event']]);
+    queue.setOwners(owners);
+    queue.request('saved', 'save');
+    queue.resume();
+    await time.advance(0);
+    queue.beginScan();
+    expect(starts[0]!.signal.aborted).toBe(true);
+    queue.scanOwner('accepted', new Set(['event']));
+    queue.resume();
+    await time.advance(2 * spacing);
+    expect(starts).toHaveLength(1);
+    stale.finish(true);
+    await time.advance(2 * spacing);
+    expect(jobs()).toEqual([['saved', 'bindings', 'save'], ['accepted', 'event', 'background']]);
+    queue.setOwners(owners);
+    queue.seedChecks(owners.keys());
+    queue.endScan();
+    await time.advance(0);
+    expect(jobs()[2]).toEqual(['saved', 'bindings', 'save']);
+  });
+
+  it('keeps scan admission across pauses but clears it for a new scan', async () => {
+    const first = deferred();
+    const second = deferred();
+    let attempts = 0;
+    const { queue, time, jobs, starts } = harness(() => {
+      attempts += 1;
+      return attempts === 1 ? first.promise : attempts === 2 ? second.promise : Promise.resolve(true);
+    });
+    queue.beginScan();
+    queue.scanOwner('A', new Set(['action']));
+    queue.resume();
+    await time.advance(0);
+    queue.setBackground(false);
+    expect(starts[0]!.signal.aborted).toBe(true);
+    queue.request('A', 'save');
+    queue.scanOwner('B', new Set(['event']));
+    first.finish(true);
+    await time.advance(10 * spacing);
+    expect(jobs()).toEqual([['A', 'action', 'background']]);
+    expect(time.timers).toBe(0);
+    queue.setBackground(true);
+    await time.advance(0);
+    queue.suspend();
+    expect(starts[1]!.signal.aborted).toBe(true);
+    second.finish(true);
+    await time.advance(10 * spacing);
+    expect(starts).toHaveLength(2);
+    queue.resume();
+    await time.advance(0);
+    expect(starts[2]).toMatchObject({ key: 'A', kind: 'action' });
+
+    queue.beginScan();
+    queue.resume();
+    await time.advance(120_000);
+    expect(starts).toHaveLength(3);
+    queue.scanOwner('B', new Set(['event']));
+    await time.advance(0);
+    expect(starts[3]).toMatchObject({ key: 'B', kind: 'event' });
+    queue.dispose();
+    queue.beginScan();
+    queue.scanOwner('C', new Set(['action']));
+    queue.resume();
+    await time.advance(120_000);
+    expect(starts).toHaveLength(4);
+    expect(time.timers).toBe(0);
+  });
+
+  it('retains status freshness and failure backoff through unchanged readmission and handoff', async () => {
+    const { queue, time, starts } = harness(async ({ key }) => key === 'healthy');
+    const owners = ownerMap([['healthy', 'action'], ['failing', 'event']]);
+    queue.beginScan();
+    for (const [key, kinds] of owners) queue.scanOwner(key, kinds);
+    queue.resume();
+    await time.advance(12_000);
+    queue.scanOwner('healthy', new Set());
+    for (const [key, kinds] of owners) queue.scanOwner(key, kinds);
+    await time.advance(8_000);
+    expect(starts).toHaveLength(2);
+    queue.setOwners(owners);
+    queue.seedChecks(owners.keys());
+    queue.endScan();
+    await time.advance(39_999);
+    expect(starts.map(({ key, kind }) => [key, kind])).toEqual([
+      ['healthy', 'action'], ['failing', 'event'], ['failing', 'event']
+    ]);
+    expect(starts[2]!.at - starts[1]!.at).toBeGreaterThanOrEqual(30_000);
+    expect(starts[2]!.at - starts[1]!.at).toBeLessThan(36_000);
+    await time.advance(1);
+    expect(starts[3]).toMatchObject({ at: 60_000, key: 'healthy', kind: 'action' });
+  });
+
+  it('preserves in-flight status and its freshness while serving an unrelated intent queued during scan', async () => {
+    const status = deferred();
+    let attempts = 0;
+    const { queue, time, starts, jobs } = harness(({ kind }) => kind === 'action' && ++attempts === 1
+      ? status.promise : Promise.resolve(true));
+    queue.beginScan();
+    queue.scanOwner('scan', new Set(['action']));
+    queue.resume();
+    await time.advance(0);
+    queue.setOwners(ownerMap([['scan', 'action'], ['target']]));
+    queue.seedChecks(['scan', 'target']);
+    queue.request('target', 'manual');
+    await time.advance(2 * spacing);
+    expect(jobs()).toEqual([['scan', 'action', 'background']]);
+    queue.endScan();
+    await time.advance(3 * spacing);
+    expect(starts[0]!.signal.aborted).toBe(false);
+    expect(starts).toHaveLength(2);
+    expect(starts[1]).toMatchObject({ at: 2 * spacing, key: 'target', kind: 'bindings', priority: 'manual' });
+
+    status.finish(true);
+    await time.advance(60_000);
+    expect(starts.filter(({ kind }) => kind === 'action').map(({ at }) => at)).toEqual([0, 5 * spacing + 60_000]);
+  });
+
+  it('serves new manual and save intents when handed-off status is stuck waiting for background admission', async () => {
+    const backgroundAdmission = deferred();
+    const { queue, time, starts, jobs } = harness(({ key }) => {
+      // The first status times out logically, but its abort-insensitive fetch
+      // still holds the physical background lane. The next has no admission deadline.
+      if (key === 'timed-out') return new Promise<boolean>(resolve => time.clock.setTimer(() => resolve(false), 3_000));
+      if (key === 'waiting') return backgroundAdmission.promise;
+      return Promise.resolve(true);
+    });
+    const owners = ownerMap([['timed-out', 'action'], ['waiting', 'event'], ['manual'], ['save'], ['next', 'event']]);
+    queue.beginScan();
+    queue.scanOwner('timed-out', new Set(['action']));
+    queue.scanOwner('waiting', new Set(['event']));
+    queue.resume();
+    await time.advance(3_000);
+    expect(jobs()).toEqual([['timed-out', 'action', 'background'], ['waiting', 'event', 'background']]);
+    queue.setOwners(owners);
+    queue.seedChecks(owners.keys());
+    queue.endScan();
+    queue.request('manual', 'manual');
+    queue.request('save', 'save');
+    await time.advance(10 * spacing);
+    expect(jobs().slice(2)).toEqual([['manual', 'bindings', 'manual'], ['save', 'bindings', 'save']]);
+    expect(starts.slice(2).map(({ at }) => at)).toEqual([3_000 + spacing, 3_000 + 2 * spacing]);
+    expect(starts[1]!.signal.aborted).toBe(false);
+    expect(time.timers).toBe(0);
+
+    backgroundAdmission.finish(true);
+    await time.advance(0);
+    expect(jobs()[4]).toEqual(['next', 'event', 'background']);
+  });
+
+  it('wakes queued targets when the fair offscreen turn after a scan stalls on admission', async () => {
+    const cancelled = deferred();
+    const admission = deferred();
+    const { queue, time, starts, jobs } = harness(({ key, priority }) => {
+      if (key === 'saved' && priority === 'background') return cancelled.promise;
+      if (key === 'offscreen') return admission.promise;
+      return Promise.resolve(true);
+    }, key => key !== 'offscreen');
+    const owners = ownerMap([
+      ['offscreen', 'event'], ['visible-1', 'action', 'event'], ['visible-2', 'action'], ['saved', 'event'], ['clicked']
+    ]);
+    queue.beginScan();
+    for (const [key, kinds] of owners) queue.scanOwner(key, kinds);
+    queue.resume();
+    await time.advance(3 * spacing);
+    expect(starts.map(({ key }) => key)).toEqual(['visible-1', 'visible-1', 'visible-2', 'saved']);
+    queue.scanOwner('saved', new Set());
+    expect(starts[3]!.signal.aborted).toBe(true);
+    cancelled.finish(false); // Logical cancellation leaves the physical background lease held.
+    queue.setOwners(owners);
+    queue.seedChecks(owners.keys());
+    queue.endScan();
+    queue.request('saved', 'save');
+    queue.request('clicked', 'manual');
+    await time.advance(10 * spacing);
+    expect(jobs().slice(4)).toEqual([
+      ['offscreen', 'event', 'background'], ['saved', 'bindings', 'save'], ['saved', 'event', 'save'],
+      ['clicked', 'bindings', 'manual']
+    ]);
+    expect(starts.slice(4).map(({ at }) => at)).toEqual([4 * spacing, 5 * spacing, 6 * spacing, 7 * spacing]);
+    expect(time.maxTimers).toBe(1);
+    expect(time.timers).toBe(0);
+  });
+
+  it('wakes a deferred intent at its deadline while rolling work is still pending', async () => {
+    const rolling = deferred();
+    let attempts = 0;
+    const { queue, time, starts } = harness(({ key }) => key === 'rolling' ? rolling.promise
+      : Promise.resolve(++attempts === 1 ? 'deferred' : true));
+    queue.setOwners(ownerMap([['saved'], ['rolling']]));
+    queue.request('saved', 'save');
+    queue.resume();
+    await time.advance(5_000);
+    expect(starts.map(({ key, at }) => [key, at])).toEqual([['saved', 0], ['rolling', spacing], ['saved', 5_000]]);
+    expect(time.maxTimers).toBe(1);
+  });
+
+  it('aborts handed-off status before dispatching a same-slot save intent queued before the scan', async () => {
+    const status = deferred();
+    const { queue, time, starts, jobs } = harness(({ priority }) => priority === 'background' ? status.promise : Promise.resolve(true));
+    const owners = ownerMap([['saved', 'action']]);
+    queue.setOwners(owners);
+    queue.request('saved', 'save');
+    queue.resume();
+    await time.advance(0);
+    expect(jobs()).toEqual([['saved', 'bindings', 'save']]);
+
+    queue.beginScan();
+    queue.scanOwner('saved', new Set(['action']));
+    queue.resume();
+    await time.advance(spacing);
+    expect(starts[1]).toMatchObject({ key: 'saved', kind: 'action', priority: 'background' });
+    queue.setOwners(owners);
+    queue.seedChecks(owners.keys());
+    queue.endScan();
+    await time.advance(spacing - 1);
+    expect(starts[1]!.signal.aborted).toBe(false);
+    await time.advance(1);
+    expect(starts[1]!.signal.aborted).toBe(true);
+    expect(starts[2]).toMatchObject({ key: 'saved', kind: 'action', priority: 'save', at: 2 * spacing });
+    status.finish(false);
+    await time.advance(spacing);
+    expect(starts).toHaveLength(3);
+  });
+
+  it('cancels in-flight scan status removed from the authoritative handoff snapshot', async () => {
+    const stale = deferred();
+    const { queue, time, starts, jobs } = harness(({ kind }) => kind === 'event' ? stale.promise : Promise.resolve(true));
+    queue.beginScan();
+    queue.scanOwner('accepted', new Set(['event']));
+    queue.resume();
+    await time.advance(0);
+    queue.setOwners(ownerMap([['accepted', 'action']]));
+    queue.seedChecks(['accepted']);
+    queue.endScan();
+    expect(starts[0]!.signal.aborted).toBe(true);
+    await time.advance(2 * spacing);
+    expect(starts).toHaveLength(1);
+    stale.finish(true);
+    await time.advance(0);
+    expect(jobs()).toEqual([['accepted', 'event', 'background'], ['accepted', 'action', 'background']]);
+  });
+
+  it.each([false, true])('cancels stale scan status on revocation (reset: %s) without releasing its lane early', async (reset) => {
+    const stale = deferred();
+    let attempts = 0;
+    const { queue, time, jobs, starts } = harness(() => ++attempts === 1 ? stale.promise : Promise.resolve(true));
+    const actions = new Set<RefreshStatusKind>(['action']);
+    queue.beginScan();
+    queue.scanOwner('A', actions);
+    queue.resume();
+    await time.advance(0);
+    queue.scanOwner('A', reset ? actions : new Set(), reset);
+    expect(starts[0]!.signal.aborted).toBe(true);
+    await time.advance(10 * spacing);
+    expect(starts).toHaveLength(1);
+    stale.finish(true);
+    await time.advance(0);
+    if (!reset) {
+      expect(starts).toHaveLength(1);
+      queue.scanOwner('A', actions);
+      await time.advance(0);
+    }
+    expect(jobs()).toEqual([['A', 'action', 'background'], ['A', 'action', 'background']]);
+    queue.scanOwner('A', actions, true);
+    await time.advance(spacing);
+    expect(starts[2]).toMatchObject({ key: 'A', kind: 'action', at: 11 * spacing });
+  });
+
   it('coalesces manual clicks before, during, and just after a fast targeted refresh', async () => {
     const { queue, time, jobs } = harness();
     queue.setOwners(ownerMap([['A', 'action', 'event'], ['B']]));
@@ -182,6 +532,107 @@ describe('RefreshQueue', () => {
       ['ordinary', 'bindings', 'background'], ['ordinary', 'action', 'background'], ['owner', 'bindings', 'background']
     ]);
     expect(time.maxTimers).toBe(1);
+  });
+
+  it('samples the viewport once per eligible owner at each dispatch and reprioritizes on viewport changes', async () => {
+    let visible = new Set(['B']);
+    const samples: string[] = [];
+    const { queue, time, jobs, starts } = harness(async () => true, (key) => {
+      samples.push(key);
+      return visible.has(key);
+    });
+    queue.setOwners(ownerMap([['A', 'action'], ['B', 'event']]));
+    queue.resume();
+    await time.advance(0);
+    expect(jobs()).toEqual([['B', 'bindings', 'background']]);
+    expect(samples).toEqual(['A', 'B']);
+
+    visible = new Set(['A']);
+    await time.advance(spacing);
+    expect(jobs()).toEqual([['B', 'bindings', 'background'], ['A', 'bindings', 'background']]);
+    expect(samples).toEqual(['A', 'B', 'A', 'B']);
+    expect(starts.every(({ priority }) => priority === 'background')).toBe(true);
+    expect(starts[1]!.at - starts[0]!.at).toBe(spacing);
+  });
+
+  it('finishes a rolling comparison before preferring a newly visible owner', async () => {
+    let visible = 'comparison';
+    let comparisonAttempts = 0;
+    const { queue, time, jobs, starts } = harness(async ({ key }) =>
+      key === 'comparison' && comparisonAttempts++ === 0 ? 'continue' : true, (key) => key === visible);
+    queue.setOwners(ownerMap([['ordinary'], ['comparison'], ['newly-visible']]));
+    queue.resume();
+    await time.advance(0);
+    expect(jobs()).toEqual([['comparison', 'bindings', 'background']]);
+
+    visible = 'newly-visible';
+    await time.advance(2 * spacing);
+    expect(jobs()).toEqual([
+      ['comparison', 'bindings', 'background'],
+      ['comparison', 'bindings', 'background'],
+      ['newly-visible', 'bindings', 'background']
+    ]);
+    expect(starts.map(({ at }) => at)).toEqual([0, spacing, 2 * spacing]);
+  });
+
+  it('keeps visible rolling work below targeted, discovery, and inspector work', async () => {
+    const { queue, time, jobs } = harness(async () => true, (key) => key === 'visible');
+    queue.setOwners(ownerMap([['visible'], ['inspected'], ['dirty']]));
+    queue.inspect('inspected');
+    queue.request('dirty', 'manual');
+    queue.resume();
+    await time.advance(3 * spacing);
+    expect(jobs().slice(0, 3)).toEqual([
+      ['dirty', 'bindings', 'manual'],
+      ['inspected', 'bindings', 'inspector'],
+      ['visible', 'bindings', 'background']
+    ]);
+
+    // At the inventory deadline, discovery remains ahead of visible owners.
+    await time.advance(60_000);
+    expect(jobs()[3]).toEqual(['', 'local', 'background']);
+  });
+
+  it('continues dispatching offscreen ordinary work while visible owners are preferred', async () => {
+    const visibleOwners = Array.from({ length: 40 }, (_, index) => `visible-${index}`);
+    const { queue, time, jobs } = harness(async () => true, (key) => visibleOwners.includes(key));
+    queue.setOwners(ownerMap([['offscreen'], ...visibleOwners.map((key): [string] => [key])]));
+    queue.resume();
+    await time.advance(5 * spacing);
+    expect(jobs().slice(0, 5).map(([key]) => key)).toEqual([
+      'visible-0', 'visible-1', 'visible-2', 'visible-3', 'offscreen'
+    ]);
+  });
+
+  it('prefers a visible status slot when its owner has due rolling work', async () => {
+    const samples: string[] = [];
+    const { queue, time, jobs } = harness(async () => true, (key) => {
+      samples.push(key);
+      return key === 'visible';
+    });
+    queue.setOwners(ownerMap([['offscreen'], ['visible', 'action', 'event']]));
+    queue.resume();
+    await time.advance(0);
+    expect(jobs()).toEqual([['visible', 'bindings', 'background']]);
+    await time.advance(spacing);
+    expect(jobs()[1]).toEqual(['visible', 'action', 'background']);
+    expect(samples).toEqual(['offscreen', 'visible', 'offscreen', 'visible']);
+  });
+
+  it('preserves completion-order fairness for visible and offscreen jobs in one cooldown cohort', async () => {
+    const attempts = new Map<string, number>();
+    let preferVisible = false;
+    const { queue, time, starts } = harness(async ({ key }) => {
+      const attempt = (attempts.get(key) ?? 0) + 1;
+      attempts.set(key, attempt);
+      if (key === 'visible' && attempt === 2) preferVisible = true;
+      return attempt === 1 ? true : 'deferred';
+    }, (key) => preferVisible && key === 'visible', () => 120_000);
+    queue.setOwners(ownerMap([['offscreen'], ['visible']]));
+    queue.resume();
+    await time.advance(125_000);
+    expect(starts.find(({ key, at }) => at >= 120_000 && (key === 'offscreen' || key === 'visible')))
+      .toMatchObject({ key: 'offscreen' });
   });
 
   it('makes progress on both inventory and ordinary owners under recurring saves', async () => {

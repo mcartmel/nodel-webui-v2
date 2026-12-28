@@ -5,8 +5,10 @@ import {
 } from './remembered-map-model';
 import type { RememberedForgetPermit } from './remembered-map-store';
 import type { PreviewScanStatus } from './preview-coordinator';
-import type { RemoteEnrichmentResult } from './remote-enrichment';
+import type { RemoteEnrichmentBatch, RemoteEnrichmentResult } from './remote-enrichment';
+import type { SavedRemovalScan } from './topology-refresh';
 import { ownerFromName } from './enrichment-transport';
+import { ScanMembership } from './scan-membership';
 
 export interface RememberedOwnerEvidence {
   readonly ownerKey: string;
@@ -132,8 +134,11 @@ export class RememberedScanEvidence {
     this.suspended = value;
   }
 
+  /** Completeness of the strict proof, independent of any particular key. */
+  get hasAbsenceProof(): boolean { return this.complete && !this.suspended; }
+
   eligibility(key: string): RememberedEligibility {
-    return this.accepted?.has(ownerFromName('', key).id) ? 'present' : this.complete && !this.suspended ? 'eligible' : 'incomplete';
+    return this.accepted?.has(ownerFromName('', key).id) ? 'present' : this.hasAbsenceProof ? 'eligible' : 'incomplete';
   }
 
   permit(key: string): RememberedForgetPermit | undefined {
@@ -146,4 +151,96 @@ export class RememberedScanEvidence {
     this.validity.abort();
     this.validity = new AbortController();
   }
+}
+
+/** Applied membership for a remembered startup with no rolling coordinator. */
+export class RememberedStartupRemoval implements SavedRemovalScan {
+  private readonly membership = new ScanMembership();
+  private terminal: (() => void) | undefined;
+  private queued = false;
+  private applied = false;
+  private suspended = false;
+  private validity = new AbortController();
+  private readonly listeners = new Set<() => void>();
+
+  constructor(private readonly strict: Pick<RememberedScanEvidence, 'eligibility' | 'permit'>,
+    private readonly active: () => boolean) {}
+
+  accept(batch: RemoteEnrichmentBatch<LocalGraph>, prove?: () => void): void {
+    this.membership.accept(batch);
+    if (batch.finish === 'complete' && !batch.paused) this.terminal = prove;
+  }
+
+  get awaitingPublication(): boolean { return this.terminal !== undefined; }
+
+  /** Only queue this behind the renderer handoff and terminal patches. */
+  publish(afterLayout: (apply: () => void) => void): void {
+    const terminal = this.terminal;
+    if (!terminal || this.applied || this.queued || this.suspended || !this.active()) return;
+    this.queued = true;
+    afterLayout(() => {
+      if (terminal !== this.terminal) return;
+      this.queued = false;
+      if (this.suspended || !this.active()) return;
+      terminal();
+      this.terminal = undefined;
+      this.applied = true;
+      this.notify();
+    });
+  }
+
+  setSuspended(value: boolean): void {
+    if (this.suspended === value) return;
+    this.suspended = value;
+    if (value) this.revoke();
+    if (this.applied) this.notify();
+  }
+
+  invalidate(): void {
+    const wasApplied = this.applied;
+    this.applied = this.queued = false;
+    this.terminal = undefined;
+    this.membership.reset();
+    this.revoke();
+    if (wasApplied) this.notify();
+  }
+
+  protected(key: string): boolean { return this.membership.protectsRemoval(key); }
+  eligibility(key: string): RememberedEligibility { return this.strict.eligibility(key); }
+  permit(key: string): RememberedForgetPermit | undefined { return this.strict.permit(key); }
+
+  decision(key: string) {
+    const stage = this.stage();
+    if (stage === 'waiting') return stage;
+    if (this.membership.removalMembers.has(key)) return 'current';
+    if (stage === 'outage') return stage;
+    return this.eligibility(key) === 'eligible' ? 'confirmed' : 'unconfirmed';
+  }
+
+  guard() {
+    const signal = this.stage() === 'ready' ? this.validity.signal : AbortSignal.abort();
+    return { signal, check: () => !signal.aborted && this.stage() === 'ready' };
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  private stage(): 'waiting' | 'outage' | 'ready' {
+    if (!this.applied || this.suspended || !this.active()) return 'waiting';
+    const { local, state } = this.membership.inventory;
+    if (local === 'unknown' && state === 'failed') return 'outage';
+    if (this.membership.removalOverflow) return 'waiting';
+    if (local === 'unknown' && state === 'pending') return 'waiting';
+    return 'ready';
+  }
+
+  private revoke() {
+    const previous = this.validity;
+    this.validity = new AbortController();
+    previous.abort();
+  }
+
+  private notify() { if (this.active()) for (const listener of this.listeners) listener(); }
 }

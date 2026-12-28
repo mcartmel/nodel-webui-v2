@@ -167,6 +167,7 @@ export interface LocalGraph {
 const conflictIndexes = new WeakMap<LocalGraph, Set<string>>();
 const incompleteByOwner = new WeakMap<LocalGraph, Map<string, number>>();
 const exactAssignments = new WeakMap<LocalGraphConnection, { readonly targetName: string; readonly endpoint: string }>();
+const disputedTargets = new WeakMap<LocalGraph, Map<string, Map<string, RemoteEnrichmentOwner>>>();
 
 const tupleId = (...parts: string[]): string => JSON.stringify(parts);
 const compareText = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
@@ -197,6 +198,11 @@ export const localGraphBindingId = (key: string, kind: LocalBindingKind, alias: 
 
 /** Exact assignment spellings are independent of shared node/port display labels. */
 export const localGraphExactAssignment = (row: LocalGraphConnection) => exactAssignments.get(row);
+
+/** Names in disputed bindings are removal evidence, not graph rows or follow-up work. */
+export function localGraphDisputedTargets(graph: LocalGraph, ownerId: string): Iterable<RemoteEnrichmentOwner> {
+  return disputedTargets.get(graph)?.get(ownerId)?.values() ?? [];
+}
 
 class GraphOwnerIndex {
   readonly connections = new Map<string, Set<string>>();
@@ -337,6 +343,7 @@ function reconstructLocalGraph(snapshot: LocalSnapshot, followUpOwners?: Map<str
   const ports = new Map<string, LocalGraphPort>();
   const connections = new Map<string, LocalGraphConnection>();
   const conflicts: LocalGraphConflict[] = [];
+  const disputed = new Map<string, Map<string, RemoteEnrichmentOwner>>();
   const incomplete = new Map<string, number>();
   const markIncomplete = (id: string) => incomplete.set(id, (incomplete.get(id) ?? 0) + 1);
 
@@ -407,7 +414,7 @@ function reconstructLocalGraph(snapshot: LocalSnapshot, followUpOwners?: Map<str
           continue;
         }
         const groupKey = tupleId(kind, aliasKey);
-      const group = aliasGroups.get(groupKey) ?? [];
+        const group = aliasGroups.get(groupKey) ?? [];
         group.push(row);
         aliasGroups.set(groupKey, group);
       }
@@ -421,6 +428,14 @@ function reconstructLocalGraph(snapshot: LocalSnapshot, followUpOwners?: Map<str
         const alias = preferredSpelling(group.map((row) => row.alias)) ?? group[0]!.alias;
         if (signatures.size > 1) {
           conflicts.push({ ownerId: owner.id, alias, kind, rows: group.length });
+          for (const { node: name } of group) {
+            if (!name || !isUsableNodeName(name)) continue;
+            const key = localNodeKey(name);
+            let targets = disputed.get(owner.id);
+            if (!targets) disputed.set(owner.id, targets = new Map<string, RemoteEnrichmentOwner>());
+            const previous = targets.get(key);
+            if (!previous || name < previous.name) targets.set(key, { id: localGraphNodeId(key), key, name });
+          }
           markPartial(owner);
           continue;
         }
@@ -505,6 +520,7 @@ function reconstructLocalGraph(snapshot: LocalSnapshot, followUpOwners?: Map<str
   for (const count of incomplete.values()) incompleteAssignments += count;
   const graph = { nodes, ports, connections, conflicts, incompleteAssignments, eligibleRemoteOwners };
   if (incomplete.size) incompleteByOwner.set(graph, incomplete);
+  if (disputed.size) disputedTargets.set(graph, disputed);
   conflictIndexes.set(graph, new Set(conflicts.map(conflictIdentity)));
   return graph;
 }

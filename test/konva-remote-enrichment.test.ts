@@ -8,6 +8,7 @@ import { maxEnrichmentOwners, maxEnrichmentResponseBytes, ownerFromName, type Re
 import { applyRemoteDiscovery, applyRemoteEnrichmentResult, buildLocalGraph, prepareRemoteOwnerInspection, type LocalGraph } from '../src/experiments/konva-canvas/local-graph';
 import { localTopologyProgressSummary, projectLocalGraph } from '../src/experiments/konva-canvas/local-projection';
 import { loadLocalSnapshot, type LocalSnapshot } from '../src/experiments/konva-canvas/local-snapshot';
+import { ScanMembership } from '../src/experiments/konva-canvas/scan-membership';
 
 const page = 'https://serving.test';
 const other = 'https://remote.test';
@@ -570,7 +571,73 @@ describe('expanding initial inspection', () => {
     await vi.runAllTimersAsync();
     expect(run.batches.at(-1)).toMatchObject({ finish: 'complete', inventory: { state: 'limited', reason: 'capacity', omittedAdmissions: 1 }, counts: { total: maxEnrichmentOwners, pending: 0 } });
     expect(run.discoveries()).toHaveLength(maxEnrichmentOwners - 1);
+    expect(run.batches.flatMap(batch => batch.unadmittedAdvertisements ?? [])).toEqual([known.at(-1)!.owner]);
     expect(lookup).toHaveBeenCalledExactlyOnceWith(alpha, expect.any(AbortSignal));
+  });
+
+  it.each([undefined, 'malformed-rows'] as const)('protects a routable advertisement beyond the combined startup cap (%s)', async limited => {
+    const snapshot: LocalSnapshot = {
+      owners: Array.from({ length: maxEnrichmentOwners }, (_, i) => ({
+        name: `Local${i}`, key: `local${i}`, localPathName: `Local${i}`, status: 'read', bindings: {}
+      })),
+      inventory: { state: 'complete', discardedRows: 0 }
+    };
+    const peer = ownerFromName('Old Peer');
+    const inventory = vi.fn<RemoteEnrichmentReaders['inventory']>(async () => ({
+      advertisements: [{ owner: peer, advertised: true, routes: [route(`${other}/nodes/OldPeer/REST/remote`)], issues: [] }],
+      rows: limited ? 2 : 1, discardedRows: limited ? 1 : 0, ...(limited ? { limited } : {})
+    }));
+    const lookup = vi.fn(async () => noRoute);
+    const read = vi.fn(async () => ({}));
+    const scan = new ScanMembership();
+    const batches: RemoteEnrichmentBatch<LocalGraph>[] = [];
+    const run = startRemoteEnrichment({ owners: [], timing, readers: { inventory, lookup, read },
+      readLocalInventory: async () => snapshot, prepare: (owner, bindings) => prepareRemoteOwnerInspection(owner, bindings),
+      apply(batch) { batches.push(batch); scan.accept(batch); } });
+    await vi.runAllTimersAsync();
+    await run.idle;
+    expect(inventory).toHaveBeenCalledTimes(1);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+    expect(batches.flatMap(batch => batch.discoveries)).toEqual([]);
+    expect(batches.flatMap(batch => batch.unadmittedAdvertisements ?? [])).toEqual([peer]);
+    expect(batches.at(-1)).toMatchObject({ finish: 'complete', counts: { total: 0, pending: 0 } });
+    expect(scan.inventory).toMatchObject({ state: 'limited', reason: limited ?? 'capacity', omittedAdmissions: 1 });
+    expect(scan.members.size).toBe(maxEnrichmentOwners);
+    expect(scan.members.has(peer.key)).toBe(false);
+    expect(scan.removalMembers.has(peer.key)).toBe(true);
+  });
+
+  it('keeps conflicted alias targets out of the graph and follow-up network work', async () => {
+    const graph = buildLocalGraph({ locals: [] });
+    const batches: RemoteEnrichmentBatch<LocalGraph>[] = [];
+    const inventory = vi.fn<RemoteEnrichmentReaders['inventory']>(async () => ({ ...emptyInventory,
+      rows: 1, advertisements: [{ owner: alpha, advertised: true, routes: [route(`${other}/nodes/Alpha/REST/remote`)], issues: [] }]
+    }));
+    const lookup = vi.fn(async () => noRoute);
+    const read = vi.fn(async () => ({
+      actions: { Link: { node: 'Old Peer', action: 'Go' }, LINK: { node: 'Other Peer', action: 'Stop' } }, events: {}
+    }));
+    const scan = new ScanMembership();
+    const run = startRemoteEnrichment({ owners: [], timing, readers: { inventory, lookup, read },
+      prepare: (owner, bindings, follow) => prepareRemoteOwnerInspection(owner, bindings, follow ? graph.nodes : undefined),
+      apply(batch) {
+        batches.push(batch);
+        scan.accept(batch);
+        for (const discovery of batch.discoveries) applyRemoteDiscovery(graph, discovery);
+        for (const result of batch.results) applyRemoteEnrichmentResult(graph, result);
+      }
+    });
+    await vi.runAllTimersAsync();
+    await run.idle;
+    expect(inventory).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(batches.flatMap(batch => batch.results)).toMatchObject([{ owner: alpha, outcome: 'partial' }]);
+    expect(graph.connections.size).toBe(0);
+    expect([...graph.nodes.keys()]).toEqual([alpha.id]);
+    expect([...scan.members.keys()]).toEqual([alpha.key]);
+    expect(scan.removalMembers).toEqual(new Set([alpha.key, ownerFromName('Old Peer').key, ownerFromName('Other Peer').key]));
   });
 });
 

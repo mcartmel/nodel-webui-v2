@@ -16,9 +16,24 @@ export { isOwnerRefreshObservation as acceptedByScene } from './remembered-proje
 
 type Batch = RemoteEnrichmentBatch<LocalGraph>;
 type Result = RemoteEnrichmentResult<LocalGraph>;
-type Evidence = Pick<RememberedScanEvidence, 'eligibility' | 'permit' | 'invalidate'>;
+type PendingReferences = ReturnType<ScanMembership['referencedKeys']>;
+type Evidence = Pick<RememberedScanEvidence, 'eligibility' | 'permit' | 'invalidate' | 'hasAbsenceProof'>;
+export type SavedRemovalDecision = 'confirmed' | 'unconfirmed' | 'current' | 'waiting' | 'outage';
+export interface SavedRemovalGuard {
+  readonly signal: AbortSignal;
+  check(): boolean;
+}
+/** Discovery evidence only. The caller must also check saved card identity,
+ * current non-historical incident wires and storage, including at commit. */
+export interface SavedRemovalScan {
+  /** Include new identities held behind a pending canvas publication. */
+  protected(key: string): boolean;
+  decision(key: string): SavedRemovalDecision;
+  guard(): SavedRemovalGuard;
+}
 interface Output {
   active(): boolean;
+  inView?: (key: string) => boolean;
   accepted?(result: Result): boolean;
   publish(batch: Batch, current: () => boolean, applied: () => void): void;
   summary(batch: Batch, members: ReadonlyMap<string, RemoteEnrichmentOwner>): void;
@@ -34,9 +49,14 @@ export class TopologyRefresh implements TopologyDiagnostics {
   readonly #presence: NodePresence;
   readonly #health = new OwnerHealth(() => Math.max(180_000, this.#work.size * 12_000));
   readonly #work = new Map<string, ReadonlySet<RefreshStatusKind>>();
-  readonly #queue = new RefreshQueue({ run: (job, signal) => this.#run(job, signal), retryAt: key => this.#transport.retryAt(key) });
+  readonly #queue = new RefreshQueue({ run: (job, signal) => this.#run(job, signal), retryAt: key => this.#transport.retryAt(key),
+    inView: key => this.output.inView?.(key) ?? false });
   readonly #config = new Map<string, string>();
-  readonly #dirty = new Set<string>();
+  // Dirty owners are still due for configuration retries. Removal waits only
+  // for the first settled attempt covering the latest save, not all retries.
+  readonly #dirty = new Map<string, number>();
+  readonly #pendingSaves = new Set<string>();
+  #saveRevision = 0;
   readonly #manual = new Set<string>();
   readonly #routes = new Map<string, string | undefined>();
   readonly #versions = new Map<string, number>();
@@ -47,6 +67,10 @@ export class TopologyRefresh implements TopologyDiagnostics {
   readonly #unsubscribe: () => void;
   readonly #preference: string;
   #ledger = new ScanMembership();
+  // Full scans stage membership until the final scene patch commits. Early
+  // status reads must use the new membership, never the preceding pass.
+  #pendingLedger: ScanMembership | undefined;
+  readonly #scanRechecks = new Set<string>();
   // Membership retains positives from limited polls. Those identities need
   // not have reached the scene yet; compare only with committed discoveries.
   readonly #publishedRemote = new Map<string, RemoteDiscovery>();
@@ -56,6 +80,7 @@ export class TopologyRefresh implements TopologyDiagnostics {
   #epoch = Date.now();
   #generation = 0;
   #initial = true;
+  #startupFinished = false;
   #replacementStartup = false;
   #paused = false;
   #rerun = false;
@@ -65,38 +90,110 @@ export class TopologyRefresh implements TopologyDiagnostics {
   #reconnect = false;
   #restartFull = false;
   #recovering: AbortController | undefined;
+  #removalValidity = new AbortController();
+  #removalSignature = '';
+  #removalMembers: ReadonlySet<string> | undefined;
+  readonly #removalPublications = new Set<symbol>();
+  readonly #pendingReferences = new Map<symbol, PendingReferences>();
   background = true;
   scanning = true;
   lastInventory: number | undefined;
   lastPass: number | undefined;
   complete = false;
 
-  readonly scan = {
+  readonly scan: SavedRemovalScan & Pick<Evidence, 'eligibility' | 'permit'> = {
+    protected: key => {
+      if (this.#ledger.protectsRemoval(key) || this.#pendingLedger?.protectsRemoval(key)) return true;
+      for (const keys of this.#pendingReferences.values()) if (keys === 'overflow' || keys.has(key)) return true;
+      return false;
+    },
     eligibility: (key: string) => this.#tracker.eligibility(key),
-    permit: (key: string) => this.#tracker.permit(key)
+    permit: (key: string) => this.#tracker.permit(key),
+    decision: key => {
+      const stage = this.#removalStage();
+      if (stage === 'waiting') return stage;
+      if (this.#ledger.removalMembers.has(key)) return 'current';
+      if (stage === 'outage') return stage;
+      return this.#tracker.eligibility(key) === 'eligible' ? 'confirmed' : 'unconfirmed';
+    },
+    guard: () => {
+      const signal = this.#removalStage() === 'ready' ? this.#removalValidity.signal : AbortSignal.abort();
+      return { signal, check: () => !signal.aborted && this.#removalStage() === 'ready' };
+    }
   };
+
+  #removalStage(): 'waiting' | 'outage' | 'ready' {
+    if (this.#initial || this.scanning || this.#paused || this.#reconnect || this.#restartFull || this.#removalPublications.size || this.#pendingSaves.size ||
+      !this.output.active() || this.#shutdown.signal.aborted) return 'waiting';
+    const { local, state } = this.#ledger.inventory;
+    if (local === 'unknown' && state === 'failed') return 'outage';
+    if (this.#ledger.removalOverflow) return 'waiting';
+    if (local === 'unknown' && state === 'pending') return 'waiting';
+    return 'ready';
+  }
+
+  #updateRemoval() {
+    const stage = this.#removalStage();
+    const { local, state } = this.#ledger.inventory;
+    const signature = stage === 'waiting' ? stage : `${stage}:${local}:${state}:${this.#tracker.hasAbsenceProof}`;
+    const members = stage === 'waiting' ? undefined : this.#ledger.removalMembers;
+    if (signature === this.#removalSignature && members === this.#removalMembers) return false;
+    this.#removalSignature = signature;
+    this.#removalMembers = members;
+    const previous = this.#removalValidity;
+    this.#removalValidity = new AbortController();
+    previous.abort();
+    this.#notify(new Set(this.owners.keys()));
+    return true;
+  }
+
+  #beginRemovalPublication(references?: PendingReferences) {
+    const token = Symbol();
+    if (references) this.#pendingReferences.set(token, references);
+    this.#removalPublications.add(token);
+    if (!this.#updateRemoval() && references) {
+      if (references === 'overflow') this.#notify(new Set(this.owners.keys()));
+      else if (references.size) this.#notify(references);
+    }
+    return () => {
+      this.#pendingReferences.delete(token);
+      if (this.#removalPublications.delete(token)) this.#updateRemoval();
+    };
+  }
 
   constructor(private readonly win: Window, pathname: string, remember: boolean,
     private readonly checkHealth: boolean, private readonly output: Output) {
     this.#preference = `nodel.topology.background:${pathname}`;
     try { this.background = win.localStorage.getItem(this.#preference) !== 'off'; } catch { /* private browsing */ }
     this.#queue.setBackground(this.background);
+    this.#queue.beginScan();
     this.#transport = new RefreshTransport(win);
     const connection = (win.navigator as (Navigator & { connection?: EventTarget }) | undefined)?.connection;
     connection?.addEventListener('change', () => this.addressSession.invalidateHints(), { signal: this.#shutdown.signal });
     win.addEventListener('offline', () => this.offline(), { signal: this.#shutdown.signal });
     this.#presence = new NodePresence(win, pathname, remember, keys => {
-      for (const key of keys) { this.#replayMisses(key); this.#sync(key); }
-      this.#notify(keys);
+      const registered = new Set<string>();
+      for (const key of keys) if (this.owners.has(key)) {
+        registered.add(key);
+        this.#replayMisses(key);
+        this.#sync(key);
+      }
+      // Explicit removal already notified these keys synchronously. Only
+      // refresh them again if newer evidence registered an owner in the meantime.
+      if (registered.size) this.#notify(registered);
     });
     this.#unsubscribe = subscribeBindingInvalidations(win, name => {
       const key = localNodeKey(name);
       // A full scan can discover a new local well before its final patch
       // commits. A hint invalidates by canonical key, never by a supplied URL.
       if (!(this.#pendingLocals ?? this.#ledger.locals).has(key)) return;
-      this.#dirty.add(key);
+      this.#dirty.set(key, ++this.#saveRevision);
+      this.#pendingSaves.add(key);
       this.#invalidate(key);
       this.#tracker.invalidate();
+      // A save can introduce a reference even if strict proof was already
+      // incomplete. Neither an old nor a fresh review can race the reread.
+      this.#updateRemoval();
       this.#notify(new Set([key]));
       if (!this.scanning) this.#queue.request(key, 'save');
     });
@@ -131,11 +228,21 @@ export class TopologyRefresh implements TopologyDiagnostics {
   }
 
   forgetPresence(key: string) {
-    this.#presence.forget(key);
-    this.owners.delete(key);
-    this.#invalidate(key);
-    this.#work.delete(key);
-    this.#notify(new Set([key]));
+    void this.forgetPresenceMany(new Set([key]));
+  }
+
+  forgetPresenceMany(keys: ReadonlySet<string>, cutoff?: number): Promise<boolean> {
+    const removed = new Set<string>();
+    for (const key of keys) {
+      if (this.scan.protected(key)) continue;
+      removed.add(key);
+      this.owners.delete(key);
+      this.#invalidate(key);
+      this.#work.delete(key);
+    }
+    const stored = this.#presence.forgetMany(removed, cutoff);
+    if (removed.size) this.#notify(removed);
+    return stored;
   }
 
   clearPresence() {
@@ -175,9 +282,7 @@ export class TopologyRefresh implements TopologyDiagnostics {
       if (this.#routes.has(key) && this.#routes.get(key) !== this.#transport.routeIdentity(key)) {
         // During failover, revoke status authority without downgrading wires
         // or superseding the still-running owner comparison itself.
-        this.#health.invalidate(key);
-        this.#routes.delete(key);
-        if (this.#work.has(key)) this.#work.set(key, new Set());
+        this.#revokeHealth(key);
       }
       this.#sync(key);
     }
@@ -185,12 +290,21 @@ export class TopologyRefresh implements TopologyDiagnostics {
     return changes;
   }
 
+  #revokeHealth(key: string) {
+    this.#routes.delete(key);
+    this.#health.invalidate(key);
+    this.#scanRechecks.delete(key);
+    if (this.#work.has(key)) {
+      const empty = new Set<RefreshStatusKind>();
+      this.#work.set(key, empty);
+      if (this.scanning) this.#queue.scanOwner(key, empty);
+    }
+  }
+
   #invalidate(key: string) {
     this.#versions.set(key, (this.#versions.get(key) ?? 0) + 1);
     this.#config.delete(key);
-    this.#routes.delete(key);
-    this.#health.invalidate(key);
-    if (this.#work.has(key)) this.#work.set(key, new Set());
+    this.#revokeHealth(key);
     this.#sync(key, { checking: false });
   }
 
@@ -213,16 +327,28 @@ export class TopologyRefresh implements TopologyDiagnostics {
       }
     } else if (result.outcome === 'unsuccessful' && result.reason === 'no-route') this.#presence.unresolved(key);
     const signature = resultKey(result);
-    const route = this.#transport.routeIdentity(key);
+    const membership = this.#pendingLedger ?? this.#ledger;
+    // Until local ownership is established a remote result cannot inherit a
+    // previous scan's same-name local route (or its credential scope).
+    const route = this.scanning && result.source === 'remote' && membership.inventory.local !== 'known'
+      ? undefined : this.#transport.routeIdentity(key);
     const changed = this.#config.get(key) !== signature || !this.#routes.has(key) || this.#routes.get(key) !== route;
     // Only a new, authoritative configuration read in a freshly resolved
     // transport epoch may establish a new baseline for a reset sequence.
-    if (changed || (newPass && result.outcome === 'read' && this.#health.needsRevalidation(key))) {
+    const reset = changed || (newPass && result.outcome === 'read' && this.#health.needsRevalidation(key));
+    if (reset) {
       this.#config.set(key, signature);
       this.#routes.set(key, route);
       this.#work.set(key, this.checkHealth && route ? this.#health.configure(key, result) : new Set());
     }
     this.#sync(key, { name, checking: false, lastAttempt: now, unavailable: !read, ...(read ? { lastRead: now } : {}) });
+    if (this.scanning && this.checkHealth) {
+      const kinds = this.#work.get(key);
+      if (kinds?.size && read && route && membership.members.has(key) && this.#transport.isCurrent(result)) {
+        this.#queue.scanOwner(key, kinds, reset);
+        if (!this.#paused && !this.#reconnect && this.output.active()) this.#queue.resume();
+      }
+    }
     return changed;
   }
 
@@ -265,18 +391,35 @@ export class TopologyRefresh implements TopologyDiagnostics {
     }
   }
 
-  #syncQueue() {
+  #syncQueue(invalidated = new Set<string>()) {
     const { members } = this.#ledger;
     for (const key of this.#work.keys()) if (!members.has(key)) {
       this.#invalidate(key);
+      // Queue eviction can invalidate evidence for wires the scene still retains.
+      invalidated.add(key);
       this.#work.delete(key);
       this.#dirty.delete(key);
+      this.#pendingSaves.delete(key);
     }
     for (const [key, owner] of members) if (!this.#work.has(key)) {
       this.#work.set(key, new Set());
       this.remember(key, owner.name);
     }
     this.#queue.setOwners(this.#work);
+    return invalidated;
+  }
+
+  #dropUnaddressableSaves() {
+    for (const key of this.#dirty.keys()) if (!this.#ledger.locals.has(key)) {
+      this.#dirty.delete(key);
+      this.#pendingSaves.delete(key);
+    }
+  }
+
+  #settleSave(key: string, revision: number | undefined, read: boolean) {
+    if (revision === undefined || this.#dirty.get(key) !== revision) return;
+    this.#pendingSaves.delete(key);
+    if (read) this.#dirty.delete(key);
   }
 
   // Never let the exact route change silently underneath a cached sample.
@@ -296,12 +439,16 @@ export class TopologyRefresh implements TopologyDiagnostics {
       // polling candidates. An ordinary visibility resume does not come here.
       this.#recordRoutes(this.#ledger.advertised.values(), this.#ledger.localMembers, []);
       this.#ledger.reset();
+      this.#startupFinished = false;
+      this.#queue.beginScan();
+      this.#scanRechecks.clear();
       this.#scanStart = this.#epoch = Math.max(Date.now(), this.#epoch + 1);
       this.#replacementStartup = true;
       this.#reconnect = false;
     }
     this.#transport.seed(batch);
     this.#ledger.accept(batch);
+    if (batch.finish && !batch.paused) this.#startupFinished = true;
     const revoked = new Set<string>();
     if (batch.finish) this.#revokeChangedRoutes(revoked);
     this.#confirmInventory(batch);
@@ -311,7 +458,7 @@ export class TopologyRefresh implements TopologyDiagnostics {
   }
 
   started() {
-    if (!this.#initial) return;
+    if (!this.#initial || !this.#startupFinished) return;
     this.#initial = false;
     this.#pendingLocals = undefined;
     this.#finish();
@@ -319,22 +466,29 @@ export class TopologyRefresh implements TopologyDiagnostics {
   }
 
   #finish() {
-    this.scanning = false;
     this.#absences(this.#scanStart);
     this.#snapshotScanRoutes();
     this.lastPass = Date.now();
     const { inventory, counts } = this.#ledger;
     this.complete = inventory.local === 'known' && inventory.state === 'complete' && !counts.unsuccessful && !counts.partial && !counts.pending;
     this.#outage = inventory.local === 'unknown' && inventory.state === 'failed';
+    this.#dropUnaddressableSaves();
     this.#syncQueue();
     this.#queue.seedChecks([...this.#config.keys()].filter(key => this.addressSession.diagnostics(key)?.reason !== 'unattempted'));
+    // A failed early status read may already have requested route failover.
+    // Don't let the full pass's binding credit postpone that recheck.
+    if (this.#scanRechecks.size) this.#queue.recheck(this.#scanRechecks);
+    this.#scanRechecks.clear();
+    this.#queue.endScan();
     for (const key of this.#manual) if (this.#work.has(key)) this.#queue.request(key, 'manual');
     this.#manual.clear();
-    for (const key of this.#dirty) if (this.#ledger.locals.has(key)) this.#queue.request(key, 'save');
+    for (const key of this.#dirty.keys()) this.#queue.request(key, 'save');
     if (this.#dirty.size) this.#tracker.invalidate();
-    this.#notify(new Set(this.owners.keys()));
+    this.scanning = false;
     if (this.#rerun) { this.#rerun = false; this.refresh(); }
     else this.resume();
+    this.#updateRemoval();
+    this.#notify(new Set(this.owners.keys()));
   }
 
   #batch(results: readonly Result[] = [], discoveries: Batch['discoveries'] = []): Batch {
@@ -346,10 +500,14 @@ export class TopologyRefresh implements TopologyDiagnostics {
     this.output.summary(this.#batch(this.#ledger.issues), this.#ledger.members);
   }
 
-  #publish(batch: Batch, generation: number, after: () => void) {
+  #publish(batch: Batch, generation: number, after: () => void, releaseRemoval?: () => void) {
     const valid = () => !this.#shutdown.signal.aborted && generation === this.#generation;
     if (!valid()) return;
-    this.output.publish(batch, valid, after);
+    this.output.publish(batch, valid, () => {
+      if (!valid()) return;
+      after();
+      releaseRemoval?.();
+    });
   }
 
   refresh(key?: string) {
@@ -367,31 +525,34 @@ export class TopologyRefresh implements TopologyDiagnostics {
     }
     if (this.scanning) { if (this.#initial) this.#rerun = true; return; }
     this.scanning = true;
+    this.#removalPublications.clear();
+    this.#updateRemoval();
     this.#recovering?.abort();
-    this.#queue.suspend();
+    this.#queue.beginScan();
+    this.#scanRechecks.clear();
     this.#tracker.invalidate();
     this.#pass?.cancel();
     const addresses = this.#transport.beginScan();
     this.output.addresses(this.#transport.destinations());
     this.#epoch = this.#scanStart = Math.max(this.#epoch + 1, Date.now());
     const generation = ++this.#generation;
-    const next = new ScanMembership();
+    const next = this.#pendingLedger = new ScanMembership();
+    const savesAtStart = this.#saveRevision;
+    const canApply = (result: Result) => (this.#dirty.get(result.owner.key) ?? 0) <= savesAtStart ||
+      (result.outcome !== 'cutoff' && result.source === 'remote' && !next.localMembers.has(result.owner.key));
     const clearedHosts = new Set<string>();
+    const withheld = new Set<string>();
     this.#notify();
     this.#pass = startFullRefresh(this.win, this.#shutdown.signal, (_graph, batch, tracker) => {
       if (generation !== this.#generation || this.#shutdown.signal.aborted) return;
       next.accept(batch);
       if (batch.localSnapshot) {
         this.#pendingLocals = next.locals;
-        // Do not let an old local save hide a replacement remote's result.
-        if (next.inventory.local === 'known') for (const key of this.#dirty) {
-          if (!next.locals.has(key)) this.#dirty.delete(key);
-        }
       }
       this.#transport.seed(batch);
       this.#addressChanges();
       this.output.addresses(this.#transport.destinations());
-      const results = batch.results.filter(result => !this.#dirty.has(result.owner.key));
+      const results = batch.results.filter(canApply);
       // Discovery may already have cleared the previous glyph (even in
       // this very batch). An identical winning result must restore it.
       for (const row of batch.discoveries) if (row.hostEvidence === null) clearedHosts.add(row.owner.key);
@@ -403,26 +564,37 @@ export class TopologyRefresh implements TopologyDiagnostics {
       const patch = { ...batch, refresh: true, results: changed };
       this.output.publish(patch, () => {
         if (generation !== this.#generation || this.#shutdown.signal.aborted) return false;
-        patch.results = changed.filter(r => !this.#dirty.has(r.owner.key) && this.#transport.isCurrent(r));
+        patch.results = changed.filter(r => canApply(r) && this.#transport.isCurrent(r));
         return true;
       }, () => {
+        if (generation !== this.#generation || this.#shutdown.signal.aborted) return;
         const keys = new Set<string>();
-        for (const result of results) if (!this.#dirty.has(result.owner.key) && this.#transport.isCurrent(result)) {
-          if (this.output.accepted?.(result) === false) this.#invalidate(result.owner.key);
+        for (const result of batch.results) {
+          const key = result.owner.key;
+          if (!canApply(result) || !this.#transport.isCurrent(result)) { withheld.add(key); continue; }
+          const revision = this.#dirty.get(key);
+          const accepted = this.output.accepted?.(result) !== false;
+          if (result.outcome !== 'cutoff' && result.source === 'local') this.#settleSave(key, revision, accepted && result.outcome === 'read');
+          if (!accepted) { withheld.add(key); this.#invalidate(key); }
           else this.#observe(result, true);
-          keys.add(result.owner.key);
+          keys.add(key);
         }
-        this.#notify(keys);
         if (batch.finish) {
+          // This whole pass started after these saves. Its bounded coverage
+          // now supersedes the wait, even if a particular read missed cutoff.
+          for (const key of this.#pendingSaves) if ((this.#dirty.get(key) ?? 0) <= savesAtStart) this.#pendingSaves.delete(key);
           this.#tracker = tracker;
+          if (withheld.size) this.#tracker.invalidate();
+          next.inheritRemoval(this.#ledger, withheld);
           this.#ledger = next;
+          this.#pendingLedger = undefined;
           this.#pendingLocals = undefined;
           this.#confirmInventory({ ...batch, discoveries: [...next.advertised.values()], localSnapshot: { owners: [] } });
           this.#finish();
           this.#report();
-        }
+        } else this.#notify(keys);
       });
-    }, addresses);
+    }, addresses, this.output.inView);
   }
 
   #snapshotScanRoutes() {
@@ -434,10 +606,11 @@ export class TopologyRefresh implements TopologyDiagnostics {
     const keys = new Set(retired.map(result => result.owner.key));
     for (const key of keys) this.#invalidate(key);
     const retiredKeys = new Set([...keys].filter(key => !this.#ledger.members.has(key)));
+    const releaseRemoval = this.#beginRemovalPublication();
     this.#publish({ ...this.#batch(retired), retiredKeys }, this.#generation, () => {
       this.#recordRoutes(advertised.values(), locals, retired);
       this.#notify(keys);
-    });
+    }, releaseRemoval);
   }
 
   #recordRoutes(discoveries: Iterable<RemoteDiscovery>, locals: ReadonlyMap<string, string>, retired: readonly Result[]) {
@@ -474,9 +647,12 @@ export class TopologyRefresh implements TopologyDiagnostics {
   }
 
   async #poll(kind: 'local' | 'http', signal: AbortSignal): Promise<RefreshOutcome> {
+    const generation = this.#generation;
     const epoch = Math.max(this.#epoch + 1, Date.now());
     this.#epoch = epoch;
     const before = this.#ledger.members;
+    const previousRemoval = this.#ledger.removalMembers;
+    const previousOverflow = this.#ledger.removalOverflow;
     const previousCoverage = this.#ledger.inventory;
     const previousLocal = this.#ledger.locals;
     let snapshot: Batch['localSnapshot'];
@@ -497,10 +673,11 @@ export class TopologyRefresh implements TopologyDiagnostics {
       this.#ledger.failed(kind);
       this.#tracker.invalidate();
       this.#outage = this.#ledger.inventory.local === 'unknown' && this.#ledger.inventory.state === 'failed';
+      this.#updateRemoval();
       const revoked = new Set<string>();
       this.#revokeChangedRoutes(revoked);
       this.#addressChanges();
-      if (revoked.size) { this.#syncQueue(); this.#notify(revoked); }
+      if (revoked.size) this.#notify(this.#syncQueue(revoked));
       this.output.addresses(this.#transport.destinations());
       this.#report();
       return false;
@@ -522,21 +699,28 @@ export class TopologyRefresh implements TopologyDiagnostics {
     const retiredKeys = new Set(retired.map(r => r.owner.key).filter(key => !this.#ledger.members.has(key)));
     for (const result of retired) changed.add(result.owner.key);
     for (const key of new Set([...previousLocal.keys(), ...locals.keys()])) if (previousLocal.get(key) !== locals.get(key)) changed.add(key);
-    this.output.addresses(this.#transport.destinations());
     if (!complete || changed.size || before !== this.#ledger.members) this.#tracker.invalidate();
+    const recovered = complete && (kind === 'http' ? previousCoverage.state !== 'complete' : previousCoverage.local !== 'known');
+    // Diagnostics have consumed the inventory, but its material additions,
+    // removals and retirement patches still need to reach the scene.
+    const membershipChanged = previousRemoval !== this.#ledger.removalMembers || previousOverflow !== this.#ledger.removalOverflow;
+    const releaseRemoval = membershipChanged || retired.length || (snapshot && (recovered || changed.size)) ? this.#beginRemovalPublication() : undefined;
+    if (snapshot) this.#dropUnaddressableSaves();
+    if (!releaseRemoval) this.#updateRemoval();
+    this.output.addresses(this.#transport.destinations());
     this.#revokeChangedRoutes(changed);
     const revisions = this.#addressChanges();
     for (const key of revisions) if (!localMembers.has(key)) changed.add(key);
-    const recovered = complete && (kind === 'http' ? previousCoverage.state !== 'complete' : previousCoverage.local !== 'known');
-    if (changed.size || recovered || (complete && before !== this.#ledger.members)) this.#syncQueue();
+    const evicted = changed.size || recovered || (complete && before !== this.#ledger.members) ? this.#syncQueue() : undefined;
     if (complete || discoveries.length) this.#queue.recheck(changed);
+    if (evicted?.size) this.#notify(evicted);
     // A limited full pass may already have omitted an owner from membership,
     // but only a complete snapshot can demote its retained card and wires.
-    if (changed.size || (snapshot && recovered)) {
-      this.#publish({ ...this.#batch(retired, changes), retiredKeys, ...(snapshot ? { localSnapshot: snapshot } : {}) }, this.#generation, () => {
+    if (changed.size || releaseRemoval) {
+      this.#publish({ ...this.#batch(retired, changes), retiredKeys, ...(snapshot ? { localSnapshot: snapshot } : {}) }, generation, () => {
         this.#recordRoutes(changes, localMembers, retired);
         this.#notify(changed);
-      });
+      }, releaseRemoval);
     }
     this.#report();
     return complete;
@@ -546,19 +730,24 @@ export class TopologyRefresh implements TopologyDiagnostics {
     const { key, kind, priority } = job;
     if (!this.output.active() || signal.aborted) return false;
     if (kind === 'local' || kind === 'http') return this.#poll(kind, signal);
-    const owner = this.#ledger.members.get(key);
+    const owner = (this.#pendingLedger ?? this.#ledger).members.get(key);
     // Queued intents survive a full scan, including a change of authority.
     if (priority === 'save' && !this.#ledger.locals.has(key)) return false;
+    // A fresh full pass may already have answered the queued save. Credit
+    // the comparison without repeating it; queued health checks can still run.
+    if (priority === 'save' && kind === 'bindings' && !this.#dirty.has(key)) return true;
     const background = priority === 'background' || priority === 'inspector';
-    if (!owner || (background && this.#outage)) return false;
+    if (!owner || (background && this.#outage && !this.scanning)) return false;
     const generation = this.#generation;
     const signature = this.#config.get(key);
     const version = this.#versions.get(key);
+    const saveRevision = this.#dirty.get(key);
     const current = () => !signal.aborted && generation === this.#generation && this.output.active() &&
       version === this.#versions.get(key) && signature === this.#config.get(key);
     const keys = new Set([key]);
     if (kind !== 'bindings') {
-      if (!signature || !this.checkHealth) return false;
+      if (!signature || !this.checkHealth || !this.#work.get(key)?.has(kind) ||
+        !this.#routes.get(key) || this.#routes.get(key) !== this.#transport.routeIdentity(key)) return false;
       let raw: unknown;
       try { raw = await this.#transport.status(owner, kind, signal, background); }
       catch (error) {
@@ -567,25 +756,43 @@ export class TopologyRefresh implements TopologyDiagnostics {
       }
       if (!current() || this.#routes.get(key) !== this.#transport.routeIdentity(key)) return false;
       if (this.#health.observe(key, kind, raw, Date.now())) { this.#sync(key); this.#notify(keys); }
-      if (raw === undefined && this.addressSession.diagnostics(key)?.alternatives.length) this.#queue.recheck(keys);
+      if (raw === undefined && this.addressSession.diagnostics(key)?.alternatives.length) {
+        if (this.scanning) this.#scanRechecks.add(key);
+        else this.#queue.recheck(keys);
+      }
       return raw !== undefined;
     }
     if (!background) { this.#sync(key, { checking: true }); this.#notify(keys); }
+    let releaseRemoval: (() => void) | undefined;
     try {
       const result = await this.#transport.read(owner, signal, background, true);
       if (!current()) return false;
       const revisions = this.#addressChanges(typeof result === 'string' ? undefined : key);
       this.output.addresses(this.#transport.destinations());
       if (revisions.size) this.#queue.setOwners(this.#work);
-      if (typeof result === 'string') return result;
+      if (typeof result === 'string') {
+        if (result === 'incomplete' && current()) { this.#settleSave(key, saveRevision, false); this.#updateRemoval(); }
+        return result;
+      }
       if (this.addressSession.diagnostics(key)?.reason === 'discovery-limited' && this.#ledger.inventory.state !== 'complete') {
         // A partial poll cannot attest a withdrawal or an attempted inspection.
         return 'deferred';
       }
-      if (!this.#transport.isCurrent(result)) return 'deferred';
-      const changed = signature !== resultKey(result);
+      if (!current() || !this.#transport.isCurrent(result)) return 'deferred';
+      const referencesChanged = this.#ledger.changesReferences(result);
+      const changed = referencesChanged || signature !== resultKey(result);
+      // A terminal failed comparison adds no positive references. Its status
+      // patch may still be queued, but optional retries must not keep waiting.
+      if (result.outcome === 'unsuccessful' || result.outcome === 'cutoff') {
+        this.#settleSave(key, saveRevision, false);
+        if (changed) this.#tracker.invalidate();
+        this.#updateRemoval();
+      }
       if (changed) {
         this.#tracker.invalidate();
+        if (referencesChanged) releaseRemoval = this.#beginRemovalPublication(this.#ledger.referencedKeys(result));
+        else this.#updateRemoval();
+        if (!current() || !this.#transport.isCurrent(result)) return false;
         const applied = await new Promise<boolean>(resolve => {
           const finish = (accepted: boolean) => { signal.removeEventListener('abort', cancel); resolve(accepted); };
           const cancel = () => finish(false);
@@ -600,20 +807,28 @@ export class TopologyRefresh implements TopologyDiagnostics {
         if (!applied || !current() || !this.#transport.isCurrent(result)) return false;
       }
       if (this.output.accepted?.(result) === false) {
+        this.#settleSave(key, saveRevision, false);
+        this.#updateRemoval();
         this.#invalidate(key);
         this.#notify(keys);
         return false;
       }
-      if (result.outcome === 'read' && result.source === 'local') this.#dirty.delete(key);
       this.#ledger.observations([result]);
+      this.#settleSave(key, saveRevision, result.outcome === 'read' && result.source === 'local');
+      this.#updateRemoval();
       const reconfigured = this.#observe(result);
-      if (changed || reconfigured) { this.#syncQueue(); this.#report(); }
-      this.#notify(keys);
+      if (changed || reconfigured) {
+        const affected = this.#syncQueue(new Set(keys));
+        this.#report();
+        this.#notify(affected);
+      } else this.#notify(keys);
       return result.outcome === 'read';
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return 'deferred';
+      if (current()) { this.#settleSave(key, saveRevision, false); this.#updateRemoval(); }
       throw error;
     } finally {
+      releaseRemoval?.();
       if (this.owners.get(key)?.checking) { this.#sync(key, { checking: false }); this.#notify(keys); }
     }
   }
@@ -628,12 +843,15 @@ export class TopologyRefresh implements TopologyDiagnostics {
 
   offline() {
     this.#reconnect = true;
+    this.#updateRemoval();
     if (this.#pass && this.scanning) {
       // Frozen work can reuse addresses on a normal tab switch, but never
       // after connectivity loss. Replace the entire transport epoch.
       this.#generation++;
+      this.#removalPublications.clear();
       this.#pass.cancel();
       this.#pass = undefined;
+      this.#pendingLedger = undefined;
       this.#pendingLocals = undefined;
       this.scanning = false;
       this.#restartFull = true;
@@ -650,6 +868,7 @@ export class TopologyRefresh implements TopologyDiagnostics {
   suspend() {
     this.#recovering?.abort();
     this.#paused = true;
+    this.#updateRemoval();
     this.#queue.suspend();
     this.#pass?.freeze();
     if (this.#expiry !== undefined) this.win.clearInterval(this.#expiry);
@@ -669,7 +888,8 @@ export class TopologyRefresh implements TopologyDiagnostics {
       if (this.#recovering && !this.#recovering.signal.aborted) return;
       const controller = this.#recovering = new AbortController();
       void this.#revalidate(controller);
-    } else if (!this.scanning) this.#queue.resume();
+    } else if (!this.#reconnect) this.#queue.resume();
+    this.#updateRemoval();
     if (this.#expiry === undefined && this.checkHealth) {
       const expire = () => {
         const keys = this.#health.expire(Date.now());
@@ -691,12 +911,14 @@ export class TopologyRefresh implements TopologyDiagnostics {
     }
     if (signal.aborted || !this.output.active()) return;
     this.#reconnect = false;
+    this.#updateRemoval();
     this.#queue.resume();
   }
 
   dispose() {
     this.#recovering?.abort();
     this.#shutdown.abort();
+    this.#removalValidity.abort();
     this.#queue.dispose();
     this.#transport.clear();
     this.addressSession.dispose();

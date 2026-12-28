@@ -3951,9 +3951,9 @@ function indexPortLabels(nodeId: string, ports: FixtureNode['ports']): void {
 
 function addCardShape(node: FixtureNode, progressive = false): void {
   indexPortLabels(node.id, node.ports);
-  if (diagnostics && node.logicalKey) {
+  if (node.logicalKey) {
     diagnosticCards.set(node.logicalKey, node);
-    if (node.lastSeenAt !== undefined) diagnostics.remember?.(node.logicalKey, node.name);
+    if (node.lastSeenAt !== undefined) diagnostics?.remember?.(node.logicalKey, node.name);
   }
   const group = makeCard(node);
   cardGroups.set(node.id, group);
@@ -4377,6 +4377,19 @@ function openBindingInspector(context: ChooserContext, focus = false): void {
   if (!context.binding && (inspection.primary !== context.nodeId || inspection.target && 'edgeId' in inspection.target)) setTrace();
   bindingChooser?.inspect(context, focus);
   adjustPrimaryForInspector(context.nodeId);
+}
+
+// Sample at dispatch, not on every pan frame. Use the actual card body, not
+// the padded paint window or a DOM measurement for each queued owner.
+function ownerInView(key: string): boolean {
+  if (!stage || !viewportDrawable || previewFrozen || pageDisposed) return false;
+  const card = diagnosticCards.get(key);
+  if (!card) return false;
+  const group = cardGroups.get(card.id);
+  if (!group?.isVisible()) return false;
+  const scale = stage.scaleX();
+  const x = stage.x() + group.x() * scale, y = stage.y() + group.y() * scale;
+  return x < viewportWidth && x + card.width * scale > 0 && y < viewportHeight && y + cardHeight(card) * scale > 0;
 }
 
 function locateDiscoveryNode(key: string): boolean {
@@ -5983,6 +5996,7 @@ async function createLocalRenderer(shell: TopologyStartupShell) {
           shell.update({
             discovered: graph.nodes.size, shown: nodes.length, inspected: counts.read + counts.partial,
             pending: counts.pending, unsuccessful: counts.unsuccessful, noRoute: counts.noRoute,
+            queue: counts, inventory,
             coverage: [inventory.coverage, qualification].filter(Boolean).join(' · '),
             state: !shell.releaseReason ? 'discovering' : nodes.length ? 'running' : 'waiting'
           });
@@ -6476,7 +6490,8 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
       if (summary.textContent !== next) summary.textContent = next;
     }
     if (installed || !last?.finish || discovered) shell.update({ discovered, shown: nodes.length, inspected: (counts?.read ?? 0) + (counts?.partial ?? 0),
-      pending: counts?.pending ?? 0, unsuccessful: counts?.unsuccessful ?? 0, noRoute: counts?.noRoute ?? 0,
+      ...(counts ? { pending: counts.pending, queue: counts } : {}), ...(inventory ? { inventory } : {}),
+      unsuccessful: counts?.unsuccessful ?? 0, noRoute: counts?.noRoute ?? 0,
       coverage: inventory ? `${inventory.coverage}${inventory.state === 'complete' ? '' : ` · HTTP inventory ${inventory.state}`}` : REMEMBERED_EVIDENCE_SCOPE,
       state: !shell.releaseReason ? 'discovering' : installed ? 'running' : 'waiting' });
     shell.setControls({ showAll: paintConfirmed && project.deferredCount > 0, arrange: paintConfirmed && nodes.length > 0 && !waitingForLayout() });
@@ -6943,7 +6958,7 @@ function mountSynthetic(active = () => true) {
   return installGraph(fixture.nodes, fixture.edges, active);
 }
 
-const api = { createLocalRenderer, createRememberedLocalRenderer, mountSynthetic, locateDiscoveryNode, replayAfterLayout, setNodeDestinations, bindDiagnostics, inspectFault,
+const api = { createLocalRenderer, createRememberedLocalRenderer, mountSynthetic, ownerInView, locateDiscoveryNode, replayAfterLayout, setNodeDestinations, bindDiagnostics, inspectFault,
   wireRoutingStatus, observeCardMovement, canReplayCardMovement, replayCardMovement, resizeCardPorts,
   suspend, resume, dispose };
 return api;

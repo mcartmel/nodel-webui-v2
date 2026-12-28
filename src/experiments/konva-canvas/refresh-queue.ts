@@ -15,6 +15,8 @@ export interface RefreshJob {
 
 export interface RefreshQueueOptions {
   readonly retryAt?: (key: string) => number;
+  /** Optional viewport hint sampled once per eligible owner during dispatch. */
+  readonly inView?: (key: string) => boolean;
   /** Monotonic milliseconds and deferred, cancellable timers. */
   clock?: EnrichmentClock;
   /** True on success, false or rejection on failure, or 'deferred' if admission was skipped. Guard publication with signal. */
@@ -49,9 +51,11 @@ interface Intent {
   status?: RefreshStatusKind[];
 }
 
+type StatusSlots = Partial<Record<RefreshStatusKind, Slot>>;
+
 interface Owner {
   bindings: Slot;
-  status: Partial<Record<RefreshStatusKind, Slot>>;
+  status: StatusSlots;
   intent?: Intent;
   manualAfter: number;
 }
@@ -65,10 +69,21 @@ interface Work {
 interface Running {
   work: Work;
   controller: AbortController;
+  fromScan: boolean;
 }
 
 function makeSlot(key: string, kind: RefreshKind, interval: number, due: number): Slot {
   return { key, kind, interval, due, failures: 0 };
+}
+
+function makeOwner(key: string, now: number): Owner {
+  return { bindings: makeSlot(key, 'bindings', ownerInterval, now), status: {}, manualAfter: -Infinity };
+}
+
+function precedes(left: Slot, right: Slot) {
+  return (!!left.continuing && !right.continuing) ||
+    (!!left.continuing === !!right.continuing && (left.due < right.due ||
+      (left.due === right.due && (left.lastCompleted ?? -Infinity) < (right.lastCompleted ?? -Infinity))));
 }
 
 function jitter(slot: Slot, attempt: number, delay: number) {
@@ -90,10 +105,13 @@ function retryDelay(slot: Slot) {
 /** Logical refresh scheduler, separate from the page's physical transport limiter. */
 export class RefreshQueue {
   readonly #retryAt: RefreshQueueOptions['retryAt'];
+  readonly #inView: RefreshQueueOptions['inView'];
   readonly #clock: EnrichmentClock;
   readonly #run: RefreshQueueOptions['run'];
   readonly #owners = new Map<string, Owner>();
   readonly #inventory = [makeSlot('', 'local', 60_000, Infinity), makeSlot('', 'http', 120_000, Infinity)];
+  // Eligibility for this pass only; the slots themselves are shared with regular work.
+  #scan: Map<string, StatusSlots> | undefined;
   #timer: { handle: number; due: number } | undefined;
   #rolling: Running | undefined;
   #targeted: Running | undefined;
@@ -105,8 +123,9 @@ export class RefreshQueue {
   #background = true;
   #disposed = false;
 
-  constructor({ clock = enrichmentClock, run, retryAt }: RefreshQueueOptions) {
+  constructor({ clock = enrichmentClock, run, retryAt, inView }: RefreshQueueOptions) {
     this.#retryAt = retryAt;
+    this.#inView = inView;
     this.#clock = clock;
     this.#run = run;
   }
@@ -122,7 +141,7 @@ export class RefreshQueue {
     for (const [key, kinds] of owners) {
       let owner = this.#owners.get(key);
       if (!owner) {
-        owner = { bindings: makeSlot(key, 'bindings', ownerInterval, now), status: {}, manualAfter: -Infinity };
+        owner = makeOwner(key, now);
         this.#owners.set(key, owner);
         changed = true;
       }
@@ -131,10 +150,15 @@ export class RefreshQueue {
           if (!owner.status[kind]) { owner.status[kind] = makeSlot(key, kind, ownerInterval, now); changed = true; }
         } else if (owner.status[kind]) {
           delete owner.status[kind];
-          if (owner.intent?.status) {
-            owner.intent.status = owner.intent.status.filter((pending) => pending !== kind);
-            if (!owner.intent.status.length) delete owner.intent;
-          }
+          changed = true;
+        }
+      }
+      // A scan scope reset may already have dropped a slot from the owner.
+      if (owner.intent?.status) {
+        const pending = owner.intent.status.filter(kind => kinds.has(kind));
+        if (pending.length !== owner.intent.status.length) {
+          if (!pending.length) delete owner.intent;
+          else owner.intent.status = pending;
           changed = true;
         }
       }
@@ -206,7 +230,11 @@ export class RefreshQueue {
     // Invalidate a same-owner rolling result before dispatching targeted work.
     // In particular, a save must not allow its pre-save result to publish.
     const rolling = this.#rolling;
-    if (rolling && this.#isOwnerWork(rolling, key) && (reason === 'save' || rolling.work.slot.kind !== 'bindings')) rolling.controller.abort();
+    // During a scan the coordinator revokes status authority via scanOwner;
+    // recording a targeted intent is not itself a change to the allowlist.
+    if (!this.#scan && rolling && this.#isOwnerWork(rolling, key) && (reason === 'save' || rolling.work.slot.kind !== 'bindings')) {
+      rolling.controller.abort();
+    }
     this.#wake();
   }
 
@@ -228,11 +256,49 @@ export class RefreshQueue {
     this.#targeted?.controller.abort();
   }
 
+  /** Suspend current work and require fresh admission for this pass. */
+  beginScan(): void {
+    if (this.#disposed) return;
+    this.#scan = new Map();
+    this.suspend();
+  }
+
+  /** Admit only the validated status kinds, or revoke this owner's scan work.
+   * Reset discards freshness/backoff when the validated scope changed. */
+  scanOwner(key: string, kinds: ReadonlySet<RefreshStatusKind>, reset = false): void {
+    const scan = this.#scan;
+    if (!scan) return;
+    let owner = this.#owners.get(key);
+    if (!owner && !kinds.size) return;
+    const now = this.#clock.now();
+    if (!owner) this.#owners.set(key, owner = makeOwner(key, now));
+    if (reset) owner.status = {};
+    const admitted: StatusSlots = {};
+    for (const kind of statusKinds) {
+      if (kinds.has(kind)) admitted[kind] = owner.status[kind] ??= makeSlot(key, kind, ownerInterval, now);
+    }
+    const previous = scan.get(key);
+    if (previous?.action === admitted.action && previous?.event === admitted.event) return;
+    if (admitted.action || admitted.event) scan.set(key, admitted);
+    else scan.delete(key);
+    const rolling = this.#rolling;
+    if (rolling?.fromScan && rolling.work.slot.key === key &&
+      rolling.work.slot !== admitted.action && rolling.work.slot !== admitted.event) rolling.controller.abort();
+    this.#wake();
+  }
+
+  /** Return to the regular owner snapshot without interrupting valid scan status. */
+  endScan(): void {
+    if (!this.#scan) return;
+    this.#scan = undefined;
+    this.#startInventory();
+    this.#wake();
+  }
+
   resume(): void {
     if (this.#disposed || !this.#suspended) return;
     this.#suspended = false;
-    const now = this.#clock.now();
-    for (const slot of this.#inventory) if (slot.due === Infinity) slot.due = now + slot.interval;
+    if (!this.#scan) this.#startInventory();
     this.#wake();
   }
 
@@ -242,6 +308,7 @@ export class RefreshQueue {
     this.#suspended = true;
     this.#clearTimer();
     this.#owners.clear();
+    this.#scan = undefined;
     this.#subjectKey = this.#bindingOwnerKey = undefined;
     this.#rolling?.controller.abort();
     this.#targeted?.controller.abort();
@@ -257,6 +324,11 @@ export class RefreshQueue {
       case 'bindings': return this.#owners.get(slot.key)?.bindings === slot;
       default: return this.#owners.get(slot.key)?.status[slot.kind] === slot;
     }
+  }
+
+  #startInventory() {
+    const now = this.#clock.now();
+    for (const slot of this.#inventory) if (slot.due === Infinity) slot.due = now + slot.interval;
   }
 
   #clearTimer() {
@@ -280,49 +352,65 @@ export class RefreshQueue {
     if (this.#disposed || this.#suspended || this.#targeted) return;
     const now = this.#clock.now();
     if (now < this.#nextStart) { this.#wake(this.#nextStart); return; }
-    let nextDue = Infinity;
-    let targeted: Work & { intent: Intent } | undefined;
+    let nextRollingDue = Infinity;
+    let nextIntentDue = Infinity;
+    let targeted: Work | undefined;
     let discovery: Slot | undefined;
     let inspected: Slot | undefined;
     let routine: Slot | undefined;
-    const focused = this.#subjectKey ? this.#owners.get(this.#subjectKey)?.bindings : undefined;
+    let visible: Slot | undefined;
+    const scan = this.#scan;
+    const focused = !scan && this.#subjectKey ? this.#owners.get(this.#subjectKey)?.bindings : undefined;
     let sharedRetry = false;
-    const canRoll = this.#background && !this.#rolling;
-    const ready = (slot: Slot, due = slot.due) => {
-      nextDue = Math.min(nextDue, due);
+    const rolling = this.#rolling;
+    const canRoll = this.#background && !rolling;
+    if (scan && !canRoll) return;
+    const ready = ({ due }: Slot) => {
+      nextRollingDue = Math.min(nextRollingDue, due);
       return due <= now;
     };
 
-    for (const owner of this.#owners.values()) {
-      const intent = owner.intent;
+    for (const key of (scan ?? this.#owners).keys()) {
+      const owner = this.#owners.get(key);
+      if (!owner) continue;
+      const intent = scan ? undefined : owner.intent;
       if (intent) {
         const kind = intent.status?.[0];
         const slot = kind === undefined ? owner.bindings : owner.status[kind];
-        if (this.#rolling?.work.slot === slot && !this.#rolling?.controller.signal.aborted) continue;
-        if (slot && ready(slot, intent.due) && (!targeted || intent.due < targeted.intent.due)) {
-          targeted = { slot, priority: intent.reason, intent };
+        // A same-slot intent may have been queued before handoff, without the
+        // usual request-time cancellation. Let it supersede the scan status.
+        if (rolling && !rolling.fromScan && rolling.work.slot === slot && !rolling.controller.signal.aborted) continue;
+        if (slot && intent.due < nextIntentDue) {
+          nextIntentDue = intent.due;
+          if (intent.due <= now) targeted = { slot, priority: intent.reason, intent };
         }
         // Do not read config/status again in the ordinary lanes while a targeted
         // round is queued or backing off after a restart.
         continue;
       }
       if (!canRoll) continue;
-      for (const slot of [owner.bindings, owner.status.action, owner.status.event]) {
+      let inView: boolean | undefined;
+      const admitted = scan?.get(key);
+      const { action, event } = owner.status;
+      for (const slot of [scan ? undefined : owner.bindings,
+        !scan || admitted?.action === action ? action : undefined,
+        !scan || admitted?.event === event ? event : undefined]) {
         if (!slot || !ready(slot)) continue;
+        // Sample on the first ready slot and reuse the hint for this owner.
+        inView ??= this.#inView?.(owner.bindings.key) ?? false;
         // Keep the admission deadline through a comparison's continuations:
         // focus must not steal a peer's turn between its probe and GETs.
         if (focused && focused !== slot && focused.cooldownDue === focused.due &&
           slot.cooldownDue === focused.due) sharedRetry = true;
         // A shared cooldown aligns deadlines. Break ties by the last actual
         // completion, not map insertion order or the last deferred dispatch.
-        if (!routine || (slot.continuing && !routine.continuing) ||
-          (!!slot.continuing === !!routine.continuing && (slot.due < routine.due ||
-            (slot.due === routine.due && (slot.lastCompleted ?? -Infinity) < (routine.lastCompleted ?? -Infinity))))) routine = slot;
+        if (!routine || precedes(slot, routine)) routine = slot;
+        if (inView && (!visible || precedes(slot, visible))) visible = slot;
         const focus = slot.kind === 'bindings' ? this.#subjectKey : this.#bindingOwnerKey;
         if (slot.key === focus && (!inspected || slot.due < inspected.due)) inspected = slot;
       }
     }
-    if (canRoll) {
+    if (canRoll && !scan) {
       for (const slot of this.#inventory) {
         if (ready(slot) && (!discovery || slot.due < discovery.due)) discovery = slot;
       }
@@ -332,26 +420,43 @@ export class RefreshQueue {
     // Reserve a slot for overdue inventory/ordinary owners after a bounded
     // streak, so continuous focus changes or save traffic cannot starve them.
     const fair = this.#priorityStreak >= maxPriorityStreak;
+    let visibleOverride = false;
     if (targeted && (!fair || !(discovery || routine))) work = targeted;
     else if (discovery) work = { slot: discovery, priority: 'background' };
     else if (inspected && !(sharedRetry && inspected === focused) && (!fair || !routine)) work = { slot: inspected, priority: 'inspector' };
-    else if (routine) work = { slot: routine, priority: 'background' };
-    if (!work) { this.#wake(nextDue); return; }
+    else if (routine) {
+      // Viewport preference is still ordinary background work. Preserve a
+      // continuation's turn, bounded ordinary streak, and cooldown tie order.
+      const sameCooldown = visible?.cooldownDue !== undefined && visible.cooldownDue === routine.cooldownDue;
+      if (visible && visible !== routine && !routine.continuing && !fair && !sharedRetry && !sameCooldown) {
+        visibleOverride = true;
+        work = { slot: visible, priority: 'background' };
+      } else work = { slot: routine, priority: 'background' };
+    }
+    if (!work) { this.#wake(Math.min(nextRollingDue, nextIntentDue)); return; }
 
-    this.#priorityStreak = work.priority === 'background' ? 0 : Math.min(maxPriorityStreak, this.#priorityStreak + 1);
+    this.#priorityStreak = work.priority === 'background' && !visibleOverride
+      ? 0 : Math.min(maxPriorityStreak, this.#priorityStreak + 1);
     this.#nextStart = now + REFRESH_REQUEST_SPACING_MS;
-    const active = { work, controller: new AbortController() };
+    const active = { work, controller: new AbortController(), fromScan: scan !== undefined };
     if (work.intent) {
       this.#targeted = active;
-      // A cancelled rolling callback may never settle. Allow targeted work to
-      // proceed, but do not start another rolling job until that callback exits.
-      // Physical leases and admission still belong to the worker.
-      this.#rolling?.controller.abort();
-    } else this.#rolling = active;
+      // A handed-off status may be waiting indefinitely for background
+      // admission. Run unrelated targeted work without aborting valid status;
+      // the transport owns physical leases, and our rolling lane stays held.
+      if (rolling && (!rolling.fromScan || !this.#isCurrent(rolling.work.slot) || rolling.work.slot.key === work.slot.key)) {
+        rolling.controller.abort();
+      }
+    } else {
+      this.#rolling = active;
+      // Background admission can stall indefinitely. Keep the next intent's
+      // wake even when fairness gave this turn to rolling work.
+      this.#wake(nextIntentDue);
+    }
     void this.#execute(active);
   }
 
-  async #execute({ work: { slot, priority, intent }, controller: { signal } }: Running) {
+  async #execute({ work: { slot, priority, intent }, controller: { signal }, fromScan }: Running) {
     let outcome: RefreshOutcome = false;
     try {
       if (!signal.aborted) outcome = await this.#run({ key: slot.key, kind: slot.kind, priority }, signal);
@@ -387,7 +492,7 @@ export class RefreshQueue {
         // A new inventory revision or explicit request can re-enable work.
         slot.due = Infinity;
         const owner = this.#owners.get(slot.key);
-        if (owner && (owner.intent === intent || (!intent && owner.intent?.reason === 'manual'))) delete owner.intent;
+        if (owner && (owner.intent === intent || (!intent && !fromScan && owner.intent?.reason === 'manual'))) delete owner.intent;
         this.#wake();
         return;
       }

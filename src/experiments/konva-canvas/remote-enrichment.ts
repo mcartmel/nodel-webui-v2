@@ -78,6 +78,8 @@ export interface RemoteEnrichmentBatch<T> {
   readonly retiredKeys?: ReadonlySet<string>;
   /** Apply discoveries first. They can introduce isolated owners before their results. */
   readonly discoveries: readonly RemoteDiscovery[];
+  /** Valid HTTP identities omitted by the combined owner cap; no projection or request authority. */
+  readonly unadmittedAdvertisements?: readonly RemoteEnrichmentOwner[];
   readonly results: readonly RemoteEnrichmentResult<T>[];
   readonly inventory: RemoteInventoryProgress;
   readonly counts: RemoteEnrichmentCounts;
@@ -104,7 +106,7 @@ export type RemoteEnrichmentMeasurement = {
   readonly eligibleAgeMs?: number;
   readonly ownerAgeMs?: number;
   readonly referenceDistance?: number;
-  readonly dispatch?: 'priority' | 'oldest' | 'reserved';
+  readonly dispatch?: 'priority' | 'oldest' | 'reserved' | 'viewport';
 };
 
 interface RemoteEnrichmentOptions<T> {
@@ -196,6 +198,7 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
   const active = new Set<Operation>();
   const busy = new Set<Work>();
   const discoveries = new Map<string, RemoteDiscovery>();
+  const unadmittedAdvertisements = new Map<string, RemoteEnrichmentOwner>();
   const results = new Map<string, RemoteEnrichmentResult<T>>();
   const navigation = createUiDestinationEvidence();
   const intake: Array<{ item: Work; prepared: PreparedEnrichment<T>; candidates: readonly RemoteEnrichmentOwner[]; next: number }> = [];
@@ -341,8 +344,15 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
   }
 
   function acceptAdvertisement(advertisement: RemoteAdvertisement) {
-    const item = admit(advertisement.owner, false, false);
-    if (!item) return;
+    const { owner } = advertisement;
+    const item = admit(owner, false, false);
+    if (!item) {
+      if (advertisement.advertised && !locals.has(owner.key) && validOwner(owner)) {
+        unadmittedAdvertisements.set(owner.key, ownerFromName(owner.name, owner.key));
+        publish();
+      }
+      return;
+    }
     item.bulkAdvertised = true;
     const destination = addresses ? () => addresses.destinations.get(item.owner.key) : advertisement.limited ? null : advertisement.uiDestination;
     if (destination !== undefined) navigation.set(item.owner.key, 'inventory', destination);
@@ -620,8 +630,9 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
   }
 
   function pick() {
-    type Lane = { oldest?: Work; preferred?: Work; oldestNormal?: Work };
+    type Lane = { oldest?: Work; preferred?: Work; oldestNormal?: Work; visible?: Work };
     const reserve = dispatches % 4 === 3;
+    const bulkPending = !inventoryAccepted || cursor < incoming.length;
     const open: Lane = {};
     const capped: Lane = {};
     let cappedOrigin: string | undefined;
@@ -630,7 +641,7 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
       if (busy.has(item)) continue;
       if (concurrent && !item.local) {
         if (!localAccepted) continue;
-        if (!inventoryAccepted || cursor < incoming.length) {
+        if (bulkPending) {
           if (!item.referenced || item.distance !== 1 || item.lookupStarted || item.discovery?.routes.length) continue;
         }
       }
@@ -646,6 +657,10 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
         lane = capped;
       }
       lane.oldest ??= item;
+      // Only reorder eligible work within its origin lane. Keep the preview
+      // eligibility rules and the every-fourth reservation independent of view.
+      // Don't promote an early exact lookup that bulk discovery could avoid.
+      if (concurrent && !reserve && !lane.visible && (item.local || !bulkPending) && priority?.(item.owner)) lane.visible = item;
       const prioritized = preferred(item);
       if (reserve && !prioritized) lane.oldestNormal ??= item;
       if (prioritized && (!lane.preferred || (concurrent && (item.distance < lane.preferred.distance ||
@@ -657,6 +672,10 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
     // A sole busy origin may use spare physical slots, but only after applying
     // the same priority and every-fourth oldest-normal reservation to its jobs.
     const lane = open.oldest ? open : !contested ? capped : undefined;
+    // Keep shortest-hop preview order when the usual winner is visible too.
+    if (lane?.visible && (!lane.preferred || !priority?.(lane.preferred.owner))) {
+      return { item: lane.visible, dispatch: 'viewport' as const };
+    }
     const item = lane?.oldestNormal ?? lane?.preferred ?? lane?.oldest;
     return item ? { item, dispatch: reserve ? 'reserved' as const : lane?.preferred ? 'priority' as const : 'oldest' as const } : undefined;
   }
@@ -816,11 +835,12 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
         left -= 1;
       }
     }
-    while (cursor < incoming.length && left > 0 && timing.now() < expires && discoveries.size < sliceItems) {
+    const discoveryBatchSize = () => discoveries.size + unadmittedAdvertisements.size;
+    while (cursor < incoming.length && left > 0 && timing.now() < expires && discoveryBatchSize() < sliceItems) {
       acceptAdvertisement(incoming[cursor++]!);
       left -= 1;
     }
-    if (cursor < incoming.length && discoveries.size < sliceItems) schedule();
+    if (cursor < incoming.length && discoveryBatchSize() < sliceItems) schedule();
     if (incoming.length && cursor === incoming.length) { incoming = []; cursor = 0; }
     // An early exact result must not get ahead of bulk claims for that key or
     // confirmation of the identities owned by the serving runtime.
@@ -871,7 +891,7 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
       left -= 1;
     }
     if (intake.length || promotions.size) { if (results.size < sliceItems) schedule(); return; }
-    while (left > 0 && timing.now() < expires && runnable() && limiter.active < 4 && results.size < sliceItems && discoveries.size < sliceItems) {
+    while (left > 0 && timing.now() < expires && runnable() && limiter.active < 4 && results.size < sliceItems && discoveryBatchSize() < sliceItems) {
       const next = pick();
       if (!next || !dispatch(next.item, next.dispatch)) break;
       left -= 1;
@@ -918,6 +938,7 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
     unsubscribe = undefined;
     signal?.removeEventListener('abort', cancel);
     discoveries.clear();
+    unadmittedAdvertisements.clear();
     results.clear();
     intake.length = 0;
     ready.clear();
@@ -956,6 +977,7 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
     }
     const batch: RemoteEnrichmentBatch<T> = {
       discoveries: [...discoveries.values()], results: [...results.values()], inventory: { ...inventory },
+      ...(unadmittedAdvertisements.size ? { unadmittedAdvertisements: [...unadmittedAdvertisements.values()] } : {}),
       uiDestinations: navigation.view,
       ...(addresses ? { [addressSession]: addresses } : {}),
       ...(localInventoryDelta ? { localSnapshot: localInventoryDelta } : {}),
@@ -967,6 +989,7 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
     };
     localInventoryDelta = undefined;
     discoveries.clear();
+    unadmittedAdvertisements.clear();
     results.clear();
     if (settled) retire();
     try { apply(batch); }

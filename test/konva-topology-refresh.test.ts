@@ -1,12 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NodelRemoteBindings } from '../src/api/nodel-types';
 import { captureBindingInvalidation } from '../src/data/binding-invalidation';
+import { maxEnrichmentOwners } from '../src/experiments/konva-canvas/enrichment-transport';
 import { applyUnmountedRefresh } from '../src/experiments/konva-canvas/local-enrichment-projection';
-import { buildLocalGraph, localGraphExactAssignment, localGraphNodeId, localNodeKey, prepareRemoteOwnerInspection } from '../src/experiments/konva-canvas/local-graph';
+import { buildLocalGraph, localGraphBindingId, localGraphExactAssignment, localGraphNodeId, localNodeKey, prepareRemoteOwnerInspection } from '../src/experiments/konva-canvas/local-graph';
 import type { LocalSnapshot } from '../src/experiments/konva-canvas/local-snapshot';
 import { OwnerHealth } from '../src/experiments/konva-canvas/owner-health';
+import { resultKey } from '../src/experiments/konva-canvas/owner-reconciliation';
+import { startRememberedLocalPreview, type RememberedPreviewRenderer } from '../src/experiments/konva-canvas/preview-coordinator';
 import { REFRESH_REQUEST_SPACING_MS } from '../src/experiments/konva-canvas/refresh-queue';
 import { RefreshTransport } from '../src/experiments/konva-canvas/refresh-transport';
+import { RememberedScanEvidence, startRememberedScanStream } from '../src/experiments/konva-canvas/remembered-map-evidence';
 import { lastKnownAt, RememberedProjection } from '../src/experiments/konva-canvas/remembered-projection';
 import { RememberedViewState } from '../src/experiments/konva-canvas/remembered-view-state';
 import * as presenceStore from '../src/experiments/konva-canvas/remembered-presence-store';
@@ -51,9 +55,9 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function harness({ remember = false, health = false, background = false, savePath = 'Owner',
+function harness({ remember = false, health = false, background = false, savePath = 'Owner', inView = () => false,
   fetch = async () => { throw new Error('Unexpected fetch'); } }: {
-    remember?: boolean; health?: boolean; background?: boolean; savePath?: string; fetch?: typeof globalThis.fetch;
+    remember?: boolean; health?: boolean; background?: boolean; savePath?: string; fetch?: typeof globalThis.fetch; inView?: Output['inView'];
   } = {}) {
   let active = true;
   let leased = false;
@@ -85,18 +89,26 @@ function harness({ remember = false, health = false, background = false, savePat
   const summary = vi.fn<Output['summary']>();
   const addresses = vi.fn<Output['addresses']>();
   const refresh = session = new TopologyRefresh(win, '/topology-canvas.html', remember, health,
-    { active: () => active, publish, summary, addresses });
-  const changed = vi.fn();
+    { active: () => active, inView, publish, summary, addresses });
+  const changed = vi.fn<Parameters<TopologyRefresh['subscribe']>[0]>();
   refresh.subscribe(changed);
-  function start(results: Batch['results'], localSnapshot = snapshot(...results.map(result => result.owner.name)),
-    state: Batch['inventory']['state'] = 'complete') {
-    refresh.initial({ results, localSnapshot, discoveries: [], paused: false, finish: 'complete',
-      inventory: { coverage: 'HTTP advertisements only', state, local: 'known', rows: 0, discardedRows: 0, advertised: 0, omittedAdmissions: 0 },
-      counts: { total: results.length, read: results.length, pending: 0, partial: 0, unsuccessful: 0,
-        unreachable: 0, unresolved: 0, invalid: 0, lookupFailed: 0, noRoute: 0 } });
+  const batch = (fields: Partial<Batch> = {}): Batch => ({
+    results: [], discoveries: [], paused: false,
+    inventory: { coverage: 'HTTP advertisements only', state: 'complete', local: 'unknown', rows: 0, discardedRows: 0, advertised: 0, omittedAdmissions: 0 },
+    counts: { total: 0, read: 0, pending: 0, partial: 0, unsuccessful: 0, unreachable: 0, unresolved: 0,
+      invalid: 0, lookupFailed: 0, noRoute: 0 }, ...fields
+  });
+  function progress(results: Batch['results'], localSnapshot = snapshot(...results.map(result => result.owner.name)),
+    state: Batch['inventory']['state'] = 'complete', finished = false) {
+    const base = batch();
+    refresh.initial({ ...base, results, localSnapshot, ...(finished ? { finish: 'complete' as const } : {}),
+      inventory: { ...base.inventory, state, local: 'known' }, counts: { ...base.counts, total: results.length, read: results.length } });
+  }
+  function start(results: Batch['results'], localSnapshot?: LocalSnapshot, state?: Batch['inventory']['state']) {
+    progress(results, localSnapshot, state, true);
     refresh.started();
   }
-  return { refresh, fetcher, publish, applied, summary, addresses, changed, start,
+  return { refresh, fetcher, publish, applied, summary, addresses, changed, start, progress, batch,
     owner: (name = 'Owner') => refresh.owners.get(key(name)),
     save: () => captureBindingInvalidation(win)!(),
     holdLayout: () => { leased = true; },
@@ -110,7 +122,664 @@ function endpoints(batches: readonly Batch[], name: string) {
     [...result.prepared.connections.values()].map(row => localGraphExactAssignment(row)?.endpoint)));
 }
 
+describe('saved removal scan evidence', () => {
+  const saved = key('Remembered');
+
+  it('requires an applied startup terminal batch and keeps strict empty-scan proof separate', () => {
+    const page = harness();
+    const { refresh } = page;
+    const { scan } = refresh;
+    const before = scan.guard();
+    refresh.remember(saved, 'Remembered');
+    const tracker = new RememberedScanEvidence();
+    refresh.track(tracker);
+    page.progress([]);
+    refresh.started();
+    expect(scan.decision(saved)).toBe('waiting');
+    expect(before.signal.aborted).toBe(true);
+
+    const final = page.batch({ finish: 'complete', inventory: { ...page.batch().inventory, local: 'known' }, localSnapshot: snapshot() });
+    const cursor = startRememberedScanStream();
+    tracker.update(buildLocalGraph({ locals: [] }), final, cursor());
+    refresh.initial(final);
+    expect(scan.eligibility(saved)).toBe('eligible');
+    expect(scan.decision(saved)).toBe('waiting');
+    refresh.started();
+    expect(scan.decision(saved)).toBe('confirmed');
+    expect(scan.permit(saved)?.check()).toBe(true);
+    expect(page.changed.mock.calls.some(([keys]) => keys.has(saved))).toBe(true);
+
+    const reviewed = scan.guard();
+    const abort = vi.fn();
+    reviewed.signal.addEventListener('abort', abort);
+    page.freeze();
+    expect(abort).toHaveBeenCalledOnce();
+    expect(scan.decision(saved)).toBe('waiting');
+    page.resume();
+    expect(scan.decision(saved)).toBe('confirmed');
+    expect(reviewed.check()).toBe(false);
+    const next = scan.guard();
+    expect(next.check()).toBe(true);
+    refresh.dispose();
+    expect(next.signal.aborted).toBe(true);
+  });
+
+  it.each([
+    ['unknown', 'complete'], ['known', 'failed'], ['limited', 'failed'], ['unknown', 'limited']
+  ] as const)('permits unconfirmed removal with usable settled inventories (%s, %s)', (local, state) => {
+    const page = harness();
+    const base = page.batch();
+    const localSnapshot = local === 'unknown' ? {} : { localSnapshot: {
+      owners: [], inventory: { state: local === 'known' ? 'complete' as const : 'limited' as const, discardedRows: 0 }
+    } };
+    page.refresh.initial({ ...base, ...localSnapshot, finish: 'complete', inventory: { ...base.inventory, local, state } });
+    page.refresh.started();
+    const { scan } = page.refresh;
+    expect(scan.decision(saved)).toBe('unconfirmed');
+    expect(scan.guard().check()).toBe(true);
+    expect(scan.eligibility(saved)).toBe('incomplete');
+    expect(scan.permit(saved)).toBeUndefined();
+  });
+
+  it('protects ambiguous local identities, blocked advertisements and configured references without a route', () => {
+    const page = harness();
+    const local = snapshot('Owner', 'Shared', 'SHARED');
+    const advertised = { name: 'Advertised', key: key('Advertised'), id: localGraphNodeId(key('Advertised')) };
+    const base = page.batch();
+    page.refresh.initial({ ...base, finish: 'complete', localSnapshot: local,
+      results: [read('Owner', bindings('No Route', 'Go'))], discoveries: [{ owner: advertised, lookupState: 'blocked' }],
+      inventory: { ...base.inventory, state: 'limited', rows: 2, discardedRows: 1, advertised: 1 } });
+    page.refresh.started();
+    const { scan } = page.refresh;
+    for (const name of ['Owner', 'Shared', 'Advertised', 'No Route']) expect(scan.decision(key(name))).toBe('current');
+    expect(scan.decision(saved)).toBe('unconfirmed');
+  });
+
+  it('protects a dual-list outage, then notifies saved keys after a retry with only a valid empty HTTP list', async () => {
+    let httpWorks = false;
+    const page = harness({ fetch: async url => String(url).endsWith('/nodeURLs') && httpWorks
+      ? Response.json([]) : new Response(null, { status: 503 }) });
+    const base = page.batch();
+    page.refresh.initial({ ...base, finish: 'complete', inventory: { ...base.inventory, state: 'failed' } });
+    page.refresh.remember(saved, 'Remembered');
+    page.refresh.started();
+    const { scan } = page.refresh;
+    expect(scan.decision(saved)).toBe('outage');
+    expect(scan.guard().signal.aborted).toBe(true);
+    httpWorks = true;
+    page.changed.mockClear();
+    page.refresh.refresh(saved);
+    expect(scan.decision(saved)).toBe('waiting');
+    await advance(2_000);
+    expect(scan.decision(saved)).toBe('unconfirmed');
+    expect(scan.guard().check()).toBe(true);
+    expect(page.changed.mock.calls.some(([keys]) => keys.has(saved))).toBe(true);
+  });
+
+  it('never settles a completed-but-unpublished full pass or its cancelled publication', async () => {
+    const page = harness({ fetch: async url => String(url) === '/REST' ? inventory() : Response.json([]) });
+    page.start([]);
+    const { scan } = page.refresh;
+    const reviewed = scan.guard();
+    page.holdLayout();
+    page.refresh.refresh();
+    expect(reviewed.signal.aborted).toBe(true);
+    await advance(500);
+    expect(page.publish.mock.calls.some(([batch]) => batch.finish)).toBe(true);
+    expect(scan.decision(saved)).toBe('waiting');
+    page.refresh.offline();
+    page.releaseLayout();
+    expect(page.applied).not.toHaveBeenCalled();
+    expect(scan.decision(saved)).toBe('waiting');
+
+    page.holdLayout();
+    page.resume();
+    await advance(2_500);
+    expect(scan.decision(saved)).toBe('waiting');
+    page.releaseLayout();
+    expect(scan.decision(saved)).toBe('confirmed');
+    expect(scan.guard().check()).toBe(true);
+  });
+
+  it('waits for actual renderer publication of a replacement startup terminal patch', async () => {
+    const pendingOld = deferred<Response>();
+    let locals = 0;
+    const page = harness({ fetch: async url => String(url) === '/REST'
+      ? ++locals === 1 ? inventory('Old') : inventory()
+      : String(url).endsWith('/nodeURLs') ? Response.json([]) : pendingOld.promise });
+    const { refresh } = page;
+    const run = startRememberedLocalPreview({ releaseReason: 'show-now', release() {}, onRelease: () => () => {} }, {
+      awaitStartupReplacement: true,
+      progress(_graph, update) { if (update.uiDestinations) refresh.initial(update); },
+      painted() {}, settled: () => refresh.started(), failed: () => { throw new Error('Preview failed'); }
+    }, { addresses: refresh.addressSession, readCache: () => Promise.resolve(undefined) });
+    const callbacks: Array<() => void> = [];
+    let model: Parameters<RememberedPreviewRenderer['mountLive']>[0] | undefined;
+    try {
+      refresh.track(run.scan);
+      run.attach({
+        connected: () => false,
+        mountLive(graph, drawn) { model = graph; drawn(); return true; },
+        mountCached: () => false,
+        catchUp() {}, addHistory() {},
+        patch(batch, options) {
+          const apply = () => {
+            if (!model || options?.isCurrent() === false) return;
+            applyUnmountedRefresh(model, batch);
+            options?.applied?.();
+          };
+          if (batch.refresh) callbacks.push(apply);
+          else apply();
+        }
+      });
+      await advance(150);
+      expect(run.mounted).toBe(true);
+      expect(run.offline()).toBe(true);
+      refresh.offline();
+      pendingOld.resolve(Response.json(atRest));
+      run.resume();
+      refresh.resume();
+      await advance(1_000);
+      expect(callbacks.length).toBeGreaterThan(0);
+      expect(refresh.scan.decision(saved)).toBe('waiting');
+      for (const publish of callbacks) publish();
+      expect(refresh.scan.guard().check()).toBe(true);
+    } finally { run.cancel(); }
+  });
+
+  it('invalidates a review before a rolling binding patch applies, then protects the configured target', async () => {
+    const readOwner = vi.spyOn(RefreshTransport.prototype, 'read').mockResolvedValue(read('Owner', bindings('Remembered', 'Go')));
+    const page = harness();
+    page.start([read('Owner')]);
+    page.refresh.remember(saved, 'Remembered');
+    const { scan } = page.refresh;
+    const reviewed = scan.guard();
+    const transactionAbort = vi.fn();
+    reviewed.signal.addEventListener('abort', transactionAbort, { once: true });
+    page.holdLayout();
+    page.refresh.refresh(ownerKey);
+    await advance(100);
+    expect(readOwner).toHaveBeenCalledOnce();
+    expect(transactionAbort).toHaveBeenCalledOnce();
+    expect(reviewed.check()).toBe(false);
+    expect(scan.decision(saved)).toBe('waiting');
+    expect(scan.protected(saved)).toBe(true);
+    page.changed.mockClear();
+    page.releaseLayout();
+    await advance(0);
+    expect(scan.decision(saved)).toBe('current');
+    expect(page.changed.mock.calls.some(([keys]) => keys.has(saved))).toBe(true);
+  });
+
+  it('ignores an unrelated failed binding publication for an already unconfirmed saved key', async () => {
+    const failed = { ...read('Owner').owner };
+    vi.spyOn(RefreshTransport.prototype, 'read').mockResolvedValue({ owner: failed, outcome: 'unsuccessful', source: 'local',
+      reason: 'transport', lookupState: 'pending', issues: [], attempts: ['transport'] });
+    const page = harness();
+    page.start([read('Owner')]);
+    const { scan } = page.refresh;
+    const review = scan.guard();
+    page.holdLayout();
+    page.refresh.refresh(ownerKey);
+    await advance(100);
+    expect(page.publish).toHaveBeenCalledOnce();
+    expect(scan.decision(saved)).toBe('unconfirmed');
+    expect(review.check()).toBe(true);
+    page.releaseLayout();
+    await advance(0);
+    expect(review.check()).toBe(true);
+  });
+
+  it('does not apply a rolling reference publication cancelled by a newer full scan', async () => {
+    vi.spyOn(RefreshTransport.prototype, 'read').mockResolvedValue(read('Owner', bindings('Remembered', 'Go')));
+    const page = harness({ fetch: async url => String(url) === '/REST' ? inventory() : Response.json([]) });
+    page.start([read('Owner')]);
+    page.refresh.remember(saved, 'Remembered');
+    const { scan } = page.refresh;
+    page.holdLayout();
+    page.refresh.refresh(ownerKey);
+    await advance(100);
+    expect(scan.decision(saved)).toBe('waiting');
+    page.refresh.refresh();
+    await advance(500);
+    page.releaseLayout();
+    expect(page.applied.mock.calls.some(([batch]) => batch.results.some(result => result.owner.key === ownerKey))).toBe(false);
+    expect(scan.decision(saved)).toBe('confirmed');
+    expect(scan.guard().check()).toBe(true);
+  });
+
+  it('revokes on a changed rolling inventory and waits for its local promotion to apply', async () => {
+    const poll = vi.spyOn(RefreshTransport.prototype, 'inventory').mockResolvedValue(snapshot('Remembered'));
+    const page = harness({ background: true });
+    page.start([]);
+    page.refresh.remember(saved, 'Remembered');
+    const { scan } = page.refresh;
+    const reviewed = scan.guard();
+    page.holdLayout();
+    await advance(60_100);
+    expect(poll).toHaveBeenCalled();
+    expect(reviewed.signal.aborted).toBe(true);
+    expect(scan.decision(saved)).toBe('waiting');
+    page.releaseLayout();
+    expect(scan.decision(saved)).toBe('current');
+  });
+
+  it('keeps a guard through routine health samples and identical inventory', async () => {
+    const currentBindings = bindings('Owner', 'Go');
+    vi.spyOn(RefreshTransport.prototype, 'read').mockResolvedValue(read('Owner', currentBindings));
+    let healthSequence = 0;
+    const status = vi.spyOn(RefreshTransport.prototype, 'status').mockImplementation(async () => ({
+      Link: { name: 'Link', node: 'Owner', action: 'Go', bindingState: 'Wired', bindingStateSeqNum: ++healthSequence }
+    }));
+    vi.spyOn(RefreshTransport.prototype, 'inventory').mockResolvedValue(snapshot('Owner'));
+    const page = harness({ background: true, health: true });
+    page.start([read('Owner', currentBindings)]);
+    const reviewed = page.refresh.scan.guard();
+    await advance(68_000);
+    expect(status.mock.calls.length).toBeGreaterThan(1);
+    expect(reviewed.signal.aborted).toBe(false);
+    expect(reviewed.check()).toBe(true);
+  });
+
+  it('revokes both permits on save and blocks fresh review until the new reference applies with background off', async () => {
+    const pending = deferred<ReturnType<typeof read>>();
+    const reread = vi.spyOn(RefreshTransport.prototype, 'read').mockReturnValue(pending.promise);
+    const page = harness();
+    const { refresh } = page;
+    const { scan } = refresh;
+    const tracker = new RememberedScanEvidence();
+    refresh.track(tracker);
+    const initial = read('Owner');
+    const base = page.batch();
+    const final = page.batch({ finish: 'complete', results: [initial], localSnapshot: snapshot('Owner'),
+      inventory: { ...base.inventory, local: 'known' }, counts: { ...base.counts, total: 1, read: 1 } });
+    tracker.update(initial.prepared, final, startRememberedScanStream()());
+    refresh.initial(final);
+    refresh.started();
+    refresh.remember(saved, 'Remembered');
+    const strict = scan.permit(saved);
+    expect(strict?.check()).toBe(true);
+    const review = scan.guard();
+    page.changed.mockClear();
+    page.save();
+    expect(review.signal.aborted).toBe(true);
+    expect(strict?.signal?.aborted).toBe(true);
+    expect(scan.guard().signal.aborted).toBe(true);
+    expect(scan.decision(saved)).toBe('waiting');
+    expect(page.changed.mock.calls.some(([keys]) => keys.has(saved))).toBe(true);
+    page.holdLayout();
+    await advance(100);
+    expect(reread).toHaveBeenCalledOnce();
+    expect(scan.protected(saved)).toBe(false);
+    pending.resolve(read('Owner', bindings('Remembered', 'Go')));
+    await advance(0);
+    expect(scan.protected(saved)).toBe(true);
+    expect(scan.guard().check()).toBe(false);
+    page.releaseLayout();
+    await advance(0);
+    expect(scan.decision(saved)).toBe('current');
+    expect(scan.guard().check()).toBe(true);
+  });
+
+  it('does not release a pending save when suspension aborts the read at publication admission', async () => {
+    const reread = vi.spyOn(RefreshTransport.prototype, 'read')
+      .mockResolvedValueOnce(read('Owner', bindings('Remembered', 'Interrupted')))
+      .mockResolvedValue(read('Owner'));
+    const page = harness();
+    page.start([read('Owner')]);
+    page.refresh.remember(saved, 'Remembered');
+    const { scan } = page.refresh;
+    const off = page.refresh.subscribe(keys => {
+      if (keys.has(saved) && scan.protected(saved)) { off(); page.freeze(); }
+    });
+    page.save();
+    await advance(100);
+    expect(reread.mock.calls[0]?.[1].aborted).toBe(true);
+    expect(page.publish).not.toHaveBeenCalled();
+    expect(scan.protected(saved)).toBe(false);
+    page.resume();
+    expect(scan.guard().check()).toBe(false);
+    await advance(REFRESH_REQUEST_SPACING_MS + 100);
+    expect(reread).toHaveBeenCalledTimes(2);
+    expect(scan.decision(saved)).toBe('unconfirmed');
+    expect(scan.guard().check()).toBe(true);
+  });
+
+  it('reopens unconfirmed review after the post-save read fails on an incomplete startup overlay', async () => {
+    const failed = vi.spyOn(RefreshTransport.prototype, 'read').mockResolvedValue({ owner: read('Owner').owner,
+      outcome: 'unsuccessful', source: 'local', reason: 'transport', lookupState: 'pending', issues: [], attempts: ['transport'] });
+    const page = harness({ remember: true });
+    page.refresh.remember(saved, 'Remembered');
+    page.start([], snapshot('Owner'), 'failed');
+    const { scan } = page.refresh;
+    expect(scan.decision(saved)).toBe('unconfirmed');
+    const review = scan.guard();
+    page.holdLayout();
+    page.save();
+    expect(review.signal.aborted).toBe(true);
+    expect(scan.decision(saved)).toBe('waiting');
+    await advance(100);
+    expect(failed).toHaveBeenCalledOnce();
+    expect(page.applied).not.toHaveBeenCalled();
+    expect(scan.decision(saved)).toBe('unconfirmed');
+    expect(scan.guard().check()).toBe(true);
+    page.releaseLayout();
+  });
+
+  it.each([true, false])('settles an older pending save with an applied full pass (owner withdrawn: %s)', async withdrawn => {
+    const reread = vi.spyOn(RefreshTransport.prototype, 'read');
+    const page = harness({ fetch: async url => String(url) === '/REST'
+      ? withdrawn ? inventory() : inventory('Owner')
+      : Response.json(String(url).endsWith('/nodeURLs') ? [] : atRest) });
+    page.start([read('Owner')]);
+    const { scan } = page.refresh;
+    page.holdLayout();
+    page.save();
+    expect(scan.guard().check()).toBe(false);
+    page.refresh.refresh();
+    await advance(500);
+    expect(scan.decision(saved)).toBe('waiting');
+    page.releaseLayout();
+    await advance(100);
+    expect(reread).not.toHaveBeenCalled();
+    expect(scan.decision(saved)).toBe('confirmed');
+    expect(scan.guard().check()).toBe(true);
+  });
+
+  it('settles a pending save only after a rolling inventory withdrawal applies', async () => {
+    const page = harness({ background: true });
+    vi.spyOn(RefreshTransport.prototype, 'inventory').mockResolvedValue(snapshot());
+    const reread = vi.spyOn(RefreshTransport.prototype, 'read').mockRejectedValue(new DOMException('Deferred', 'AbortError'));
+    page.start([read('Owner')]);
+    const { refresh: { scan } } = page;
+    page.holdLayout();
+    await advance(59_000);
+    page.save();
+    await advance(2_100);
+    expect(reread).toHaveBeenCalledOnce();
+    expect(page.publish.mock.lastCall?.[0].localSnapshot?.owners).toEqual([]);
+    expect(scan.guard().check()).toBe(false);
+    page.releaseLayout();
+    expect(scan.protected(saved)).toBe(false);
+    expect(scan.decision(saved)).toBe('unconfirmed');
+    expect(scan.guard().check()).toBe(true);
+  });
+
+  it('keeps a disputed target protected after publication over the reference cap until a complete reread', async () => {
+    const actions = Object.fromEntries(Array.from({ length: maxEnrichmentOwners }, (_, i) => [`Link ${i}`, { node: 'Peer', action: 'Go' }]));
+    const full = read('Owner', { actions });
+    expect(full.prepared.connections.size).toBe(maxEnrichmentOwners);
+    const conflict = read('Owner', { actions: { Link: { node: 'Remembered', action: 'Go' }, LINK: { node: 'Other', action: 'Go' } } });
+    expect(conflict.prepared.connections.size).toBe(0);
+    const reread = vi.spyOn(RefreshTransport.prototype, 'read').mockResolvedValueOnce(conflict)
+      .mockResolvedValueOnce({ ...read('Owner'), outcome: 'partial' }).mockResolvedValueOnce(read('Owner'));
+    const page = harness();
+    page.start([full]);
+    const { scan } = page.refresh;
+    const reviewed = scan.guard();
+    expect(reviewed.check()).toBe(true);
+    page.holdLayout();
+    page.refresh.refresh(ownerKey);
+    await advance(100);
+    expect(reviewed.signal.aborted).toBe(true);
+    expect(scan.protected(saved)).toBe(true);
+    page.releaseLayout();
+    await advance(0);
+    expect(scan.protected(saved)).toBe(true);
+    expect(scan.decision(saved)).toBe('waiting');
+    expect(scan.guard().check()).toBe(false);
+    page.refresh.refresh(ownerKey);
+    await advance(REFRESH_REQUEST_SPACING_MS + 100);
+    expect(reread).toHaveBeenCalledTimes(2);
+    expect(scan.guard().check()).toBe(false);
+    page.refresh.refresh(ownerKey);
+    await advance(REFRESH_REQUEST_SPACING_MS + 100);
+    expect(reread).toHaveBeenCalledTimes(3);
+    expect(scan.protected(saved)).toBe(false);
+    expect(scan.decision(saved)).toBe('unconfirmed');
+    expect(scan.guard().check()).toBe(true);
+    expect(reviewed.check()).toBe(false);
+  });
+
+  it('keeps overflow across replacement scans until the listed owner is authoritatively reread', async () => {
+    const actions = Object.fromEntries(Array.from({ length: maxEnrichmentOwners }, (_, i) => [`Link ${i}`, { node: 'Peer', action: 'Go' }]));
+    const conflict = read('Owner', { actions: { Link: { node: 'Remembered', action: 'Go' }, LINK: { node: 'Other', action: 'Go' } } });
+    const rolling = vi.spyOn(RefreshTransport.prototype, 'read').mockResolvedValueOnce(conflict);
+    let mode = 'failed read';
+    const page = harness({ fetch: async url => {
+      if (String(url).endsWith('/nodeURLs')) return Response.json([]);
+      if (String(url) === '/REST') {
+        if (mode === 'failed list') return new Response(null, { status: 503 });
+        if (mode === 'limited list') return Response.json({ nodes: { Invalid: 5 } });
+        return inventory('Owner', 'Unrelated');
+      }
+      return mode === 'recovered' && String(url).endsWith('/Owner/REST/remote')
+        ? Response.json(atRest) : new Response(null, { status: 503 });
+    } });
+    page.start([read('Owner', { actions })]);
+    const { refresh } = page;
+    const { scan } = refresh;
+    refresh.refresh(ownerKey);
+    await advance(100);
+    expect(scan.decision(saved)).toBe('waiting');
+    for (mode of ['failed read', 'failed list', 'limited list', 'failed read', 'recovered']) {
+      refresh.refresh();
+      await advance(2_000);
+      expect(refresh.scanning).toBe(false);
+      const omitted = mode.endsWith('list');
+      expect(page.summary.mock.lastCall?.[0].counts).toMatchObject({ total: omitted ? 0 : 2,
+        unsuccessful: omitted ? 0 : mode === 'recovered' ? 1 : 2 });
+      expect(scan.decision(saved), mode).toBe(mode === 'recovered' ? 'unconfirmed' : 'waiting');
+      expect(scan.guard().check()).toBe(mode === 'recovered');
+      expect(scan.protected(saved)).toBe(mode !== 'recovered');
+    }
+    expect(rolling).toHaveBeenCalledOnce();
+  });
+
+  it('retains named disputed targets only for removal through omissions and releases them on an authoritative empty list', async () => {
+    let reply = () => Response.json({ nodes: { Invalid: 5 } });
+    const page = harness({ fetch: async url => String(url) === '/REST' ? reply() :
+      String(url).endsWith('/nodeURLs') ? Response.json([]) : new Response(null, { status: 503 }) });
+    page.start([read('Owner', { actions: { Link: { node: 'Remembered', action: 'Go' }, LINK: { node: 'Other', action: 'Go' } } })]);
+    const { refresh } = page;
+    const { scan } = refresh;
+    for (reply of [() => Response.json({ nodes: { Invalid: 5 } }), () => inventory('Owner'), () => inventory('Owner')]) {
+      refresh.refresh();
+      await advance(2_000);
+      expect(scan.decision(saved)).toBe('current');
+      expect(scan.decision(key('Unrelated'))).toBe('unconfirmed');
+      expect(scan.guard().check()).toBe(true);
+      expect(page.summary.mock.lastCall?.[1].has(saved)).toBe(false);
+      expect(page.addresses.mock.lastCall?.[0].has(saved)).toBe(false);
+    }
+    reply = () => inventory();
+    refresh.refresh();
+    await advance(2_000);
+    expect(scan.protected(saved)).toBe(false);
+    expect(scan.decision(saved)).toBe('confirmed');
+    expect(scan.guard().check()).toBe(true);
+  });
+
+  it('revokes a guard and protects the new target of an equal-shaped alias conflict before publication', async () => {
+    const conflicting = (name: string) => read('Owner', { actions: {
+      'Power On': { node: name, action: 'On' }, 'Power-On': { node: 'Another', action: 'On' }
+    }, events: {} });
+    const before = conflicting('Previous');
+    const after = conflicting('Remembered');
+    expect(before.prepared.conflicts).toHaveLength(1);
+    expect(resultKey(before)).toBe(resultKey(after));
+    vi.spyOn(RefreshTransport.prototype, 'read').mockResolvedValue(after);
+    const page = harness();
+    page.start([before]);
+    const { scan } = page.refresh;
+    expect(scan.protected(saved)).toBe(false);
+    expect(scan.protected(key('Previous'))).toBe(true);
+    const review = scan.guard();
+    expect(review.check()).toBe(true);
+    expect(scan.decision(saved)).toBe('unconfirmed');
+    page.holdLayout();
+    page.refresh.refresh(ownerKey);
+    await advance(100);
+    expect(review.signal.aborted).toBe(true);
+    expect(scan.protected(saved)).toBe(true);
+    expect(scan.guard().check()).toBe(false);
+    page.releaseLayout();
+    await advance(0);
+    expect(scan.decision(saved)).toBe('current');
+  });
+
+  it.each(['https://peer.test', 'http://blocked.test'])('protects a new HTTP advertisement behind publication (%s)', async peer => {
+    const page = harness({ background: true, fetch: async url => String(url) === '/REST' ? inventory()
+      : Response.json([{ node: 'Remembered', address: `${peer}/nodes/Remembered/` }]) });
+    page.refresh.remember(saved, 'Remembered');
+    page.start([]);
+    const { scan } = page.refresh;
+    const reviewed = scan.guard();
+    page.holdLayout();
+    await advance(124_100);
+    expect(page.publish.mock.calls.flatMap(([batch]) => batch.discoveries)).toEqual([
+      expect.objectContaining({ owner: expect.objectContaining({ key: saved }), lookupState: peer.startsWith('https') ? 'found' : 'blocked' })
+    ]);
+    expect(page.applied).not.toHaveBeenCalled();
+    expect(reviewed.signal.aborted).toBe(true);
+    expect(scan.protected(saved)).toBe(true);
+    expect(scan.guard().check()).toBe(false);
+    page.releaseLayout();
+    expect(scan.decision(saved)).toBe('current');
+  });
+});
+
 describe('TopologyRefresh session', () => {
+  it('checks both kinds during startup, following the viewport without repeating fresh reads after handoff', async () => {
+    let visible = key('Bravo');
+    const page = harness({ background: true, health: true, inView: candidate => candidate === visible,
+      fetch: async url => Response.json(String(url).endsWith('remoteEvents')
+        ? { Listen: { name: 'Listen', node: 'Peer', eventPoint: 'Ready', bindingState: 'Wired' } }
+        : { Link: { name: 'Link', node: 'Peer', action: 'Go', bindingState: 'ResolutionFailure' } }) });
+    const listening = { actions: {}, events: { Listen: { node: 'Peer', event: 'Ready' } } };
+    page.progress([read('Alpha', listening), read('Bravo', bindings('Peer', 'Go')), read('Charlie', listening)],
+      snapshot('Alpha', 'Bravo', 'Charlie', 'Peer'), 'pending');
+    await advance(10);
+    expect(page.refresh.scanning).toBe(true);
+    expect(page.owner('Bravo')?.samples).toMatchObject([{ state: 'ResolutionFailure', fault: true }]);
+    visible = key('Charlie');
+    await advance(REFRESH_REQUEST_SPACING_MS);
+    expect(page.owner('Charlie')?.samples).toMatchObject([{ state: 'Wired', fault: false }]);
+    expect(page.refresh.scanning).toBe(true);
+    page.progress([], snapshot('Alpha', 'Bravo', 'Charlie', 'Peer'), 'complete', true);
+    page.refresh.started();
+    await advance(10_000);
+    expect(page.fetcher.mock.calls.map(([url]) => String(url))).toEqual([
+      `${origin}/nodes/Bravo/REST/remoteActions`, `${origin}/nodes/Charlie/REST/remoteEvents`,
+      `${origin}/nodes/Alpha/REST/remoteEvents`, `${origin}/nodes/Peer/REST/remote`
+    ]);
+  });
+
+  it.each(['local', 'remote'])('checks a new %s owner only after publication, alongside ongoing discovery', async source => {
+    const pending = deferred<Response>();
+    const base = `${source === 'local' ? origin : 'https://new.test'}/nodes/New/`;
+    const page = harness({ health: true, background: true, fetch: async input => {
+      switch (String(input)) {
+        case '/REST': return source === 'local' ? inventory('New', 'Slow') : inventory('Slow');
+        case `${origin}/REST/nodeURLs`: return Response.json(source === 'local' ? [] : [{ node: 'New', address: base }]);
+        case `${base}REST/remote`: return Response.json(bindings('Slow', 'Go'));
+        case `${origin}/nodes/Slow/REST/remote`: return pending.promise;
+        case `${base}REST/remoteActions`:
+          return Response.json({ Link: { name: 'Link', node: 'Slow', action: 'Go', bindingState: 'ResolutionFailure' } });
+        default: throw new Error('Unexpected request');
+      }
+    } });
+    page.start([read('Old', bindings('Old', 'Go'))]);
+    page.holdLayout();
+    page.refresh.refresh();
+    await advance(300);
+    expect(page.fetcher.mock.calls.map(([url]) => String(url)).sort()).toEqual([
+      '/REST', `${origin}/REST/nodeURLs`, `${origin}/nodes/Slow/REST/remote`, `${base}REST/remote`
+    ].sort());
+    page.releaseLayout();
+    await advance(300);
+    expect(page.refresh.scanning).toBe(true);
+    expect(page.owner('New')?.samples).toMatchObject([{ fault: true }]);
+    expect(page.fetcher.mock.lastCall?.[1]).toMatchObject({ credentials: source === 'local' ? 'same-origin' : 'omit' });
+    pending.resolve(Response.json(atRest));
+    await advance(5_000);
+    expect(page.refresh.scanning).toBe(false);
+    expect(page.fetcher).toHaveBeenCalledTimes(5);
+  });
+
+  it('cancels an early check on save and ignores its late failure report', async () => {
+    const result = deferred<Response>();
+    const page = harness({ health: true, background: true, fetch: async () => result.promise });
+    page.progress([read('Owner', bindings('Owner', 'Go'))]);
+    await advance(10);
+    const signal = page.fetcher.mock.calls[0]?.[1]?.signal;
+    expect(signal?.aborted).toBe(false);
+    page.save();
+    expect(signal?.aborted).toBe(true);
+    result.resolve(Response.json({ Link: { name: 'Link', node: 'Owner', action: 'Go', bindingState: 'ResolutionFailure' } }));
+    await advance(10_000);
+    expect(page.owner()).toMatchObject({ samples: [], eligible: 0 });
+    expect(page.fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows an unrelated manual read after handoff even when scan status is waiting for a physical lease', async () => {
+    const stuck = deferred<Response>();
+    const page = harness({ health: true, background: true, fetch: async url => {
+      if (String(url).endsWith('/First/REST/remoteActions')) return stuck.promise;
+      return Response.json(atRest);
+    } });
+    page.progress([read('First', bindings('Peer', 'Go')), read('Second', bindings('Peer', 'Go')), read('Peer')]);
+    // The first fetch ignores cancellation and still owns the physical
+    // background lane. The second check has started waiting for admission.
+    await advance(4_000);
+    expect(page.fetcher.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    page.progress([], snapshot('First', 'Second', 'Peer'), 'complete', true);
+    page.refresh.started();
+    page.refresh.refresh(key('Peer'));
+    await advance(3_000);
+    expect(page.fetcher.mock.calls.map(([url]) => String(url))).toEqual([
+      `${origin}/nodes/First/REST/remoteActions`, `${origin}/nodes/Peer/REST/remote`
+    ]);
+    stuck.resolve(Response.json({}));
+    await advance(100);
+    expect(page.fetcher.mock.lastCall?.[0]).toBe(`${origin}/nodes/Second/REST/remoteActions`);
+  });
+
+  it('keeps manual and save requests moving when the offscreen turn waits for a cancelled physical read', async () => {
+    const stuck = deferred<Response>();
+    const page = harness({ health: true, background: true, inView: candidate => candidate !== key('Offscreen'),
+      fetch: async url => String(url).endsWith('/Owner/REST/remoteActions') ? stuck.promise : Response.json(atRest) });
+    const results = ['Offscreen', 'First', 'Second', 'Third', 'Owner'].map(name => read(name, bindings('Peer', 'Go')));
+    page.progress([...results, read('Peer')]);
+    await advance(3 * REFRESH_REQUEST_SPACING_MS + 10);
+    expect(page.fetcher.mock.lastCall?.[0]).toBe(`${origin}/nodes/Owner/REST/remoteActions`);
+    page.save();
+    page.refresh.refresh(key('Peer'));
+    page.progress([], snapshot('Offscreen', 'First', 'Second', 'Third', 'Owner', 'Peer'), 'complete', true);
+    page.refresh.started();
+    // Fairness grants the next turn to Offscreen, but that job cannot get
+    // the physical background lane until the cancelled Owner fetch settles.
+    await advance(3 * REFRESH_REQUEST_SPACING_MS + 100);
+    expect(page.fetcher.mock.calls.slice(4).map(([url]) => String(url)).sort()).toEqual([
+      `${origin}/nodes/Owner/REST/remote`, `${origin}/nodes/Peer/REST/remote`
+    ]);
+    stuck.resolve(Response.json({}));
+    await advance(REFRESH_REQUEST_SPACING_MS + 100);
+    expect(page.fetcher.mock.lastCall?.[0]).toBe(`${origin}/nodes/Offscreen/REST/remoteActions`);
+  });
+
+  it('follows the current view for rolling health reads without re-reading fresh bindings', async () => {
+    let visible = key('Charlie');
+    const page = harness({ background: true, health: true, inView: candidate => candidate === visible,
+      fetch: async () => Response.json({ Link: { name: 'Link', node: 'Peer', action: 'Go', bindingState: 'Wired' } }) });
+    page.start([...['Alpha', 'Bravo', 'Charlie'].map(name => read(name, bindings('Peer', 'Go'))), read('Peer')]);
+    await advance(1);
+    visible = key('Bravo');
+    await advance(2 * REFRESH_REQUEST_SPACING_MS);
+    expect(page.fetcher.mock.calls.map(([url]) => String(url))).toEqual(
+      ['Charlie', 'Bravo', 'Alpha'].map(name => `${origin}/nodes/${name}/REST/remoteActions`));
+  });
+
   it.each([false, true])('converges across 71 owners and rotates shared retries (persistent inspector: %s)', async inspected => {
     const names = Array.from({ length: 71 }, (_, i) => `Trial${i}`);
     const rows = names.flatMap(node => ['a', 'b'].map(host => ({ node, address: `https://${host}.test/nodes/${node}/` })));
@@ -598,6 +1267,51 @@ describe('TopologyRefresh session', () => {
       if (step < 3) expect(lastKnownAt(card())).toBeUndefined();
     }
     expect(lastKnownAt(card())).toBeDefined();
+  });
+
+  it('notifies an indirectly invalidated Wired owner on targeted refresh while background checks are paused', async () => {
+    const peerKey = key('Peer');
+    const peerAddress = 'https://peer.test/nodes/Peer/';
+    const ownerRemote = `${origin}/nodes/Owner/REST/remote`;
+    let assigned = true;
+    const page = harness({ health: true, background: false, fetch: async url => {
+      switch (String(url)) {
+        case `${origin}/REST/nodeURLsForNode`: return Response.json([{ node: 'Peer', address: peerAddress }]);
+        case ownerRemote: return Response.json(assigned ? bindings('Peer', 'Play') : atRest);
+        case `${peerAddress}REST/remote`: return Response.json(bindings('Target', 'Start'));
+        case `${peerAddress}REST/remoteActions`: return Response.json({
+          Link: { name: 'Link', node: 'Target', action: 'Start', bindingState: 'Wired', bindingStateSeqNum: 1 }
+        });
+        default: throw new Error(`Unexpected request ${String(url)}`);
+      }
+    } });
+    const graph = buildLocalGraph({ locals: [{ name: 'Owner', readState: 'unread' }, { name: 'Target', readState: 'unread' }] });
+    page.applied.mockImplementation(batch => applyUnmountedRefresh(graph, batch));
+    page.start([], snapshot('Owner', 'Target'));
+    page.refresh.refresh(ownerKey);
+    await advance(REFRESH_REQUEST_SPACING_MS + 100);
+    page.refresh.refresh(peerKey);
+    await advance(2 * REFRESH_REQUEST_SPACING_MS + 100);
+    expect(page.owner('Peer')?.samples).toMatchObject([{ alias: 'Link', targetKey: key('Target'), endpoint: 'Start', state: 'Wired' }]);
+    const peerBinding = localGraphBindingId(peerKey, 'action', 'Link');
+    const peerWire = graph.connections.get(peerBinding);
+    expect(peerWire).toBeDefined();
+    expect(peerWire?.historical).not.toBe(true);
+    page.refresh.inspect(key('Target'), peerKey);
+    const peerUpdates = vi.fn();
+    page.refresh.subscribe(keys => { if (keys.has(peerKey)) peerUpdates(page.owner('Peer')?.samples); });
+
+    assigned = false;
+    page.fetcher.mockClear();
+    page.refresh.refresh(ownerKey);
+    await advance(REFRESH_REQUEST_SPACING_MS + 100);
+    expect(page.fetcher.mock.calls.map(([url]) => String(url))).toEqual([ownerRemote]);
+    expect(page.applied.mock.lastCall?.[0].results).toMatchObject([{ owner: { name: 'Owner' }, outcome: 'read' }]);
+    expect(graph.connections.has(localGraphBindingId(ownerKey, 'action', 'Link'))).toBe(false);
+    expect(graph.connections.get(peerBinding)).toBe(peerWire);
+    expect(page.summary.mock.lastCall?.[1].has(peerKey)).toBe(false);
+    expect(page.owner('Peer')).toMatchObject({ eligible: 0, samples: [] });
+    expect(peerUpdates).toHaveBeenCalledWith([]);
   });
 
   it('does not treat a host cooldown as a failed inventory or a new status observation', async () => {

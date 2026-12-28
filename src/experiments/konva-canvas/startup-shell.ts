@@ -1,4 +1,5 @@
 import type { PreviewDiscoveryOutcome, PreviewPaintSource, PreviewRelease } from './preview-coordinator';
+import type { RemoteEnrichmentCounts, RemoteInventoryProgress } from './remote-enrichment';
 import type { LayoutCommandResult, LayoutPolicy, LayoutProposal } from './layout-proposal';
 import { renderArrangePreview } from './arrange-preview';
 
@@ -19,6 +20,8 @@ export interface StartupShellCounts {
   noRoute?: number;
   coverage?: string;
   state?: 'discovering' | 'waiting' | 'running';
+  queue?: RemoteEnrichmentCounts;
+  inventory?: RemoteInventoryProgress;
 }
 
 export interface StartupShellSettlement {
@@ -71,6 +74,55 @@ export function previewWaitMs(mode: string, value: unknown): number {
   return 0;
 }
 
+// Pending includes nodes being read. The queue can grow as we discover peers;
+// neither the displayed card count nor the separate wiring checks are its total.
+function queueDisplay(activity: HTMLElement) {
+  const field = (name: string) => activity.querySelector<HTMLElement>(`[data-queue-${name}]`);
+  const badge = field('badge'), left = field('left'), summary = field('summary');
+  const results = field('results'), read = field('read'), partial = field('partial'), failed = field('failed');
+  const route = field('route'), map = field('map'), note = field('note');
+  const progress = activity.querySelector<HTMLProgressElement>('[data-queue-progress]');
+  const write = (element: HTMLElement | null, text: string) => {
+    if (!element) return;
+    if (element.textContent !== text) element.textContent = text;
+    if (element.hidden !== !text) element.hidden = !text;
+  };
+  return (counts: StartupShellCounts, historical: string) => {
+    const { queue, inventory, discovered, shown } = counts;
+    const pending = queue?.pending ?? counts.pending;
+    const total = queue?.total ?? 0;
+    const processed = total - (queue?.pending ?? 0);
+    const remaining = pending ? `${pending} pending` : 'Discovering…';
+    write(badge, remaining);
+    write(left, pending ? `${pending} left` : '');
+    if (progress) {
+      progress.hidden = !total || !pending;
+      if (total) { progress.max = total; progress.value = processed; }
+    }
+    const status = total ? `${processed} of ${total} ${total === 1 ? 'node' : 'nodes'} processed so far`
+      : pending ? 'Checking discovered nodes…' : 'Looking for nodes…';
+    write(summary, status);
+    if (results) results.hidden = !total;
+    if (queue && total) {
+      write(read, String(queue.read));
+      write(partial, String(queue.partial));
+      write(failed, String(queue.unsuccessful));
+      failed?.toggleAttribute('data-warning', queue.unsuccessful > 0);
+    }
+    const noRoute = queue?.noRoute ?? counts.noRoute;
+    const missingRoute = noRoute ? `${noRoute} without an advertised route` : '';
+    write(route, missingRoute);
+    const scene = historical ? `${discovered} discovered live · ${shown} shown` : `${discovered} discovered · ${shown} shown`;
+    write(map, scene);
+    const local = inventory?.local === 'unknown' ? 'Local inventory unavailable' : inventory?.local === 'limited' ? 'Local inventory limited' : '';
+    const http = inventory && inventory.state !== 'complete' ? `HTTP inventory ${inventory.state}` : '';
+    const notes = [historical, local, http].filter(Boolean).join(' · ');
+    write(note, notes);
+    const outcomes = queue && total ? `${queue.read} complete, ${queue.partial} partial, ${queue.unsuccessful} failed` : '';
+    return ['Discovery queue', remaining, status, outcomes, missingRoute, historical ? `${discovered} discovered live` : scene, notes].filter(Boolean).join('. ');
+  };
+}
+
 export function createTopologyStartupShell(root: Document | HTMLElement, win: Window, navigationStartedAt = Date.now(), waitMs = 0,
   options: { localMode?: boolean; standalone?: boolean; suspended?: boolean } = {}): TopologyStartupShell {
   const doc = root.ownerDocument ?? root;
@@ -79,6 +131,7 @@ export function createTopologyStartupShell(root: Document | HTMLElement, win: Wi
   const scrim = root.querySelector<HTMLElement>('[data-topology-scrim]');
   const status = root.querySelector<HTMLElement>('[data-topology-status]');
   const activity = root.querySelector<HTMLElement>('[data-topology-activity]');
+  const renderQueue = activity && queueDisplay(activity);
   const showNow = root.querySelector<HTMLButtonElement>('[data-topology-show-now]');
   const showAll = root.querySelector<HTMLButtonElement>('[data-topology-show-all]');
   const arrange = root.querySelector<HTMLButtonElement>('[data-topology-arrange]');
@@ -207,28 +260,42 @@ export function createTopologyStartupShell(root: Document | HTMLElement, win: Wi
     ].filter(Boolean).join(' · ');
     const detailedSummary = fixtureSummary?.textContent?.trim() ?? '';
     const detail = [historical, counts, detailedSummary].filter(Boolean).join(' · ');
-    activity.setAttribute('aria-label', `Discovery details. ${detail}`);
-    if (activityTooltip) activityTooltip.textContent = detail;
+    if (renderQueue) activity.setAttribute('aria-label', renderQueue(lastCounts, historical));
     if (countsText) countsText.textContent = detail;
     if (accessibleSummary) accessibleSummary.textContent = detail;
   };
   const showActivityTooltip = (visible: boolean) => {
-    if (!activityTooltip) return;
+    if (!activityTooltip || activityTooltip.hidden === !visible) return;
     activityTooltip.hidden = !visible;
     if (activity) activity.dataset.hover = String(visible);
   };
+  let dismissedHover = false;
+  doc.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && activityTooltip && !activityTooltip.hidden) {
+      dismissedHover = doc.activeElement !== activity;
+      showActivityTooltip(false);
+    }
+  }, listenerOptions);
+  const inside = (element: HTMLElement, event: PointerEvent, extendBelow = 0) => {
+    const rect = element.getBoundingClientRect();
+    return event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom + extendBelow;
+  };
   activity?.addEventListener('focus', () => { if (!suspended && !activity.hidden) showActivityTooltip(true); }, listenerOptions);
   activity?.addEventListener('blur', () => showActivityTooltip(false), listenerOptions);
-  (root as HTMLElement).addEventListener('pointermove', (event) => {
-    if (!activity || activity.hidden || suspended) return;
-    const inside = (element: HTMLElement, x: number, y: number) => {
-      const rect = element.getBoundingClientRect();
-      return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
-    };
-    showActivityTooltip(inside(activity, event.clientX, event.clientY) ||
-      Boolean(activityTooltip && !activityTooltip.hidden && inside(activityTooltip, event.clientX, event.clientY)));
+  (root as HTMLElement).addEventListener('pointermove', event => {
+    if (!activity || activity.hidden || suspended || event.pointerType === 'touch' || doc.activeElement === activity) return;
+    const overBadge = inside(activity, event);
+    if (!overBadge) dismissedHover = false;
+    if (!dismissedHover) showActivityTooltip(overBadge || Boolean(activityTooltip && !activityTooltip.hidden && inside(activityTooltip, event, 8)));
   }, listenerOptions);
-  if (root !== doc) (root as HTMLElement).addEventListener('pointerleave', () => showActivityTooltip(false), listenerOptions);
+  (root as HTMLElement).addEventListener('pointerdown', event => {
+    if (!activity || activity.hidden || suspended || event.pointerType !== 'touch') return;
+    showActivityTooltip(Boolean(activityTooltip?.hidden && inside(activity, event)));
+  }, { ...listenerOptions, capture: true });
+  (root as HTMLElement).addEventListener('pointerleave', event => {
+    dismissedHover = false;
+    if (event.pointerType !== 'touch' && doc.activeElement !== activity) showActivityTooltip(false);
+  }, listenerOptions);
   const summaryObserver = realMode && fixtureSummary
     ? new MutationObserver(() => { updateShortSummary(); updateActivity(); })
     : undefined;

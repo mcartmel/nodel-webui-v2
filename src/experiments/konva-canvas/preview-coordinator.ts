@@ -10,7 +10,7 @@ import { ownerFromName, type RemoteEnrichmentOwner } from './enrichment-transpor
 import { addressSession } from './address-session';
 import type { RememberedLayout } from './remembered-map-model';
 import type { SessionCardPosition } from './session-layout';
-import { RememberedScanEvidence, startRememberedScanStream } from './remembered-map-evidence';
+import { RememberedScanEvidence, RememberedStartupRemoval, startRememberedScanStream } from './remembered-map-evidence';
 
 type LiveRelease = 'show-now' | 'deadline' | 'priority-settled' | 'local-connected';
 export type PreviewRelease = LiveRelease | 'cache-ready';
@@ -27,12 +27,13 @@ interface ReleaseLatch<Reason extends PreviewRelease = LiveRelease> {
 type Batch = RemoteEnrichmentBatch<LocalGraph>;
 type SchedulerOptions = Parameters<typeof startRemoteEnrichment<LocalGraph>>[0];
 export type PreviewScanStatus = Pick<Batch, 'inventory' | 'counts' | 'paused' | 'preview' | 'finish'>;
+interface PreviewPatchOptions { isCurrent(): boolean; applied?(): void }
 
 export interface PreviewRenderer {
   /** Use the actual initial placement/framing constraints; do not lay out speculative scenes. */
   connected(graph: LocalGraph): boolean;
   mount(graph: LocalGraph, drawn: () => void): boolean;
-  patch(batch: Batch, options?: { isCurrent(): boolean }): void;
+  patch(batch: Batch, options?: PreviewPatchOptions): void;
   setRefreshMount?(mount: PreviewRefreshMount): void;
 }
 
@@ -51,7 +52,7 @@ export interface PreviewCache {
 /** An empty startup keeps its original handoff alive for the first usable refresh. */
 export type PreviewRefreshMount = (install: (drawn: () => void, cache?: PreviewCache) => boolean) => boolean;
 
-interface PreviewOptions extends Pick<SchedulerOptions, 'limiter' | 'timing' | 'measure' | 'readLocalInventory' | 'addresses'> {
+interface PreviewOptions extends Pick<SchedulerOptions, 'limiter' | 'timing' | 'measure' | 'readLocalInventory' | 'addresses' | 'priority'> {
   /** Reader capabilities and the one-shot bulk POST belong to exactly one pass. */
   createReaders?(this: void): NonNullable<SchedulerOptions['readers']>;
 }
@@ -61,6 +62,8 @@ interface RememberedPreviewOptions extends PreviewOptions {
   readCache(this: void, signal: AbortSignal): Promise<PreviewCache | undefined>;
   /** Capture owner evidence before the initial live handoff can consume it. */
   accepted?(this: void, graph: LocalGraph, batch: Batch): void;
+  /** Startup-only permission needs membership and a fence behind deferred scene application. */
+  startupRemoval?: { active(this: void): boolean; afterLayout(this: void, apply: () => void): void; invalidated?: AbortSignal };
 }
 
 /** Opt-in display adapter. The legacy renderer stays live-only until integrated. */
@@ -77,10 +80,12 @@ export interface RememberedPreviewRenderer extends Pick<PreviewRenderer, 'connec
     readonly pendingCards?: ReadonlyMap<string, SessionCardPosition> }): void;
   /** Synchronously apply each subsequent batch to the handed-off live graph and update the scene.
    * Scheduler freeze can flush one final accepted batch; the view is responsible for pausing draws. */
-  patch(batch: Batch, options?: { isCurrent(): boolean }): void;
+  patch(batch: Batch, options?: PreviewPatchOptions): void;
 }
 
 export interface PreviewCallbacks {
+  /** The session's renderer acknowledges a deferred replacement's final patch. */
+  awaitStartupReplacement?: boolean;
   /** Make local save invalidation possible before the first progress frame. */
   startupLocals?(snapshot: LocalSnapshot): void;
   /** Reject a startup owner result superseded by a local save, without rejecting inventory membership. */
@@ -166,21 +171,70 @@ export function startLocalPreview(latch: ReleaseLatch, callbacks: PreviewCallbac
 
 /** The opt-in entry requires a latch that accepts an honest cache-ready release reason. */
 export function startRememberedLocalPreview(latch: ReleaseLatch<PreviewRelease>, callbacks: RememberedPreviewCallbacks,
-  { readCache, accepted, ...options }: RememberedPreviewOptions) {
+   { readCache, accepted, startupRemoval: publication, ...options }: RememberedPreviewOptions) {
   let scan = new RememberedScanEvidence();
   let next = startRememberedScanStream();
+  const invalidated = publication?.invalidated;
+  const stale = () => invalidated?.aborted ?? false;
+  // Fuse the document's save revocation with the scan epoch, including for an
+  // already-issued review or in-flight write. Neither signal controls reads.
+  function guardStartupWrite<T extends { readonly signal?: AbortSignal; check(): boolean }>(guard: T): T {
+    if (!invalidated || !guard.signal || guard.signal.aborted) return guard;
+    const signal = AbortSignal.any([guard.signal, invalidated]);
+    return { ...guard, signal, check: () => !signal.aborted && guard.check() };
+  }
+  // Consumers retain this handle across a transport restart, never the old permits.
+  const reader: Pick<RememberedScanEvidence, 'eligibility' | 'permit' | 'invalidate' | 'hasAbsenceProof'> = {
+    eligibility: key => {
+      const eligibility = scan.eligibility(key);
+      return eligibility === 'eligible' && stale() ? 'incomplete' : eligibility;
+    },
+    permit(key) {
+      if (stale()) return;
+      const permit = scan.permit(key);
+      return permit && guardStartupWrite(permit);
+    },
+    invalidate: () => scan.invalidate(),
+    get hasAbsenceProof() { return !stale() && scan.hasAbsenceProof; }
+  };
+  const startupRemoval = publication && new RememberedStartupRemoval(reader, publication.active);
   const run = coordinatePreview<RememberedPreviewRenderer>(latch, callbacks, options, { readCache, releaseCache: () => latch.release('cache-ready'),
-    accepted: (graph, batch) => { scan.update(graph, batch, next()); accepted?.(graph, batch); }, suspend: (paused) => scan.setSuspended(paused),
+    accepted(graph, batch) {
+      const cursor = next();
+      if (startupRemoval && batch.finish === 'complete' && !batch.paused) {
+        startupRemoval.accept(batch, () => scan.update(graph, batch, cursor));
+      } else {
+        startupRemoval?.accept(batch);
+        scan.update(graph, batch, cursor);
+      }
+      accepted?.(graph, batch);
+    },
+    suspend(paused) {
+      scan.setSuspended(paused);
+      startupRemoval?.setSuspended(paused);
+    },
     restart() {
       scan.invalidate();
       scan = new RememberedScanEvidence();
       next = startRememberedScanStream();
-    } });
-  // Consumers retain this handle across a transport restart, never the old permits.
-  const reader: Pick<RememberedScanEvidence, 'eligibility' | 'permit' | 'invalidate'> = {
-    eligibility: key => scan.eligibility(key), permit: key => scan.permit(key), invalidate: () => scan.invalidate()
-  };
-  return Object.assign(run, { scan: reader });
+    },
+    ...(startupRemoval && publication ? { removal: { evidence: startupRemoval, afterLayout: publication.afterLayout } } : {})
+  });
+  const startupScan = startupRemoval && publication ? {
+    eligibility: (key: string) => reader.eligibility(key),
+    permit: (key: string) => reader.permit(key),
+    stale,
+    protected: (key: string) => startupRemoval.protected(key),
+    decision: (key: string) => stale() ? 'waiting' as const : startupRemoval.decision(key),
+    guard: () => guardStartupWrite(startupRemoval.guard()),
+    subscribe(listener: () => void) {
+      const stop = startupRemoval.subscribe(() => { if (!stale()) listener(); });
+      const changed = () => { if (publication.active()) listener(); };
+      invalidated?.addEventListener('abort', changed, { once: true, signal: run.signal });
+      return () => { stop(); invalidated?.removeEventListener('abort', changed); };
+    }
+  } : undefined;
+  return Object.assign(run, { scan: reader, startupRemoval: startupScan });
 }
 
 /** Keep exactly one live-only accepted model. Its synchronous writer transfers from
@@ -189,8 +243,10 @@ export function startRememberedLocalPreview(latch: ReleaseLatch<PreviewRelease>,
 function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRenderer>(latch: ReleaseLatch,
   callbacks: RememberedPreviewCallbacks, schedulerOptions: PreviewOptions,
   rememberedStartup?: Pick<RememberedPreviewOptions, 'readCache'> & { releaseCache(): void;
-    accepted(graph: LocalGraph, batch: Batch): void; suspend(paused: boolean): void; restart(): void }) {
+    accepted(graph: LocalGraph, batch: Batch): void; suspend(paused: boolean): void; restart(): void;
+    removal?: { evidence: RememberedStartupRemoval; afterLayout(apply: () => void): void } }) {
   const controller = new AbortController();
+  const removal = rememberedStartup?.removal;
   let graph = buildLocalGraph({ locals: [] });
   let renderer: PreviewRenderer | RememberedPreviewRenderer | undefined;
   let mounted: PreviewPaintSource | undefined;
@@ -201,6 +257,7 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
   let settled = false;
   let frozen = false;
   let last: PreviewScanStatus | undefined;
+  let pendingTerminalApply: Batch | undefined;
   let cache: PreviewCache | undefined;
   let cacheFailed = false;
   const limiter = schedulerOptions.limiter ?? (schedulerOptions.timing && createEnrichmentLimiter(schedulerOptions.timing));
@@ -218,8 +275,12 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
   function settle() {
     // Never announce an empty canvas while usable history is mounting or waiting for a renderer.
     // A pending read alone is not usable history and must not delay terminal live-only states.
-    if (controller.signal.aborted || frozen || settled || !last?.finish || mounting ||
+    if (controller.signal.aborted || frozen || pendingTerminalApply || !last?.finish || mounting ||
       (!painted && (mounted || graph.nodes.size || cache?.observations?.cards.length))) return;
+    if (renderer) removal?.evidence.publish(apply => removal.afterLayout(() => {
+      try { apply(); } catch { fail(); }
+    }));
+    if (settled) return;
     settled = true;
     const { inventory: { local, state }, counts } = last;
     const noLiveNodes = graph.nodes.size === 0;
@@ -362,14 +423,23 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
             inventory: batch.inventory, counts: batch.counts, paused: batch.paused,
             ...(batch.preview ? { preview: batch.preview } : {}), ...(batch.finish ? { finish: batch.finish } : {})
           };
+          let progressDelivered = false;
           if (liveOwnedByRenderer && (replace || batch[addressSession])) {
             const patch = { ...batch, ...(replace ? { refresh: true } : {}) };
+            const waitForApplied = replace && batch.finish && (callbacks.awaitStartupReplacement || removal);
+            if (waitForApplied) pendingTerminalApply = batch;
             renderer!.patch(patch, { isCurrent: () => {
               if (controller.signal.aborted || restart || pass !== run) return false;
               const addresses = batch[addressSession];
               if (addresses) patch.results = batch.results.filter(result => addresses.accepts(result));
               return true;
-            } });
+            }, ...(waitForApplied ? { applied() {
+              if (pendingTerminalApply !== batch || controller.signal.aborted || restart || pass !== run) return;
+              pendingTerminalApply = undefined;
+              // Do not report settlement ahead of the synchronous progress
+              // callback that supplies this inventory to TopologyRefresh.
+              if (progressDelivered) try { settle(); } catch { fail(); }
+            } } : {}) });
           } else if (liveOwnedByRenderer) renderer!.patch(batch);
           else {
             if (batch.localSnapshot) mergePreviewLocalInventory(graph, batch.localSnapshot);
@@ -380,6 +450,7 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
           evaluate();
           present();
           if (!controller.signal.aborted) callbacks.progress(graph, batch);
+          progressDelivered = true;
           settle();
         } catch { fail(); }
       }
@@ -422,6 +493,7 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
     controller.abort();
     if (!outstanding) resolveIdle();
     rememberedStartup?.suspend(true);
+    removal?.evidence.invalidate();
     unsubscribe();
     cache = undefined;
   }
@@ -444,14 +516,18 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
       frozen = true;
       rememberedStartup?.suspend(true);
       // Cancellation revokes even a completed scan's live navigation view.
-      // Only an unfinished scan needs another pass; visibility alone never does.
-      restart = !last?.finish;
+      // Only an unfinished or not-yet-applied scan needs another pass;
+      // visibility alone never does.
+      restart = !last?.finish || !!pendingTerminalApply || !!removal?.evidence.awaitingPublication;
+      removal?.evidence.invalidate();
       run.cancel();
       if (restart) {
+        settled = false;
         last = undefined;
+        pendingTerminalApply = undefined;
         rememberedStartup?.restart();
         if (!liveOwnedByRenderer) graph = buildLocalGraph({ locals: [] });
-      }
+      } else if (removal) rememberedStartup?.restart(); // Strict permits must not revive after a cancelled transport.
       return restart;
     },
     resume() {

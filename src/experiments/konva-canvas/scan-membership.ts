@@ -1,12 +1,13 @@
 import { ownerFromName, maxEnrichmentOwners, maxEnrichmentResponseBytes, validOwner, type RemoteEnrichmentOwner, type RemoteInventory } from './enrichment-transport';
-import { localGraphBindingId, localGraphExactAssignment, localGraphPortId, localNodeKey, type LocalGraph } from './local-graph';
+import { localGraphBindingId, localGraphDisputedTargets, localGraphExactAssignment, localGraphPortId, localNodeKey, type LocalGraph } from './local-graph';
 import type { LocalSnapshot } from './local-snapshot';
 import type { RemoteDiscovery, RemoteEnrichmentBatch, RemoteEnrichmentCounts, RemoteEnrichmentResult, RemoteInventoryProgress } from './remote-enrichment';
 import { isUsableNodeName } from '../../utils/node-name';
 
 type Owner = RemoteEnrichmentOwner;
+type Reference = Owner & { readonly protectionOnly?: true };
 type Result = RemoteEnrichmentResult<LocalGraph>;
-type Local = { readonly owner: Owner; readonly path?: string };
+type Local = { readonly owner: Owner; readonly path?: string; readonly sharedRead?: true };
 type Bucket = keyof Omit<RemoteEnrichmentCounts, 'total' | 'pending'>;
 
 const emptyInventory = (): RemoteInventoryProgress => ({
@@ -17,7 +18,7 @@ const emptyCounts = () => ({ read: 0, partial: 0, unsuccessful: 0, unreachable: 
 // evidence independently of the per-response and distinct-owner limits.
 const maxRetainedAssignments = 10 * maxEnrichmentOwners;
 const maxRetainedUnits = 4 * maxEnrichmentResponseBytes;
-const emptyRefs: ReadonlyMap<string, Owner> = new Map();
+const emptyRefs: ReadonlyMap<string, Reference> = new Map();
 const issueGraph: LocalGraph = { nodes: new Map(), ports: new Map(), connections: new Map(), conflicts: [], incompleteAssignments: 0, eligibleRemoteOwners: [] };
 
 function sameOwners<T extends Owner>(a: ReadonlyMap<string, T>, b: ReadonlyMap<string, T>): boolean {
@@ -31,7 +32,7 @@ function readReferences(result: Extract<Result, { outcome: 'read' | 'partial' }>
   const root = prepared.nodes.get(owner.id);
   let complete = result.outcome === 'read' && !prepared.incompleteAssignments && !prepared.conflicts.length &&
     !result.issues.includes('identity-conflict');
-  const references = new Map<string, Owner>();
+  const references = new Map<string, Reference>();
   if (root?.origin !== 'local' || root.id !== owner.id || root.key !== owner.key || localNodeKey(root.name) !== owner.key ||
     (root.bindingsRead !== 'read' && root.bindingsRead !== 'partial') || prepared.connections.size > maxEnrichmentOwners) {
     return { complete: false, references, limited: prepared.connections.size > maxEnrichmentOwners };
@@ -66,6 +67,13 @@ function readReferences(result: Extract<Result, { outcome: 'read' | 'partial' }>
     references.set(id, ownerFromName(candidate.name, candidate.key));
   }
   complete &&= root.bindingCounts?.set === references.size;
+  for (const target of localGraphDisputedTargets(prepared, owner.id)) {
+    if (!validOwner(target)) continue;
+    if (references.size >= maxEnrichmentOwners) return { complete: false, references, limited: true };
+    // Canonical target keys cannot collide with serialized binding IDs. Only
+    // an undisputed binding may put a target on the discovery worklist.
+    references.set(target.key, { ...target, protectionOnly: true });
+  }
   return { complete, references, limited: false };
 }
 
@@ -87,13 +95,29 @@ export class ScanMembership {
   #localMembers = new Map<string, string>();
   #locals = new Map<string, string>();
   #advertised = new Map<string, RemoteDiscovery>();
+  // Keep at most one inventory's worth of additional positive identities.
+  #unadmittedAdvertisements = new Set<string>();
+  #unadmittedUnits = 0;
+  // Unlike an incomplete read, losing an observed key makes even a negative
+  // membership lookup unsafe. Only a complete replacement can clear that loss.
+  #advertisementOverflow = false;
+  #localOverflow = false;
   #members = new Map<string, Owner>();
+  #removalMembers = new Set<string>();
   #memberLocals = new Set<string>();
-  #refs = new Map<string, ReadonlyMap<string, Owner>>();
+  #refs = new Map<string, ReadonlyMap<string, Reference>>();
   #referenceUnits = new Map<string, number>();
   #retainedUnits = 0;
   #retainedAssignments = 0;
   #limitedRefs = new Set<string>();
+  #completeReads = new Set<string>();
+  // A replacement must not inherit inspection authority. Keep only canonical
+  // keys, never the old ledger, paths, binding IDs, results or worklist.
+  #heldLocals = new Set<string>();
+  #heldRefs = new Map<string, ReadonlySet<string>>();
+  #heldOverflow = new Set<string>();
+  // Only for loss without an identifiable source to reread.
+  #untrackedReferences = false;
   #memberOmissions = 0;
   #status = new Map<string, readonly Bucket[]>();
   #counts = emptyCounts();
@@ -103,6 +127,60 @@ export class ScanMembership {
 
   constructor() { }
 
+  /** Reconcile once at publication, after all discovery deltas have arrived. */
+  inheritRemoval(previous: ScanMembership, withheld: ReadonlySet<string>): void {
+    previous.#syncMembers();
+    this.#syncMembers();
+    if (this.#inventory.local !== 'known') {
+      this.#localOverflow ||= previous.#localOverflow;
+      let units = 0;
+      for (const key of [...previous.#localRoots.keys(), ...previous.#heldLocals]) {
+        if (this.#localRoots.has(key) || this.#heldLocals.has(key)) continue;
+        units += key.length;
+        if (this.#heldLocals.size >= maxEnrichmentOwners || units > maxEnrichmentResponseBytes) {
+          this.#localOverflow = true;
+          break;
+        }
+        this.#heldLocals.add(key);
+      }
+    }
+    if (this.#inventory.state !== 'complete' || this.#inventory.discardedRows || this.#inventory.omittedAdmissions) {
+      this.#advertisementOverflow ||= previous.#advertisementOverflow;
+      for (const key of [...previous.#advertised.keys(), ...previous.#unadmittedAdvertisements]) {
+        if (!this.#advertised.has(key)) this.#protectAdvertisement(key);
+      }
+    }
+    // Follow old positives only from still possible roots. A complete read
+    // cuts the old branch, even when a different owner failed this pass.
+    const reachable = new Set(this.#removalMembers);
+    for (const key of this.#heldLocals) reachable.add(key);
+    for (const key of this.#unadmittedAdvertisements) reachable.add(key);
+    let units = 0;
+    let assignments = 0;
+    for (const key of reachable) {
+      if (this.#completeReads.has(key) && !withheld.has(key) && !this.#heldLocals.has(key)) continue;
+      if (previous.#heldOverflow.has(key) || previous.#limitedRefs.has(key)) this.#heldOverflow.add(key);
+      const held = previous.#heldRefs.get(key);
+      const refs = previous.#refs.get(key);
+      if (!held && !refs) continue;
+      const targets = new Set(held);
+      for (const target of refs?.values() ?? []) targets.add(target.key);
+      let cost = key.length;
+      for (const target of targets) cost += target.length;
+      if (targets.size > maxEnrichmentOwners || assignments + targets.size > maxRetainedAssignments || units + cost > maxRetainedUnits) {
+        this.#heldOverflow.add(key);
+        continue;
+      }
+      units += cost;
+      assignments += targets.size;
+      this.#heldRefs.set(key, targets);
+      for (const target of targets) reachable.add(target);
+    }
+    this.#untrackedReferences ||= previous.#untrackedReferences && (this.#inventory.local !== 'known' ||
+      this.#inventory.state !== 'complete' || this.#memberOmissions > 0 || withheld.size > 0 || this.#completeReads.size !== this.#members.size);
+    this.#dirty = true;
+  }
+
   /** Startup publishes positive discovery and read deltas, not inventory snapshots. */
   accept(batch: RemoteEnrichmentBatch<LocalGraph>): void {
     this.#inventory = { ...batch.inventory };
@@ -111,38 +189,68 @@ export class ScanMembership {
     for (const discovery of batch.discoveries.slice(0, maxEnrichmentOwners)) {
       const { owner, lookupState, hostEvidence, addressLimited } = discovery;
       if (!validOwner(owner)) continue;
-      if (!this.#advertised.has(owner.key) && this.#advertised.size >= maxEnrichmentOwners) { omitted += 1; continue; }
+      if (!this.#advertised.has(owner.key) && this.#advertised.size >= maxEnrichmentOwners) {
+        this.#protectAdvertisement(owner.key);
+        omitted += 1;
+        continue;
+      }
       if (this.#advertised.get(owner.key)?.owner.name !== owner.name) this.#dirty = true;
       this.#advertised.set(owner.key, { owner: ownerFromName(owner.name, owner.key), lookupState,
         ...(addressLimited ? { addressLimited } : {}),
         ...(hostEvidence === undefined ? {} : { hostEvidence }) });
+      if (this.#unadmittedAdvertisements.delete(owner.key)) this.#unadmittedUnits -= owner.key.length;
+    }
+    for (const owner of batch.unadmittedAdvertisements?.slice(0, maxEnrichmentOwners) ?? []) {
+      if (validOwner(owner) && !this.#advertised.has(owner.key)) this.#protectAdvertisement(owner.key);
     }
     omitted += Math.max(0, batch.discoveries.length - maxEnrichmentOwners);
+    this.#advertisementOverflow ||= batch.discoveries.length > maxEnrichmentOwners ||
+      (batch.unadmittedAdvertisements?.length ?? 0) > maxEnrichmentOwners;
     if (omitted) this.#inventory = { ...this.#inventory, state: 'limited', reason: 'capacity', omittedAdmissions: this.#inventory.omittedAdmissions + omitted };
     this.observations(batch.results);
+  }
+
+  #protectAdvertisement(key: string): void {
+    if (this.#unadmittedAdvertisements.has(key)) return;
+    if (this.#unadmittedAdvertisements.size >= maxEnrichmentOwners || this.#unadmittedUnits + key.length > maxEnrichmentResponseBytes) {
+      this.#advertisementOverflow = true;
+      return;
+    }
+    this.#unadmittedAdvertisements.add(key);
+    this.#unadmittedUnits += key.length;
+    this.#dirty = true;
   }
 
   local(snapshot: LocalSnapshot): void {
     let limited = snapshot.inventory?.state !== 'complete' || Boolean(snapshot.inventory.discardedRows) || snapshot.owners.length > maxEnrichmentOwners;
     const next = new Map<string, Local>();
-    for (const { name, key: supplied, localPathName } of snapshot.owners.slice(0, maxEnrichmentOwners)) {
+    for (const row of snapshot.owners.slice(0, maxEnrichmentOwners)) {
+      const { name, key: supplied, localPathName } = row;
       const key = localNodeKey(name);
       if (key !== (supplied ? `simple:${supplied}` : `opaque:${name}`)) { limited = true; continue; }
       const previous = next.get(key);
       const owner = previous && previous.owner.name < name ? previous.owner : ownerFromName(name, key);
       const path = localPathName === name && isUsableNodeName(name) && validOwner(owner) &&
         owner.name === name && (!previous || previous.path === name) ? name : undefined;
-      next.set(key, { owner, ...(path === undefined ? {} : { path }) });
+      // Coalesced inventory spellings can have a single readable URL but no
+      // unique local path. Accept only the scheduler's matching positive read.
+      const sharedRead = !previous && localPathName === null && (row.status === 'read' || row.reason === 'unfinished');
+      next.set(key, { owner, ...(path === undefined ? {} : { path }), ...(sharedRead ? { sharedRead: true } : {}) });
     }
     if (limited) {
       // No changed route authority or negative membership evidence arises from
       // omitted rows. Remember the local claim, but do not publish its path.
       const extras = [...next.keys()].filter(key => !this.#localRoots.has(key));
+      this.#localOverflow ||= snapshot.owners.length > maxEnrichmentOwners || this.#localRoots.size + extras.length > maxEnrichmentOwners;
       for (const [key, { owner }] of this.#localRoots) {
         if (next.has(key)) continue;
         if (next.size >= maxEnrichmentOwners) next.delete(extras.pop()!);
         next.set(key, { owner });
       }
+    } else {
+      this.#localOverflow = false;
+      this.#dirty ||= this.#heldLocals.size > 0;
+      this.#heldLocals.clear();
     }
     for (const [key, { owner, path }] of this.#localRoots) {
       const incoming = next.get(key);
@@ -179,10 +287,21 @@ export class ScanMembership {
     if (reason) for (const [key, discovery] of incoming) {
       if (discovery.lookupState === 'no-route') incoming.set(key, { ...discovery, lookupState: 'invalid' });
     }
+    const previous = this.#unadmittedAdvertisements;
+    this.#unadmittedAdvertisements = new Set();
+    this.#unadmittedUnits = 0;
+    if (!reason) this.#advertisementOverflow = false;
+    else if (omittedAdmissions) this.#advertisementOverflow = true;
     if (reason) for (const [key, discovery] of incoming) {
       if (current.has(key) || current.size < maxEnrichmentOwners) current.set(key, discovery);
-      else omittedAdmissions += 1;
+      else { this.#protectAdvertisement(key); omittedAdmissions += 1; }
     }
+    // A limited reply cannot withdraw earlier positive evidence. Check even
+    // when full: duplicates fit, but a single lost key must latch overflow.
+    if (reason) for (const key of previous) {
+      if (!current.has(key)) this.#protectAdvertisement(key);
+    }
+    this.#dirty ||= previous.size !== this.#unadmittedAdvertisements.size;
     if (current.size !== this.#advertised.size) this.#dirty = true;
     else for (const [key, item] of current) if (item.owner.name !== this.#advertised.get(key)?.owner.name) { this.#dirty = true; break; }
     this.#advertised = current;
@@ -198,12 +317,14 @@ export class ScanMembership {
 
   observations(results: readonly Result[]): void {
     if (!results.length) return;
+    this.#untrackedReferences ||= results.length > maxEnrichmentOwners;
     this.#syncMembers();
     const remaining = new Map<string, Result>();
     for (const result of results.slice(0, maxEnrichmentOwners)) {
       const { owner } = result;
       const local = this.#localRoots.get(owner.key);
-      if (validOwner(owner) && (!local || local.path === owner.name) &&
+      const shared = local?.sharedRead && local.owner.name === owner.name && (result.outcome === 'read' || result.outcome === 'partial');
+      if (validOwner(owner) && (!local || local.path === owner.name || shared) &&
         (result.outcome === 'cutoff' || result.source === (local ? 'local' : 'remote'))) remaining.set(owner.key, result);
     }
     // A newly reachable child can already have settled in the same batch. Do
@@ -213,7 +334,33 @@ export class ScanMembership {
       remaining.delete(key);
       this.#observe(result);
     }
-    if (remaining.size) this.#syncMembers(remaining);
+    if (!remaining.size) return;
+    this.#syncMembers(remaining);
+    // A read can finish after inventory growth displaced its still-current
+    // owner. As with eviction of stored references, never lose its positives.
+    for (const [key, result] of remaining) {
+      if (this.#members.has(key) || !this.#removalMembers.has(key) ||
+        (!this.#memberOmissions && !this.#unadmittedAdvertisements.has(key))) continue;
+      if (result.outcome !== 'read' && result.outcome !== 'partial') continue;
+      const { references, limited } = readReferences(result);
+      if (limited || references.size) this.#heldOverflow.add(key);
+    }
+  }
+
+  /** An unsuccessful read cannot add or withdraw a current configured reference. */
+  referencedKeys(result: Result): ReadonlySet<string> | 'overflow' {
+    if (result.outcome !== 'read' && result.outcome !== 'partial') return new Set();
+    const { references, limited } = readReferences(result);
+    return limited ? 'overflow' : new Set(Array.from(references.values(), owner => owner.key));
+  }
+
+  changesReferences(result: Result): boolean {
+    if (result.outcome !== 'read' && result.outcome !== 'partial') return false;
+    const { references, complete, limited } = readReferences(result);
+    const { key } = result.owner;
+    const prior = this.#refs.get(key) ?? emptyRefs;
+    return limited || (complete && (prior.size !== references.size || this.#limitedRefs.has(key) || this.#heldOverflow.has(key) || this.#heldRefs.has(key))) ||
+      [...references].some(([id, owner]) => prior.get(id)?.key !== owner.key);
   }
 
   #observe(result: Result): void {
@@ -225,14 +372,18 @@ export class ScanMembership {
     }
     let issue: Result | undefined;
     let latest = buckets(result);
+    this.#completeReads.delete(key);
     if (outcome === 'read' || outcome === 'partial') {
       const { references, complete, limited } = readReferences(result);
       const previous = this.#refs.get(key);
-      const next = complete ? references : new Map(previous);
+      const shared = result.source === 'local' && this.#localRoots.get(key)?.sharedRead;
+      const replace = complete && !shared;
+      const next = replace ? references : new Map(previous);
       let overflow = limited;
-      if (!complete) for (const [id, target] of references) {
+      if (!replace) for (const [binding, target] of references) {
+        const id = shared ? target.key : binding;
         if (!next.has(id) && next.size >= maxEnrichmentOwners) { overflow = true; continue; }
-        next.set(id, target);
+        next.set(id, shared ? { ...target, protectionOnly: true } : target);
       }
       if (this.#retainedAssignments - (previous?.size ?? 0) + next.size > maxRetainedAssignments) overflow = true;
       if (!overflow && !sameOwners(previous ?? emptyRefs, next)) {
@@ -249,7 +400,17 @@ export class ScanMembership {
         }
       }
       if (overflow) this.#limitedRefs.add(key);
-      else if (complete) this.#limitedRefs.delete(key);
+      else if (replace) {
+        this.#completeReads.add(key);
+        this.#limitedRefs.delete(key);
+        // A remote read while local ownership is unresolved cannot disprove
+        // an earlier local assignment with the same canonical owner key.
+        if (result.source === 'local' || !this.#heldLocals.has(key)) {
+          this.#heldOverflow.delete(key);
+          if (this.#heldRefs.delete(key)) this.#dirty = true;
+        }
+      }
+      if (shared) return; // Not inspection authority, status or negative evidence.
       if (outcome === 'partial' || overflow || (!complete && !result.issues.includes('identity-conflict'))) {
         latest = ['partial'];
         issue = { ...result, outcome: 'partial', prepared: issueGraph };
@@ -289,6 +450,7 @@ export class ScanMembership {
       this.#dirty = true;
     }
     this.#limitedRefs.delete(key);
+    this.#completeReads.delete(key);
     this.#setStatus(key);
     if (this.#issues.delete(key)) this.#issueView = undefined;
   }
@@ -297,26 +459,47 @@ export class ScanMembership {
     if (!this.#dirty) return;
     const prior = this.#members;
     const next = new Map<string, Owner>();
+    const removalMembers = new Set<string>();
     let omissions = 0;
     const admit = (owner: Owner) => {
+      // Admission limits inspection, never protection of a known identity.
+      removalMembers.add(owner.key);
       if (next.has(owner.key)) return;
-      if (next.size >= maxEnrichmentOwners) omissions += 1;
-      else next.set(owner.key, owner);
+      if (next.size >= maxEnrichmentOwners) {
+        omissions += 1;
+        // Still reachable, but #forget below will discard its assignments.
+        if (this.#refs.has(owner.key) || this.#limitedRefs.has(owner.key)) this.#heldOverflow.add(owner.key);
+      } else next.set(owner.key, owner);
     };
     for (const key of prior.keys()) {
       if (this.#memberLocals.has(key) !== this.#localRoots.has(key)) this.#forget(key);
     }
     for (const { owner } of this.#localRoots.values()) admit(owner);
     for (const { owner } of this.#advertised.values()) admit(owner);
+    for (const key of this.#unadmittedAdvertisements) removalMembers.add(key);
     // Map iteration visits new insertions once. Starting with roots prevents
     // disconnected cycles (or stale saved cards) from keeping themselves alive.
     for (const key of next.keys()) {
       const result = remaining?.get(key);
       if (result) this.#observe(result);
-      for (const owner of this.#refs.get(key)?.values() ?? []) admit(owner);
+      for (const owner of this.#refs.get(key)?.values() ?? []) {
+        if (owner.protectionOnly) removalMembers.add(owner.key);
+        else admit(owner);
+      }
     }
     for (const key of prior.keys()) if (!next.has(key)) this.#forget(key);
+    for (const key of this.#heldLocals) removalMembers.add(key);
+    if (this.#heldRefs.size) {
+      for (const key of removalMembers) {
+        for (const target of this.#heldRefs.get(key) ?? []) removalMembers.add(target);
+      }
+      for (const key of this.#heldRefs.keys()) if (!removalMembers.has(key)) this.#heldRefs.delete(key);
+    }
+    for (const key of this.#heldOverflow) if (!removalMembers.has(key)) this.#heldOverflow.delete(key);
     if (!sameOwners(prior, next)) this.#members = next;
+    if (this.#removalMembers.size !== removalMembers.size || [...removalMembers].some(key => !this.#removalMembers.has(key))) {
+      this.#removalMembers = removalMembers;
+    }
     this.#memberLocals = new Set(this.#localRoots.keys());
     this.#memberOmissions = omissions;
     this.#dirty = false;
@@ -328,13 +511,22 @@ export class ScanMembership {
     this.#localMembers = new Map();
     this.#locals = new Map();
     this.#advertised = new Map();
+    this.#unadmittedAdvertisements.clear();
+    this.#unadmittedUnits = 0;
+    this.#advertisementOverflow = this.#localOverflow = false;
     this.#members = new Map();
+    this.#removalMembers = new Set();
     this.#memberLocals.clear();
     this.#refs.clear();
     this.#referenceUnits.clear();
     this.#retainedUnits = 0;
     this.#retainedAssignments = 0;
     this.#limitedRefs.clear();
+    this.#completeReads.clear();
+    this.#heldLocals.clear();
+    this.#heldRefs.clear();
+    this.#heldOverflow.clear();
+    this.#untrackedReferences = false;
     this.#memberOmissions = 0;
     this.#status.clear();
     this.#counts = emptyCounts();
@@ -357,6 +549,13 @@ export class ScanMembership {
   /** Positive identities retained on incomplete checks, not a route or freshness guarantee. */
   get advertised(): ReadonlyMap<string, RemoteDiscovery> { return this.#advertised; }
   get members(): ReadonlyMap<string, Owner> { this.#syncMembers(); return this.#members; }
+  /** Snapshot of exact keys. A negative lookup is usable only without overflow. */
+  get removalMembers(): ReadonlySet<string> { this.#syncMembers(); return this.#removalMembers; }
+  get removalOverflow(): boolean {
+    this.#syncMembers();
+    return this.#advertisementOverflow || this.#localOverflow || this.#untrackedReferences || this.#heldOverflow.size > 0 || this.#limitedRefs.size > 0;
+  }
+  protectsRemoval(key: string): boolean { return this.removalOverflow || this.#removalMembers.has(key); }
   get counts(): RemoteEnrichmentCounts {
     this.#syncMembers();
     const total = this.#members.size;

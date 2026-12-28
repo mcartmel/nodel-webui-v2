@@ -12,7 +12,7 @@ const doubles = vi.hoisted(() => {
     backup: { snapshot: vi.fn(() => ({ layout: { cards: new Map() }, revision: 0, durable: false })), apply: async () => ({ status: 'obsolete' }) }
   };
   const canvas = {
-    bindDiagnostics: vi.fn(), inspectFault: vi.fn(),
+    bindDiagnostics: vi.fn(), inspectFault: vi.fn(), ownerInView: vi.fn(() => false),
     setNodeDestinations: vi.fn(),
     replayAfterLayout: vi.fn(() => false),
     mountSynthetic: vi.fn(() => true), createLocalRenderer: vi.fn(async () => localView), createRememberedLocalRenderer: vi.fn(),
@@ -236,7 +236,8 @@ describe('phase 5 topology lifecycle ownership', () => {
     page.hidden = true;
     await flushVisibility();
     release();
-    await flushVisibility();
+    // Let the real discovery imports finish while hidden before checking for fetches.
+    await vi.dynamicImportSettled();
     expect(fetcher).not.toHaveBeenCalled();
     page.hidden = false;
     await vi.waitFor(() => expect(calls).toHaveLength(2));

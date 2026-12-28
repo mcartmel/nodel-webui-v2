@@ -19,9 +19,11 @@ try {
     const errors = [], requests = [], ownerReads = [];
     let assignment = { node: 'Peer', action: 'On' };
     let membership = 'empty', remoteReads = 0;
+    const slowPeer = Promise.withResolvers();
+    let discovering = true;
     page.setDefaultTimeout(6000);
     page.on('pageerror', error => errors.push(error.message));
-    await context.route('**/*', route => {
+    await context.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url());
       if (url.origin === remoteOrigin && url.pathname === '/nodes/Owner/REST/remote' && request.method() === 'GET') {
         remoteReads++;
@@ -42,12 +44,14 @@ try {
       }
       if (url.pathname === '/REST/nodeURLsForNode') return route.fulfill({ json: advertisements });
       if (url.pathname === '/nodes/Owner/REST/remoteActions' && request.method() === 'GET') {
-        return route.fulfill({ json: assignment ? { Power: { name: 'Power', ...assignment, bindingState: 'Wired' } } : {} });
+        return route.fulfill({ json: assignment ? { Power: { name: 'Power', ...assignment,
+          bindingState: discovering ? 'ResolutionFailure' : 'Wired' } } : {} });
       }
       if (url.pathname === '/nodes/Owner/REST/remote') {
         ownerReads.push(assignment ? { ...assignment } : null);
         return route.fulfill({ json: { actions: assignment ? { Power: assignment } : {}, events: {} } });
       }
+      if (url.pathname === '/nodes/Peer/REST/remote') await slowPeer.promise;
       if (/^\/nodes\/(Peer|Next)\/REST\/remote$/.test(url.pathname)) return route.fulfill({ json: { actions: {}, events: {} } });
       errors.push(`Unexpected REST ${url.pathname}`);
       return route.abort();
@@ -90,6 +94,19 @@ try {
       await expect.poll(() => ownerReads.length).toBe(1);
       await expect.poll(async () => (await wireAliases()).includes('Power')).toBe(true);
       await expect(page.locator('[data-topology-scrim]')).toBeHidden();
+      // The target's configuration is still in flight. The owner alone can
+      // establish the fault, which must already be painted on the wire layer.
+      await page.waitForFunction(() => {
+        const canvas = window.Konva.stages[0].findOne('.wires').getNativeCanvasElement();
+        const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+        for (let i = 0; i < data.length; i += 4) {
+          if (data[i + 3] > 80 && data[i] > 150 && data[i + 1] < 100 && data[i + 2] < 100) return true;
+        }
+        return false;
+      });
+      await expect(refreshTopology).toBeDisabled();
+      discovering = false;
+      slowPeer.resolve();
       await expect(summary).toContainText('inventory coverage complete');
       // A progressive batch can draw Owner's wire before the full pass commits
       // the owner membership used by Refresh bindings. Restore the settled map.
@@ -155,10 +172,29 @@ try {
       await expect(background).not.toBeChecked();
       const countWithBackgroundDisabled = ownerReads.length;
       assignment = { node: 'Peer', action: 'On' };
+      // Zoom inside Peer so neither of the earlier alphabetical owners is in
+      // view. Record fetch starts in-page; concurrent requests can arrive at
+      // the Playwright router in a different order.
+      await page.evaluate(() => {
+        const stage = window.Konva.stages[0];
+        const peer = stage.find('.topology-card').find(group => group.find('Text').some(text => text.text() === 'Peer'));
+        const scale = 16;
+        stage.scale({ x: scale, y: scale });
+        stage.position({ x: stage.width() / 2 - (peer.x() + 90) * scale, y: stage.height() / 2 - (peer.y() + 40) * scale });
+        const fetch = window.fetch.bind(window);
+        window.bindingReads = [];
+        window.fetch = (url, init) => {
+          const path = new URL(url, location.href).pathname;
+          if (path.endsWith('/REST/remote')) window.bindingReads.push(path);
+          return fetch(url, init);
+        };
+      });
       await page.waitForTimeout(150);
       assert.equal(ownerReads.length, countWithBackgroundDisabled, 'disabled background checks do not start another owner read');
+      assert.deepEqual(await page.evaluate(() => window.bindingReads), [], 'zooming does not trigger additional reads');
       await fullRefresh();
       await expect.poll(() => ownerReads.length).toBe(countWithBackgroundDisabled + 1);
+      assert.equal(await page.evaluate(() => window.bindingReads[0]), '/nodes/Peer/REST/remote', 'visible card is checked first');
       await expect.poll(async () => (await wireAliases()).includes('Power')).toBe(true);
 
       // Authoritative omission withdraws local route authority but is not an
@@ -188,6 +224,6 @@ try {
       assert.ok(requests.every(value => value.startsWith('GET ') || value === 'POST /REST/nodeURLs'),
         `fixture used only mocked reads plus expected POST /REST/nodeURLs discovery: ${requests.join(', ')}`);
       process.stdout.write(`${remembered ? 'rememberedMap on' : 'rememberedMap off'}: empty-to-live resume, owner and topology refresh, stale-click guard, local departure/remote empty bindings, camera and background controls passed\n`);
-    } finally { await context.close(); }
+    } finally { slowPeer.resolve(); await context.close(); }
   }
 } finally { await browser?.close(); await server.close(); }

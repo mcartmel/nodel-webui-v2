@@ -168,8 +168,24 @@
           </div>
         </div>
         <div class="topology-activity" data-topology-activity role="img" tabindex="0" aria-label="Discovery in progress" hidden>
+          <span data-queue-badge class="text-xs font-semibold" aria-hidden="true" hidden></span>
           <span class="topology-activity-dot" aria-hidden="true"></span>
-          <span class="topology-activity-tooltip" data-topology-activity-tooltip aria-hidden="true" hidden></span>
+          <span class="topology-activity-tooltip grid gap-2 rounded-panel border border-nodel-border bg-nodel-surface p-3 text-xs text-nodel-fg shadow-lg" data-topology-activity-tooltip aria-hidden="true" hidden>
+            <span class="flex items-center justify-between gap-2">
+              <strong class="text-sm font-semibold">Discovery queue</strong>
+              <strong class="text-lg leading-tight" data-queue-left></strong>
+            </span>
+            <progress class="w-full" data-queue-progress hidden></progress>
+            <span class="text-nodel-muted" data-queue-summary></span>
+            <span class="grid grid-cols-3 divide-x divide-nodel-border border-y border-nodel-border py-2 text-center" data-queue-results hidden>
+              <span><strong class="block text-base" data-queue-read></strong>Complete</span>
+              <span><strong class="block text-base" data-queue-partial></strong>Partial</span>
+              <span><strong class="block text-base" data-queue-failed></strong>Failed</span>
+            </span>
+            <span data-queue-route hidden></span>
+            <span class="text-nodel-muted" data-queue-map></span>
+            <span class="text-nodel-muted" data-queue-note hidden></span>
+          </span>
           <span class="topology-activity-counts" data-topology-counts aria-hidden="true"></span>
         </div>
         <p class="canvas-failure" role="status" aria-live="polite" hidden>Canvas rendering is unavailable in this browser.</p>

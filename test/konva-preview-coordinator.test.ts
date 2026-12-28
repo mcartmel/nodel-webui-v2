@@ -86,9 +86,10 @@ const savedMap = {
   layout: { cards: new Map([[ownerFromName('History').key, { x: 14, y: 22, pinned: true }]]), camera: { cx: 9, cy: 7, scale: 1 } }
 } satisfies PreviewCache;
 
-function rememberedHarness({ budget = 1_500, shouldAttach = true, readCache, readers, acceptStartupOwner }: {
+function rememberedHarness({ budget = 1_500, shouldAttach = true, readCache, readers, acceptStartupOwner, startupRemoval }: {
   budget?: number; shouldAttach?: boolean; readCache?: (signal: AbortSignal) => Promise<PreviewCache | undefined>;
   readers?: RemoteEnrichmentReaders; acceptStartupOwner?: PreviewCallbacks['acceptStartupOwner'];
+  startupRemoval?: NonNullable<Parameters<typeof startRememberedLocalPreview>[2]['startupRemoval']>;
 } = {}) {
   const storage = deferred<PreviewCache | undefined>();
   const read = vi.fn(readCache ?? (() => storage.promise));
@@ -102,7 +103,7 @@ function rememberedHarness({ budget = 1_500, shouldAttach = true, readCache, rea
   };
   const accepted = vi.fn<PreviewCallbacks['progress']>();
   const run = startRememberedLocalPreview(latch, callbacks, { timing, limiter: createEnrichmentLimiter(timing), readCache: read, accepted,
-    ...(readers ? { createReaders: () => readers } : {}) });
+    ...(readers ? { createReaders: () => readers } : {}), ...(startupRemoval ? { startupRemoval } : {}) });
   let graph: LocalGraph | undefined;
   let onDraw: (() => void) | undefined;
   let refreshMount: PreviewRefreshMount | undefined;
@@ -122,11 +123,13 @@ function rememberedHarness({ budget = 1_500, shouldAttach = true, readCache, rea
       nodesAtHandoff = [...accepted.nodes.keys()]; wiresAtHandoff = accepted.connections.size;
     }),
     addHistory: vi.fn<RememberedPreviewRenderer['addHistory']>(() => { trace.push('add-history'); }),
-    patch: vi.fn<RememberedPreviewRenderer['patch']>((batch) => {
+    patch: vi.fn<RememberedPreviewRenderer['patch']>((batch, options) => {
+      if (options && !options.isCurrent()) return;
       trace.push('patch');
       if (batch.localSnapshot) mergePreviewLocalInventory(graph!, batch.localSnapshot);
       for (const discovery of batch.discoveries) applyRemoteDiscovery(graph!, discovery);
       for (const result of batch.results) applyRemoteEnrichmentResult(graph!, result);
+      options?.applied?.();
     })
   } satisfies RememberedPreviewRenderer;
   const attach = () => run.attach(renderer);
@@ -138,6 +141,201 @@ function rememberedHarness({ budget = 1_500, shouldAttach = true, readCache, rea
 
 beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] }));
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+describe('remembered startup-only removal', () => {
+  const startupRemoval = { active: () => true, afterLayout: (apply: () => void) => apply() };
+  const saved = ownerFromName('History').key;
+
+  it.each([
+    { local: localListing([]), remote: [], expected: 'confirmed' },
+    { local: localListing([]), remote: null, expected: 'unconfirmed' },
+    { local: null, remote: [], expected: 'unconfirmed' },
+    { local: null, remote: null, expected: 'outage' },
+    { local: localListing(['Root']), remote: [], bindings: {}, expected: 'unconfirmed' },
+    { local: localListing(['Root']), remote: [], bindings: { actions: {} }, expected: 'unconfirmed' }
+  ])('separates $expected removal permission from strict absence proof', async ({ local, remote, bindings, expected }) => {
+    const fetcher = vi.fn<typeof fetch>(async input => response(input === '/REST' ? local
+      : String(input).endsWith('/nodeURLs') ? remote : bindings));
+    vi.stubGlobal('fetch', fetcher);
+    const test = rememberedHarness({ startupRemoval, shouldAttach: false });
+    test.storage.resolve(savedMap);
+    const scan = test.run.startupRemoval!;
+    await advance(100);
+    expect(scan.decision(saved)).toBe('waiting');
+    expect(scan.guard().signal.aborted).toBe(true);
+    test.attach();
+    test.draw();
+    expect(scan.decision(saved)).toBe(expected);
+    expect(scan.guard().check()).toBe(expected !== 'outage');
+    expect(scan.permit(saved)?.check() ?? false).toBe(expected === 'confirmed');
+    const requests = fetcher.mock.calls.length;
+    await advance(180_000);
+    expect(fetcher).toHaveBeenCalledTimes(requests);
+    test.run.cancel();
+  });
+
+  it('protects local, advertised and route-less binding identities using accepted scan membership', async () => {
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async input => {
+      if (input === '/REST') return response(localListing(['Root']));
+      if (String(input).endsWith('/nodeURLs')) return response([{ node: 'Advertised' }]);
+      if (String(input).endsWith('/nodeURLsForNode')) return response([]);
+      return response({ ...emptyBindings, actions: { go: { node: 'Referenced', action: 'start' } } });
+    }));
+    const test = rememberedHarness({ startupRemoval });
+    test.storage.resolve(savedMap);
+    await advance(500);
+    test.draw();
+    const scan = test.run.startupRemoval!;
+    for (const name of ['Root', 'Advertised', 'Referenced']) {
+      const { key } = ownerFromName(name);
+      expect(scan.protected(key)).toBe(true);
+      expect(scan.decision(key)).toBe('current');
+    }
+    expect(scan.decision(saved)).toBe('unconfirmed');
+    test.run.cancel();
+  });
+
+  it('waits for layout publication and revokes guards on visibility changes and cancellation', async () => {
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async input => response(input === '/REST' ? localListing([]) : [])));
+    const queued: Array<() => void> = [];
+    let active = true;
+    const test = rememberedHarness({ startupRemoval: { active: () => active, afterLayout: apply => { queued.push(apply); } } });
+    test.storage.resolve(savedMap);
+    await advance(100);
+    test.draw();
+    const scan = test.run.startupRemoval!;
+    const notify = vi.fn();
+    const unsubscribe = scan.subscribe(notify);
+    expect(queued).toHaveLength(1);
+    expect(scan.decision(saved)).toBe('waiting');
+    active = false;
+    test.run.freeze();
+    queued.shift()!();
+    expect(scan.decision(saved)).toBe('waiting');
+    expect(notify).not.toHaveBeenCalled();
+    active = true;
+    test.run.resume();
+    queued.shift()!();
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(scan.decision(saved)).toBe('confirmed');
+    const guard = scan.guard();
+    expect(guard.check()).toBe(true);
+    test.run.freeze();
+    expect(guard.signal.aborted).toBe(true);
+    expect(scan.decision(saved)).toBe('waiting');
+    test.run.resume();
+    expect(guard.check()).toBe(false);
+    expect(scan.guard().check()).toBe(true);
+    const lastGuard = scan.guard();
+    unsubscribe();
+    test.run.cancel();
+    expect(lastGuard.signal.aborted).toBe(true);
+    expect(scan.decision(saved)).toBe('waiting');
+  });
+
+  it('revokes issued guards and strict permits on a binding save without starting new requests', async () => {
+    const fetcher = vi.fn<typeof fetch>(async input => response(input === '/REST' ? localListing([]) : []));
+    vi.stubGlobal('fetch', fetcher);
+    const changes = new AbortController();
+    const test = rememberedHarness({ startupRemoval: { ...startupRemoval, invalidated: changes.signal } });
+    test.storage.resolve(savedMap);
+    await advance(100);
+    test.draw();
+    const scan = test.run.startupRemoval!;
+    const changed = vi.fn();
+    scan.subscribe(changed);
+    const guard = scan.guard();
+    const permit = scan.permit(saved)!;
+    expect(guard.check()).toBe(true);
+    expect(permit.check()).toBe(true);
+
+    changes.abort();
+    expect(changed).toHaveBeenCalledOnce();
+    expect(guard.signal.aborted).toBe(true);
+    expect(guard.check()).toBe(false);
+    expect(permit.signal?.aborted).toBe(true);
+    expect(permit.check()).toBe(false);
+    test.run.freeze();
+    test.run.resume();
+    await advance(180_000);
+    expect(scan.stale()).toBe(true);
+    expect(scan.decision(saved)).toBe('waiting');
+    expect(scan.guard().signal.aborted).toBe(true);
+    expect(scan.permit(saved)).toBeUndefined();
+    expect(test.run.scan.hasAbsenceProof).toBe(false);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    test.run.cancel();
+  });
+
+  it.each(['before startup', 'before publication'] as const)('does not publish removal after a save %s', async when => {
+    const fetcher = vi.fn<typeof fetch>(async input => response(input === '/REST' ? localListing([]) : []));
+    vi.stubGlobal('fetch', fetcher);
+    const changes = new AbortController();
+    const queued: Array<() => void> = [];
+    if (when === 'before startup') changes.abort();
+    const test = rememberedHarness({ startupRemoval: { ...startupRemoval, invalidated: changes.signal,
+      afterLayout: apply => { queued.push(apply); } } });
+    test.storage.resolve(savedMap);
+    const scan = test.run.startupRemoval!;
+    const changed = vi.fn();
+    scan.subscribe(changed);
+    await advance(100);
+    test.draw();
+    expect(queued).toHaveLength(1);
+    if (when === 'before publication') {
+      expect(scan.stale()).toBe(false);
+      changes.abort();
+      expect(changed).toHaveBeenCalledOnce();
+    }
+    queued.shift()!();
+    expect(test.callbacks.settled).toHaveBeenCalledExactlyOnceWith(false, 'confirmed-empty');
+    expect(scan.stale()).toBe(true);
+    expect(scan.decision(saved)).toBe('waiting');
+    expect(scan.guard().check()).toBe(false);
+    expect(scan.permit(saved)).toBeUndefined();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    test.run.cancel();
+  });
+
+  it('discards a cancelled publication and waits for acknowledgement of the replacement patch', async () => {
+    const fetcher = vi.fn<typeof fetch>(async input => response(input === '/REST' ? localListing([]) : []));
+    vi.stubGlobal('fetch', fetcher);
+    const queued: Array<() => void> = [];
+    const test = rememberedHarness({ startupRemoval: { ...startupRemoval, afterLayout: apply => { queued.push(apply); } } });
+    test.storage.resolve(savedMap);
+    await advance(100);
+    test.draw();
+    const scan = test.run.startupRemoval!;
+    expect(queued).toHaveLength(1);
+    const stale = queued.shift()!;
+    expect(test.run.offline()).toBe(true);
+    expect(scan.decision(saved)).toBe('waiting');
+    let acknowledge: (() => void) | undefined;
+    test.renderer.patch.mockImplementation((batch, options) => {
+      if (batch.finish) acknowledge = options?.applied;
+    });
+    test.run.resume();
+    await advance(300);
+    expect(acknowledge).toBeTypeOf('function');
+    expect(queued).toHaveLength(0);
+    expect(scan.guard().check()).toBe(false);
+    acknowledge!();
+    stale();
+    expect(scan.decision(saved)).toBe('waiting');
+    queued.shift()!();
+    expect(scan.decision(saved)).toBe('confirmed');
+    const guard = scan.guard();
+    expect(test.run.offline()).toBe(false);
+    expect(test.run.offline()).toBe(false);
+    test.run.resume();
+    await advance(1_500);
+    expect(fetcher).toHaveBeenCalledTimes(4);
+    expect(guard.signal.aborted).toBe(true);
+    expect(scan.decision(saved)).toBe('waiting');
+    expect(scan.permit(saved)).toBeUndefined();
+    test.run.cancel();
+  });
+});
 
 describe('single-generation local preview', () => {
   it('owns a late refresh mount and publishes deferred cache into that same live stage', async () => {
@@ -460,6 +658,57 @@ describe('single-generation local preview', () => {
     expect(test.renderer.mountCached).toHaveBeenCalledTimes(1);
     expect(test.read).toHaveBeenCalledTimes(1);
     test.run.cancel();
+  });
+
+  it('samples the viewport at each scan dispatch without losing reserved turns or repeating reads', async () => {
+    const names = [...'ABCDEFGHIJKL'];
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async url => response(String(url) === '/REST' ? localListing(names)
+      : String(url).endsWith('/REST/nodeURLs') ? [] : emptyBindings)));
+    const reads: RemoteEnrichmentMeasurement[] = [];
+    let visible = new Set(['K', 'L']);
+    const run = startLocalPreview(makeLatch().latch, {
+      progress: vi.fn(), painted: vi.fn(), settled: vi.fn(), failed: vi.fn()
+    }, {
+      timing, priority: owner => visible.has(owner.name),
+      measure(event) { if (event.event === 'start' && event.operation === 'local-read') reads.push(event); }
+    });
+    // Inventory and two owner reads use the initial four tokens.
+    await advance(100);
+    expect(reads.map(row => row.ownerId)).toEqual([id('K'), id('L')]);
+    visible = new Set(['I', 'J']);
+    await advance(500);
+    expect(reads[2]).toMatchObject({ ownerId: id('I'), dispatch: 'viewport' });
+    expect(reads[3]).toMatchObject({ ownerId: id('A'), dispatch: 'reserved' });
+    visible = new Set(['H']);
+    await advance(3_000);
+    await run.idle;
+    expect(reads[4]?.ownerId).toBe(id('H'));
+    expect(reads.map(row => row.ownerId).sort()).toEqual(names.map(id).sort());
+    run.cancel();
+  });
+
+  it('does not promote a speculative exact lookup over local reads while bulk inventory is pending', async () => {
+    const bulk = deferred<Response>();
+    const fetcher = vi.fn<typeof fetch>(async input => {
+      const url = String(input);
+      if (url === '/REST') return response(localListing(['A', 'B', 'C']));
+      if (url.endsWith('/REST/nodeURLs')) return bulk.promise;
+      if (url.endsWith('/REST/nodeURLsForNode')) return response([]);
+      if (url.endsWith('/A/REST/remote')) return response({ actions: { Go: { node: 'Peer', action: 'Go' } }, events: {} });
+      return response(emptyBindings);
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const run = startLocalPreview(makeLatch().latch, {
+      progress: vi.fn(), painted: vi.fn(), settled: vi.fn(), failed: vi.fn()
+    }, { timing, priority: owner => owner.name === 'Peer' });
+    await advance(300);
+    bulk.resolve(response(listing(['Peer'])));
+    await advance(1_000);
+    await run.idle;
+    const urls = fetcher.mock.calls.map(([input]) => String(input));
+    expect(urls.some(url => url.endsWith('/REST/nodeURLsForNode'))).toBe(false);
+    expect(urls).toContain(`${origin}/nodes/Peer/REST/remote`);
+    run.cancel();
   });
 
   it('prioritizes configured event owners by shortest hop, caps the priority window at eight, and keeps normal work draining', async () => {

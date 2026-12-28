@@ -9,7 +9,7 @@ import { startRemoteEnrichment, type RemoteEnrichmentBatch } from './remote-enri
 /** One independent scan. The caller reconciles raw results into the mounted scene; this graph is only scan evidence. */
 export function startFullRefresh(win: Window, signal: AbortSignal,
   deliver: (graph: LocalGraph, batch: RemoteEnrichmentBatch<LocalGraph>, evidence: RememberedScanEvidence) => void,
-  addresses?: AddressSession) {
+  addresses?: AddressSession, inView?: (key: string) => boolean) {
   const graph = buildLocalGraph({ locals: [] });
   const evidence = new RememberedScanEvidence();
   const next = startRememberedScanStream();
@@ -27,6 +27,7 @@ export function startFullRefresh(win: Window, signal: AbortSignal,
 
   const run = startRemoteEnrichment({
     owners: [], readLocalInventory, limiter: getPageEnrichmentLimiter(win), signal: controller.signal,
+    priority: owner => inView?.(owner.key) ?? false,
     ...(addresses ? { addresses } : {}),
     prepare: (owner, bindings, follow) => preparePreviewOwnerInspection(owner, bindings, follow ? graph.nodes : undefined),
     apply(batch) {

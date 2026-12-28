@@ -170,10 +170,23 @@ body > .experiment-shell { height: 100dvh; }
 .topology-startup-bar { position: relative; display: block; width: min(220px, 100%); height: 4px; overflow: hidden; border-radius: 999px; background: rgb(var(--nodel-border)); }
 .topology-startup-bar::after { position: absolute; inset: 0 auto 0 0; width: 38%; border-radius: inherit; background: rgb(var(--nodel-accent)); content: ""; animation: topology-startup-progress 1.35s ease-in-out infinite; }
 @keyframes topology-startup-progress { from { transform: translateX(-110%); } to { transform: translateX(290%); } }
-.topology-activity { position: absolute; z-index: 3; right: 12px; bottom: 12px; display: grid; place-items: center; width: 20px; height: 20px; border: 1px solid rgb(var(--nodel-border)); border-radius: 50%; background: rgb(var(--nodel-surface)); box-shadow: 0 2px 8px rgb(0 0 0 / .12); pointer-events: none; }
+.topology-activity { position: absolute; z-index: 3; right: 12px; bottom: 12px; display: flex; align-items: center; gap: 7px; min-height: 20px; padding: 0 5px; border: 1px solid rgb(var(--nodel-border)); border-radius: 999px; background: rgb(var(--nodel-surface)); box-shadow: 0 2px 8px rgb(0 0 0 / .12); font-variant-numeric: tabular-nums; pointer-events: none; }
+.topology-activity:has([data-queue-badge]:not([hidden])) { padding: 4px 9px; }
 .topology-activity:focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 2px; }
 .topology-activity-dot { width: 8px; height: 8px; border-radius: 50%; background: rgb(var(--nodel-accent)); animation: topology-activity-pulse 1.4s ease-in-out infinite; pointer-events: none; }
-.topology-activity-tooltip { position: absolute; right: 0; bottom: calc(100% + 8px); width: max-content; max-width: min(320px, calc(100vw - 32px)); padding: 7px 9px; border: 1px solid rgb(var(--nodel-border)); border-radius: 7px; background: rgb(var(--nodel-surface)); color: rgb(var(--nodel-fg)); font-size: 11px; line-height: 1.4; box-shadow: 0 2px 8px rgb(0 0 0 / .12); pointer-events: none; }
+.topology-activity-tooltip { position: absolute; right: 0; bottom: calc(100% + 8px); width: min(17rem, 100cqw - 24px); pointer-events: none; }
+.topology-activity-tooltip progress { appearance: none; height: 6px; border: 0; border-radius: 999px; overflow: hidden; background: rgb(var(--nodel-border)); }
+.topology-activity-tooltip progress::-webkit-progress-bar { background: transparent; }
+.topology-activity-tooltip progress::-webkit-progress-value { background: rgb(var(--nodel-accent)); }
+.topology-activity-tooltip progress::-moz-progress-bar { background: rgb(var(--nodel-accent)); }
+.topology-activity-tooltip [data-queue-route], .topology-activity-tooltip [data-queue-failed][data-warning] { color: var(--nodel-topology-selection); }
+@media (max-height: 360px) {
+  .topology-activity-tooltip { gap: 4px; padding: 8px; }
+  .topology-activity-tooltip [data-queue-results] { padding-block: 3px; }
+}
+@media (forced-colors: active) {
+  .topology-activity-tooltip progress { appearance: auto; }
+}
 .topology-activity-tooltip[hidden] { display: none; }
 .topology-activity-counts { position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 @keyframes topology-activity-pulse { 50% { opacity: .35; } }

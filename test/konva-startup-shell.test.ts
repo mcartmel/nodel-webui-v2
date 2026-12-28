@@ -21,7 +21,7 @@ function shellFor(query = '?source=local', navigationStartedAt = 1_000, bootTime
     <p data-topology-layout-status></p>
     <p data-topology-layout-saving role="status" aria-live="polite"></p>
     <dialog data-topology-arrange-dialog><h2 id="topology-arrange-title">Arrange cards?</h2><form data-topology-arrange-form><div data-arrange-review><select data-arrange-review-policy><option value="automatic">Automatic</option><option value="balanced">Balanced</option></select></div><p data-topology-arrange-status></p><button type="submit" value="cancel" data-topology-arrange-cancel>Cancel</button><button type="submit" value="confirm" data-topology-arrange-confirm>Confirm</button><button type="submit" value="temporary" data-topology-arrange-temporary hidden>Apply without saving</button></form></dialog>
-    <div data-topology-activity role="img" tabindex="0" hidden><span class="topology-activity-dot"></span><span class="topology-activity-tooltip" data-topology-activity-tooltip hidden></span><span data-topology-counts></span></div>
+    <div data-topology-activity role="img" tabindex="0" hidden><span class="topology-activity-dot"></span><span data-queue-badge hidden></span><span class="topology-activity-tooltip" data-topology-activity-tooltip hidden><span data-queue-left></span><progress data-queue-progress hidden></progress><span data-queue-summary></span><span data-queue-results hidden><span data-queue-read></span><span data-queue-partial></span><span data-queue-failed></span></span><span data-queue-route hidden></span><span data-queue-map></span><span data-queue-note hidden></span></span><span data-topology-counts></span></div>
   `;
   const shell = createTopologyStartupShell(doc, window, navigationStartedAt, waitMs);
   const dialog = doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]')!;
@@ -130,21 +130,34 @@ describe('topology startup shell', () => {
     expect(doc.querySelector<HTMLElement>('[data-topology-scrim]')!.hidden).toBe(true);
   });
 
-  it('keeps a compact focusable indicator with hover tooltip and accessible detailed counts', () => {
-    const { doc, shell } = shellFor();
+  it('leads with the live queue, separate from card counts, on hover and keyboard focus', async () => {
+    const html = await readFile(resolve(process.cwd(), 'topology-canvas.html'), 'utf8');
+    const { doc, shell } = shellFor('?source=local', 1_000, 1_000, 0, new DOMParser().parseFromString(html, 'text/html').body.innerHTML);
     shell.release('deadline');
-    doc.querySelector<HTMLElement>('[data-fixture-summary]')!.textContent = '12 discovered · 5 shown · 4 inspected · 3 complete · 1 partial · 7 queued · 2 no-route · coverage limited · scheduler running';
-    shell.update({ discovered: 12, shown: 5, inspected: 4, pending: 7, unsuccessful: 1, noRoute: 2, coverage: 'HTTP advertisements only' });
+    const badge = doc.querySelector<HTMLElement>('[data-queue-badge]')!;
+    const bar = doc.querySelector<HTMLProgressElement>('[data-queue-progress]')!;
+    expect(badge.textContent).toBe('Discovering…');
+    expect(bar.hidden).toBe(true);
+    const queue = { total: 13, pending: 7, read: 3, partial: 1, unsuccessful: 2, noRoute: 2, unreachable: 0, unresolved: 0, invalid: 0, lookupFailed: 0 };
+    shell.update({ discovered: 12, shown: 5, inspected: 4, queue });
     const activity = doc.querySelector<HTMLElement>('[data-topology-activity]')!;
     expect(activity.hidden).toBe(false);
     expect(doc.querySelector('[data-topology-short-summary]')!.textContent).toBe('12 nodes');
     expect(activity.title).toBe('');
     expect(activity.getAttribute('aria-label')).toContain('2 without an advertised route');
     const tooltip = doc.querySelector<HTMLElement>('[data-topology-activity-tooltip]')!;
-    expect(tooltip.textContent).toContain('12 discovered · 5 shown · 4 inspected');
-    expect(tooltip.textContent).toContain('3 complete · 1 partial');
-    expect(doc.querySelector('[data-topology-accessible-summary]')!.textContent).toContain('3 complete · 1 partial');
-    expect(doc.querySelector('[data-inventory-scope]')!.textContent).toBe('HTTP advertisements only');
+    expect(badge.textContent).toBe('7 pending');
+    expect(tooltip.querySelector('[data-queue-left]')!.textContent).toBe('7 left');
+    expect(tooltip.querySelector('[data-queue-summary]')!.textContent).toBe('6 of 13 nodes processed so far');
+    expect(bar.hidden).toBe(false);
+    expect([bar.value, bar.max]).toEqual([6, 13]);
+    expect(tooltip.querySelector('[data-queue-read]')!.textContent).toBe('3');
+    expect(tooltip.querySelector('[data-queue-partial]')!.textContent).toBe('1');
+    expect(tooltip.querySelector('[data-queue-failed]')!.textContent).toBe('2');
+    expect(tooltip.textContent).toContain('12 discovered · 5 shown');
+    expect(tooltip.textContent).not.toContain('scheduler running');
+    expect(doc.querySelector('[data-topology-accessible-summary]')!.textContent).toContain('12 discovered');
+    expect(doc.querySelector('[data-inventory-scope]')!.textContent).toContain('HTTP advertisements only');
     vi.spyOn(activity, 'getBoundingClientRect').mockReturnValue({ left: 10, top: 10, right: 30, bottom: 30 } as DOMRect);
     doc.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 15, clientY: 15 }));
     expect(tooltip.hidden).toBe(false); // Hover over the compact indicator reveals the count tooltip.
@@ -153,6 +166,23 @@ describe('topology startup shell', () => {
     activity.focus();
     expect(doc.activeElement).toBe(activity);
     expect(tooltip.hidden).toBe(false);
+    shell.update({ discovered: 12, shown: 5, inspected: 6, queue: { ...queue, total: 16, pending: 8, read: 5 } });
+    expect(badge.textContent).toBe('8 pending');
+    expect([bar.value, bar.max]).toEqual([8, 16]);
+    doc.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    expect(tooltip.hidden).toBe(true);
+    activity.blur();
+    const diagram = doc.querySelector('#diagram')!;
+    diagram.addEventListener('pointerdown', event => event.stopPropagation(), { once: true });
+    for (const type of ['pointerdown', 'pointerleave']) {
+      const tap = new MouseEvent(type, { bubbles: true, clientX: 15, clientY: 15 });
+      Object.defineProperty(tap, 'pointerType', { value: 'touch' });
+      diagram.dispatchEvent(tap);
+    }
+    expect(tooltip.hidden).toBe(false);
+    shell.update({ discovered: 12, shown: 5, inspected: 11, queue: { ...queue, pending: 0, read: 10 } });
+    expect(badge.textContent).toBe('Discovering…');
+    expect(bar.hidden).toBe(true);
     shell.settled({ incomplete: true });
     expect(doc.querySelector('[data-topology-short-summary]')!.textContent).toBe('12 nodes');
     expect(activity.hidden).toBe(true);
