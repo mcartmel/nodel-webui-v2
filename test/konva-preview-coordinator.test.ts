@@ -669,6 +669,11 @@ describe('single-generation local preview', () => {
     expect(test.callbacks.settled).toHaveBeenCalledExactlyOnceWith(false);
     expect(test.mount).toHaveBeenCalledTimes(1);
     expect(test.graph()).toBe(graph);
+    expect(graph.nodes.has(id('Local'))).toBe(true); // Retained scene, not fresh scan membership.
+    const replacementScope = test.callbacks.progress.mock.lastCall![2];
+    expect(replacementScope?.members.has(ownerFromName('Local').key)).toBe(false);
+    expect(replacementScope?.localMembers).toEqual(new Map([[ownerFromName('New').key, 'New']]));
+    expect(replacementScope?.outcomes).toEqual(new Map([[ownerFromName('New').key, 'read'], [ownerFromName('Remote').key, 'read']]));
     expect(test.limiter.active).toBe(2);
     oldRead.resolve(response({ ...emptyBindings, actions: { stale: { node: 'Lost', action: 'start' } } }));
     await test.run.idle;

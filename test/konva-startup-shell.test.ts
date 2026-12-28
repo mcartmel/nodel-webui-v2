@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { createTopologyStartupShell, previewWaitMs } from '../src/experiments/konva-canvas/startup-shell';
+import { createDiscoveryPanel } from '../src/experiments/konva-canvas/discovery-panel';
 import type { LayoutCommandResult, LayoutProposal } from '../src/experiments/konva-canvas/layout-proposal';
 import { renderArrangePreview } from '../src/experiments/konva-canvas/arrange-preview';
 import { startRememberedLocalPreview, type PreviewCache } from '../src/experiments/konva-canvas/preview-coordinator';
@@ -158,7 +159,7 @@ describe('topology startup shell', () => {
     expect(activity.hidden).toBe(false);
     expect(doc.querySelector('[data-topology-short-summary]')!.textContent).toBe('12 nodes');
     expect(activity.title).toBe('');
-    expect(activity.getAttribute('aria-label')).toContain('2 without an advertised route');
+    expect(activity.getAttribute('aria-label')).not.toContain('without an advertised route');
     const tooltip = doc.querySelector<HTMLElement>('[data-topology-activity-tooltip]')!;
     expect(badge.textContent).toBe('7 pending');
     expect(tooltip.querySelector('[data-queue-left]')!.textContent).toBe('7 left');
@@ -168,7 +169,7 @@ describe('topology startup shell', () => {
     expect(tooltip.querySelector('[data-queue-read]')!.textContent).toBe('3');
     expect(tooltip.querySelector('[data-queue-partial]')!.textContent).toBe('1');
     expect(tooltip.querySelector('[data-queue-failed]')!.textContent).toBe('2');
-    expect(tooltip.textContent).toContain('12 discovered · 5 shown');
+    expect(tooltip.textContent).not.toContain('discovered · 5 shown');
     expect(tooltip.textContent).not.toContain('scheduler running');
     expect(doc.querySelector('[data-topology-accessible-summary]')!.textContent).toContain('3 complete · 1 partial');
     expect(doc.querySelector('[data-inventory-scope]')!.textContent).toContain('HTTP advertisements only');
@@ -207,6 +208,54 @@ describe('topology startup shell', () => {
     shell.settled({ incomplete: true });
     expect(doc.querySelector('[data-topology-short-summary]')!.textContent).toBe('12 nodes');
     expect(activity.hidden).toBe(true);
+  });
+
+  it('formats queue result figures and emits only one compact coverage warning', async () => {
+    const html = await readFile(resolve(process.cwd(), 'topology-canvas.html'), 'utf8');
+    const { doc, shell } = shellFor('?source=local', 1_000, 1_000, 0, new DOMParser().parseFromString(html, 'text/html').body.innerHTML);
+    shell.release('deadline');
+    shell.update({ discovered: 0, shown: 0, inspected: 0, queue: { total: 1_234, pending: 123, read: 1_000, partial: 100,
+      unsuccessful: 11, noRoute: 0, unreachable: 0, unresolved: 0, invalid: 0, lookupFailed: 0 },
+      inventory: { state: 'failed', local: 'unknown', coverage: 'HTTP advertisements only', rows: 0, discardedRows: 0, advertised: 0, omittedAdmissions: 0 } });
+    const tooltip = doc.querySelector<HTMLElement>('[data-topology-activity-tooltip]')!;
+    expect(tooltip.querySelector('[data-queue-summary]')?.textContent).toBe('1,111 of 1,234 nodes processed so far');
+    expect(tooltip.querySelector('[data-queue-read]')?.textContent).toBe('1,000');
+    expect(tooltip.querySelector('[data-queue-partial]')?.textContent).toBe('100');
+    expect(tooltip.querySelector('[data-queue-failed]')?.textContent).toBe('11');
+    expect(tooltip.querySelector('[data-queue-note]')?.textContent).toBe('HTTP inventory unavailable');
+    expect(tooltip.textContent).not.toContain('Local inventory unavailable');
+  });
+
+  it('hands accessible counts to their renderers without repeating scene figures', async () => {
+    const html = await readFile(resolve(process.cwd(), 'topology-canvas.html'), 'utf8');
+    const { doc, shell } = shellFor('?source=local', 1_000, 1_000, 0, new DOMParser().parseFromString(html, 'text/html').body.innerHTML);
+    const toggle = doc.querySelector('[data-discovery-toggle]')!;
+    const accessible = doc.querySelector('[data-topology-accessible-summary]')!;
+    const fixture = doc.querySelector('[data-fixture-summary]')!;
+    shell.update({ discovered: 3, shown: 0, inspected: 3 });
+    expect(toggle.getAttribute('aria-label')).toBe('Discovery details: 3 nodes');
+    expect(accessible.textContent).toBe('3 discovered · 0 shown · 3 inspected');
+
+    const panel = createDiscoveryPanel(doc.body, () => false);
+    const mountedLabel = toggle.getAttribute('aria-label');
+    expect(mountedLabel).not.toBe('Discovery details: 3 nodes');
+    shell.update({ discovered: 3, shown: 3, inspected: 3 });
+    fixture.textContent = '3 discovered · 3 shown · 3 inspected · scheduler settled';
+    await Promise.resolve(); // Deliver the shell's legacy-summary observer.
+    expect(accessible.textContent).toBe(fixture.textContent);
+    expect(toggle.getAttribute('aria-label')).toBe(mountedLabel);
+
+    panel.dispose();
+    shell.setDiscoverySummary({
+      scan: { admitted: 23, local: 2, read: 20, partial: 0, unreachable: 1, noRoute: 0, invalid: 0, unresolved: 0, lookupFailed: 0, pending: 2 },
+      health: { mode: 'available', eligible: 0, wired: 0, faults: 0, unconfirmed: 0 }, coverage: { checked: 0, lost: 0 }, issues: []
+    });
+    const acceptedLabel = toggle.getAttribute('aria-label');
+    fixture.textContent = '8 discovered · 8 shown';
+    shell.update({ discovered: 8, shown: 8, inspected: 8 });
+    await Promise.resolve();
+    expect(doc.querySelector('[data-topology-short-summary]')!.textContent).toBe('23 nodes');
+    expect(toggle.getAttribute('aria-label')).toBe(acceptedLabel);
   });
 
   it.each([
@@ -268,7 +317,8 @@ describe('topology startup shell', () => {
     expect(test.scrim.hidden).toBe(true);
     expect(test.summary.textContent).toBe('Checking saved nodes…');
     expect(test.liveRegion.textContent).toBe(test.summary.textContent);
-    expect(test.activity.getAttribute('aria-label')).toContain('0 discovered live');
+    expect(test.activity.getAttribute('aria-label')).toContain('Looking for nodes');
+    expect(document.querySelector('[data-topology-accessible-summary]')?.textContent).toContain('Checking saved nodes');
     expect(test.activity.getAttribute('aria-label')).not.toContain('0 shown');
 
     test.finishScan();

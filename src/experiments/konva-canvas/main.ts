@@ -5,7 +5,7 @@ import {
   CARD_HEADER_HEIGHT, FIXTURE_NODE_COUNTS, OVERFLOW_RAIL_HEIGHT, OVERFLOW_ROLE_HIT_HEIGHT, OVERFLOW_SOCKET_RADIUS, PORT_ROW_HEIGHT, cardHeight, createFixture, type curveArrow, hasRouteSocket, overflowSocketOffset, portRowCenter,
   portPoint, type Curve, type FixtureEdge, type FixtureNode, type FixtureNodeCount, type Point, type PortSide
 } from './fixture';
-import { buildLocalGraph, localNodeKey, type LocalGraph } from './local-graph';
+import { buildLocalGraph, type LocalGraph } from './local-graph';
 import { createHostImageCache } from './host-image-cache';
 import type { PreviewCallbacks, PreviewRefreshMount, PreviewRenderer, RememberedPreviewRenderer } from './preview-coordinator';
 import type { StagedLayoutResult, TopologyStartupShell } from './startup-shell';
@@ -38,7 +38,7 @@ import { AdaptiveLabelBands, adaptiveWireOpacity, approximateLabelBarWidth, card
 import { portLabelBounds, portLabelLayouts } from './port-label-layout';
 import { directCurves, type DirectStyle } from './direct-wires';
 import { inspectionPan } from './inspection-camera';
-import { type OwnerDiagnostics, type TopologyDiagnostics, type WiringSample } from './topology-diagnostics';
+import { assignmentDiagnosticKey, type OwnerDiagnostics, type TopologyDiagnostics, type WiringSample } from './topology-diagnostics';
 import { bindingRuntimeFault, hostPresentation, inspectionPresentation, mapKeyCopy, mapKeyGroups, presencePresentation, socketPresentation, wireColourRole, wireOpacity, wirePaintPattern, wirePresentationKey, wireStates, wireVisualKey, type MapKeySample } from './topology-presentation';
 import { mountMapKey, type MapKeyController } from './map-key-controller';
 
@@ -789,10 +789,6 @@ function setMarqueeInk(rect?: Rect): void {
     if (rect) shape.setAttrs({ x: rect.left, y: rect.top, width: rect.right - rect.left, height: rect.bottom - rect.top });
     shape.visible(!!rect);
   });
-}
-
-function assignmentDiagnosticKey({ kind, alias, targetKey, endpoint }: Pick<WiringSample, 'kind' | 'alias' | 'targetKey' | 'endpoint'>): string {
-  return JSON.stringify([kind, localNodeKey(alias), targetKey, localNodeKey(endpoint)]);
 }
 
 function indexDiagnosticSamples(samples: readonly WiringSample[]) {
@@ -5648,6 +5644,8 @@ function initialize(): boolean {
     if (!previewFrozen) observer.observe(stageHost);
     const onEscape = (event: KeyboardEvent) => {
       if (previewFrozen || pageDisposed || event.key !== 'Escape' || event.defaultPrevented || event.repeat || event.isComposing || root.querySelector('dialog[open]')) return;
+      // Discovery owns Escape from its controls (including dismissal of its hints).
+      if (event.target instanceof Element && event.target.closest('[data-discovery-panel]:not([hidden]), [data-discovery-toggle][aria-expanded="true"]')) return;
       if (cancelCanvasInput() || bindingChooser?.dismiss()) { event.preventDefault(); return; }
       if (document.activeElement === stageHost && canUseCanvasInput()) {
         event.preventDefault();

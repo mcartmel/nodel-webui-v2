@@ -2,6 +2,8 @@ import type { PreviewDiscoveryOutcome, PreviewPaintSource, PreviewRelease } from
 import type { RemoteEnrichmentCounts, RemoteInventoryProgress } from './remote-enrichment';
 import type { LayoutCommandResult, LayoutPolicy, LayoutProposal } from './layout-proposal';
 import { renderArrangePreview } from './arrange-preview';
+import { formatDiscoveryCount } from './discovery-count';
+import type { DiscoverySummary } from './discovery-summary';
 
 export type StartupShellAction = 'show-now' | 'preview-release' | 'show-all-discovered' | 'arrange-by-connections';
 export type PreviewReleaseReason = PreviewRelease;
@@ -43,6 +45,7 @@ export interface TopologyStartupShell {
   painted(generation?: number, source?: PreviewPaintSource): boolean;
   update(counts: StartupShellCounts): void;
   setAdmittedCount(count: number): void;
+  setDiscoverySummary(summary: DiscoverySummary): void;
   settled(result?: StartupShellSettlement): void;
   setControls(options: { showAll?: boolean; arrange?: boolean }): void;
   setArrangePreflight(callback: (signal: AbortSignal) => boolean | LayoutProposal | Promise<boolean | LayoutProposal>,
@@ -75,27 +78,29 @@ export function previewWaitMs(mode: string, value: unknown): number {
   return 0;
 }
 
+const renderedCountsPattern = /^([\d,]+) discovered · [\d,]+ shown(?: · |$)/;
+
 // Pending includes nodes being read. The queue can grow as we discover peers;
 // neither the displayed card count nor the separate wiring checks are its total.
 function queueDisplay(activity: HTMLElement) {
   const field = (name: string) => activity.querySelector<HTMLElement>(`[data-queue-${name}]`);
   const badge = field('badge'), left = field('left'), summary = field('summary');
   const results = field('results'), read = field('read'), partial = field('partial'), failed = field('failed');
-  const route = field('route'), map = field('map'), note = field('note');
+  const note = field('note');
   const progress = activity.querySelector<HTMLProgressElement>('[data-queue-progress]');
   const write = (element: HTMLElement | null, text: string) => {
     if (!element) return;
     if (element.textContent !== text) element.textContent = text;
     if (element.hidden !== !text) element.hidden = !text;
   };
-  return (counts: StartupShellCounts, historical: string) => {
-    const { queue, inventory, discovered, shown } = counts;
+  return (counts: StartupShellCounts, _historical: string) => {
+    const { queue, inventory } = counts;
     const pending = queue?.pending ?? counts.pending;
     const total = queue?.total ?? 0;
     const processed = total - (queue?.pending ?? 0);
-    const remaining = pending ? `${pending} pending` : 'Discovering…';
+    const remaining = pending ? `${formatDiscoveryCount(pending)} pending` : 'Discovering…';
     write(badge, remaining);
-    write(left, pending ? `${pending} left` : '');
+    write(left, pending ? `${formatDiscoveryCount(pending)} left` : '');
     if (progress) {
       progress.hidden = !total || !pending;
       if (total) {
@@ -103,27 +108,23 @@ function queueDisplay(activity: HTMLElement) {
         progress.value = processed;
       }
     }
-    const status = total ? `${processed} of ${total} ${total === 1 ? 'node' : 'nodes'} processed so far`
+    const status = total ? `${formatDiscoveryCount(processed)} of ${formatDiscoveryCount(total)} ${total === 1 ? 'node' : 'nodes'} processed so far`
       : pending ? 'Checking discovered nodes…' : 'Looking for nodes…';
     write(summary, status);
     if (results) results.hidden = !total;
     if (queue && total) {
-      write(read, String(queue.read));
-      write(partial, String(queue.partial));
-      write(failed, String(queue.unsuccessful));
+      write(read, formatDiscoveryCount(queue.read));
+      write(partial, formatDiscoveryCount(queue.partial));
+      write(failed, formatDiscoveryCount(queue.unsuccessful));
       failed?.toggleAttribute('data-warning', queue.unsuccessful > 0);
     }
-    const noRoute = queue?.noRoute ?? counts.noRoute;
-    const missingRoute = noRoute ? `${noRoute} without an advertised route` : '';
-    write(route, missingRoute);
-    const scene = historical ? `${discovered} discovered live · ${shown} shown` : `${discovered} discovered · ${shown} shown`;
-    write(map, scene);
-    const local = inventory?.local === 'unknown' ? 'Local inventory unavailable' : inventory?.local === 'limited' ? 'Local inventory limited' : '';
-    const http = inventory && inventory.state !== 'complete' ? `HTTP inventory ${inventory.state}` : '';
-    const notes = [historical, local, http].filter(Boolean).join(' · ');
-    write(note, notes);
-    const outcomes = queue && total ? `${queue.read} complete, ${queue.partial} partial, ${queue.unsuccessful} failed` : '';
-    return ['Discovery queue', remaining, status, outcomes, missingRoute, historical ? `${discovered} discovered live` : scene, notes].filter(Boolean).join('. ');
+    const coverageWarning = inventory?.state === 'failed' ? 'HTTP inventory unavailable'
+      : inventory?.state === 'limited' ? 'HTTP inventory incomplete'
+        : inventory?.local === 'unknown' ? 'Local inventory unavailable'
+          : inventory?.local === 'limited' ? 'Local inventory incomplete' : '';
+    write(note, coverageWarning);
+    const outcomes = queue && total ? `${formatDiscoveryCount(queue.read)} complete, ${formatDiscoveryCount(queue.partial)} partial, ${formatDiscoveryCount(queue.unsuccessful)} failed` : '';
+    return ['Discovery queue', remaining, status, outcomes, coverageWarning].filter(Boolean).join('. ');
   };
 }
 
@@ -155,6 +156,7 @@ export function createTopologyStartupShell(root: Document | HTMLElement, win: Wi
   const defaultTitle = arrangeTitle?.textContent ?? '';
   const fixtureSummary = root.querySelector<HTMLElement>('[data-fixture-summary]');
   const shortSummary = root.querySelector<HTMLElement>('[data-topology-short-summary]');
+  const discoveryToggle = root.querySelector<HTMLButtonElement>('[data-discovery-toggle]');
   const accessibleSummary = root.querySelector<HTMLElement>('[data-topology-accessible-summary]');
   const mapStatus = root.querySelector<HTMLElement>('[data-topology-map-status]');
   const countsText = root.querySelector<HTMLElement>('[data-topology-counts]');
@@ -175,6 +177,7 @@ export function createTopologyStartupShell(root: Document | HTMLElement, win: Wi
   let deadlineTimer: number | undefined;
   let lastCounts: StartupShellCounts = { discovered: 0, shown: 0, inspected: 0, state: 'discovering' };
   let admittedCount: number | undefined;
+  let hasDiscoverySummary = false;
   let showRequested = standalone && Boolean(win.__topologyShowNowRequested);
   let suspended = options.suspended === true;
   let arrangePreflight: Parameters<TopologyStartupShell['setArrangePreflight']>[0] | undefined;
@@ -240,21 +243,38 @@ export function createTopologyStartupShell(root: Document | HTMLElement, win: Wi
   const updateShortSummary = () => {
     const historical = historicalStatus();
     if (mapStatus && mapStatus.textContent !== historical) mapStatus.textContent = historical;
-    if (!shortSummary) return;
+    if (!shortSummary && !discoveryToggle) return;
     const source = fixtureSummary?.textContent?.trim() ?? '';
     // Detailed diagnostics are available in the breakdown, not a second
     // native tooltip competing with the accessible summary on its button.
-    const countMatch = source.match(/^([\d,]+) discovered · ([\d,]+) shown/);
-    const discovered = admittedCount ?? (countMatch?.[1] ? Number(countMatch[1].replaceAll(',', '')) : lastCounts.discovered);
+    const countMatch = source.match(renderedCountsPattern);
+    const discovered = hasDiscoverySummary ? admittedCount ?? 0
+      : admittedCount ?? (countMatch?.[1] ? Number(countMatch[1].replaceAll(',', '')) : lastCounts.discovered);
     // Never include cache-only cards in the scan count. Keep the fallback
     // explicit when the saved map is the only data available.
     const label = !discovered && historical ? historical : `${discovered} ${discovered === 1 ? 'node' : 'nodes'}`;
-    if (shortSummary.textContent !== label) shortSummary.textContent = label;
+    if (shortSummary && shortSummary.textContent !== label) shortSummary.textContent = label;
+    if (discoveryToggle && !hasDiscoverySummary && !discoveryToggle.hasAttribute('data-discovery-mounted')) {
+      const description = historical && historical !== label ? `; ${historical}` : '';
+      discoveryToggle.setAttribute('aria-label', `Discovery details: ${label}${description}`);
+    }
+  };
+  const setDiscoverySummary = (summary: DiscoverySummary) => {
+    // Initial subscription can happen before the accepted scan is known. Do not
+    // let that empty loading snapshot suppress the established shell fallback.
+    if (summary.scan.admitted === 0 && summary.scan.pending === 0 && summary.issues.length === 0 &&
+      summary.health.mode === 'loading') return;
+    hasDiscoverySummary = true;
+    admittedCount = summary.scan.admitted;
+    updateShortSummary();
+    updateActivity();
   };
   const updateActivity = () => {
     if (!realMode || !activity) return;
     const historical = historicalStatus();
-    const counts = [
+    const detailedSummary = fixtureSummary?.textContent?.trim() ?? '';
+    // Once the renderer reports scene counts, its detailed summary owns them.
+    const counts = renderedCountsPattern.test(detailedSummary) ? '' : [
       `${lastCounts.discovered} discovered${historical ? ' live' : ''}`,
       historical ? '' : `${lastCounts.shown} shown`,
       `${lastCounts.inspected} inspected`,
@@ -263,7 +283,6 @@ export function createTopologyStartupShell(root: Document | HTMLElement, win: Wi
       lastCounts.noRoute === undefined ? '' : `${lastCounts.noRoute} without an advertised route`,
       lastCounts.coverage || ''
     ].filter(Boolean).join(' · ');
-    const detailedSummary = fixtureSummary?.textContent?.trim() ?? '';
     const detail = [historical, counts, detailedSummary].filter(Boolean).join(' · ');
     if (renderQueue) activity.setAttribute('aria-label', renderQueue(lastCounts, historical));
     if (countsText) countsText.textContent = detail;
@@ -614,6 +633,10 @@ export function createTopologyStartupShell(root: Document | HTMLElement, win: Wi
       // Once refresh has an accepted membership, scene reports cannot replace it.
       admittedCount = count;
       updateShortSummary();
+    },
+    setDiscoverySummary(summary) {
+      if (!realMode || suspended || lifetime.signal.aborted) return;
+      setDiscoverySummary(summary);
     },
     settled(result = {}) {
       if (!realMode || suspended || lifetime.signal.aborted) return;

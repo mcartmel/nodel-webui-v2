@@ -8,7 +8,10 @@ import { extname, relative, resolve, sep } from 'node:path';
 import { readablePortsEnabled, sceneCanvasCount, showFullArtwork } from './scene-acceptance';
 import type { KonvaWindow } from './scene-acceptance';
 import type { Context } from 'konva/lib/Context.js';
+import type { Group } from 'konva/lib/Group.js';
 import type { Shape } from 'konva/lib/Shape.js';
+import type { Rect } from 'konva/lib/shapes/Rect.js';
+import type { Text } from 'konva/lib/shapes/Text.js';
 import { curvePoint, type Curve, type Point } from '../../src/experiments/konva-canvas/fixture';
 
 const artifactDir = resolve(process.env.KONVA_LOCAL_EVIDENCE_DIR ?? 'artifacts/konva-local');
@@ -86,6 +89,27 @@ async function directBindingPoint(page: Page, { id, curves }: Awaited<ReturnType
   }, { id, candidates });
 }
 
+async function openInventoryHelp(page: Page) {
+  const toggle = page.locator('[data-discovery-toggle]');
+  const panel = page.locator('[data-discovery-panel]');
+  const coverage = panel.getByRole('button', { name: 'Coverage & timing', exact: true });
+  const region = panel.getByRole('region', { name: 'Coverage & timing', exact: true, includeHidden: true });
+  const scope = region.locator('[data-inventory-scope]');
+  await toggle.click();
+  await expect(panel).toBeVisible();
+  await expect(coverage).toHaveAttribute('aria-expanded', 'false');
+  await expect(region).toBeHidden();
+  await expect(scope).toBeHidden();
+  await coverage.press('Enter');
+  await expect(coverage).toHaveAttribute('aria-expanded', 'true');
+  await expect(coverage).toBeFocused();
+  await expect(region).toBeVisible();
+  await expect(scope).toBeVisible();
+  await expect(scope).toContainText('HTTP advertisements only');
+  await expect(scope).toHaveAttribute('data-hint', /Current includes nodes known only from current bindings/);
+  return { toggle, panel, coverage, scope };
+}
+
 async function releaseDelayedPreview(page: Page): Promise<void> {
   if (await page.evaluate(() => {
     const shell = window.topologyStartupShell;
@@ -113,11 +137,11 @@ const ownerBindings: Record<string, unknown> = {
     },
     events: { 'Power State': { node: 'Projector Left', event: 'Power State' } }
   },
-  'Touch Panel': { actions: { 'Turn Projector On': { node: 'Projector Left', action: 'Power On' } } },
-  Scheduler: { events: { 'Controller Ready': { node: 'Controller', event: 'Ready' } } },
-  'Idle Local': {},
-  'Canonical Owner': {},
-  'Canonical Owner ()': {}
+  'Touch Panel': { actions: { 'Turn Projector On': { node: 'Projector Left', action: 'Power On' } }, events: {} },
+  Scheduler: { actions: {}, events: { 'Controller Ready': { node: 'Controller', event: 'Ready' } } },
+  'Idle Local': { actions: {}, events: {} },
+  'Canonical Owner': { actions: {}, events: {} },
+  'Canonical Owner ()': { actions: {}, events: {} }
 };
 
 type RequestRecord = { method: string; pathname: string; search: string };
@@ -768,14 +792,14 @@ async function findCanvasBackgroundDrag(page: Page, delta: { x: number; y: numbe
 }
 
 async function waitForLocalCanvas(page: Page) {
-  await expect(page.locator('[data-fixture-summary]')).toContainText('1 complete');
-  await expect(page.locator('[data-fixture-summary]')).toContainText('scheduler settled');
+  await expect(page.locator('[data-fixture-summary]')).toContainText(
+    '5 nodes · 4 complete · 0 partial · 0 queued · 0 terminal not inspected · 1 no-route · inventory coverage complete · scheduler settled');
   await expect(page.locator('.canvas-failure')).toBeHidden();
   await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
 }
 
-async function openLocalFixture(page: Page, requests: RequestRecord[]) {
-  await page.goto('/topology-canvas.html?source=local');
+async function openLocalFixture(page: Page, requests: RequestRecord[], { health = true } = {}) {
+  await page.goto(`/topology-canvas.html?source=local${health ? '' : '&health=off'}`);
   await waitForLocalCanvas(page);
   await expect.poll(() => requests.filter(({ pathname }) => pathname === '/REST/nodeURLsForNode').length).toBe(1);
   const expectedRequests: RequestRecord[] = [
@@ -813,24 +837,38 @@ async function installLocalFixture(page: Page, options: { stalledOwners?: string
 }
 
 test('synthetic graph remains network-silent and unchanged with no source selector', async ({ page }) => {
-  const requests = await installGuard(page, async (route, request) => {
+  // Include the advertisement POST, which the shared local guard otherwise stubs.
+  const apiRequests: string[] = [];
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (apiPath(path)) apiRequests.push(`${request.method()} ${path}`);
+  });
+  await installGuard(page, async (route, request) => {
     await route.abort('blockedbyclient');
     throw new Error(`Synthetic source attempted API access: ${request.method} ${request.pathname}`);
   });
   await page.goto('/topology-canvas.html?source=synthetic&nodes=9');
   await expect(page.locator('[data-fixture-summary]')).toHaveText('9 nodes · 14 edges');
-  await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
+  // The area layer belongs only to the remembered local map.
+  await expect(page.locator('.canvas-stage canvas')).toHaveCount(3);
   await expect(page.getByLabel('Graph source')).toHaveCount(0);
-  expect(requests).toEqual([]);
-  const syntheticTitles = await page.evaluate(() => {
-    type Shape = { text(): string; listening(): boolean; name(): string; find(selector: string): Shape[] };
-    const stage = (window as Window & { Konva?: { stages?: Array<{ find(selector: string): Shape[] }> } }).Konva?.stages?.[0];
-    return stage?.find('.topology-card').flatMap((card) => card.find('Text').filter((text) => text.name() === 'topology-node-title').map((text) => ({ title: text.text(), listening: text.listening(), name: text.name() }))) ?? [];
+  const syntheticScene = await page.evaluate(() => {
+    const stage = (window as KonvaWindow).Konva?.stages[0];
+    if (!stage) throw new Error('Synthetic stage is missing');
+    return {
+      layers: stage.getChildren().map(layer => layer.name()),
+      wires: stage.find('.topology-wire').length,
+      titles: stage.find<Group>('.topology-card').flatMap(card => card.find<Text>('.topology-node-title').map(title => title.listening())),
+      linkedTitles: stage.find('.topology-node-title-link').length
+    };
   });
-  expect(syntheticTitles).toHaveLength(9);
-  expect(syntheticTitles.every(({ listening, name }) => !listening && name !== 'topology-node-title-link')).toBe(true);
+  expect(syntheticScene.layers).toEqual(['wires', 'cards', 'trace-ink']);
+  expect(syntheticScene.wires).toBe(14);
+  expect(syntheticScene.titles).toEqual(Array<boolean>(9).fill(false));
+  expect(syntheticScene.linkedTitles).toBe(0);
   await expect(page.locator('[data-topology-scrim]')).toBeHidden();
   await expect(page.locator('[data-topology-activity]')).toBeHidden();
+  expect(apiRequests).toEqual([]);
 });
 
 test('opposing long endpoint labels stay disjoint through late rows, overflow resize, and inspection', async ({ page }) => {
@@ -2410,6 +2448,10 @@ test('local source is active during pending inventory and can navigate to synthe
 
 test('local mode uses scoped GETs, renders local/reference cards and direct wires, and preserves gestures', async ({ page }) => {
   const requests = await installLocalFixture(page);
+  const advertisedRequests: string[] = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/REST/nodeURLs') advertisedRequests.push(request.method());
+  });
   await page.addInitScript(() => {
     const prototype = CanvasRenderingContext2D.prototype;
     const original = Object.getOwnPropertyDescriptor(prototype, 'fillText')?.value as CanvasRenderingContext2D['fillText'] | undefined;
@@ -2424,8 +2466,52 @@ test('local mode uses scoped GETs, renders local/reference cards and direct wire
       return Reflect.apply(original, this, [text, x, y, ...rest]);
     };
   });
-  await openLocalFixture(page, requests);
+  // Exercise the normal discovery/refresh handoff without independent wiring samples.
+  await openLocalFixture(page, requests, { health: false });
   await showFullArtwork(page);
+  const stageHost = page.locator('.canvas-stage');
+  await page.getByRole('button', { name: 'Reset view' }).click();
+  // The compact startup placement can put Scheduler directly below Controller,
+  // which correctly prevents Controller from growing. Give it room via native drag.
+  const controllerBody = await page.evaluate(() => {
+    const stage = (window as KonvaWindow).Konva?.stages[0];
+    const card = stage?.find<Group>('.topology-card').find(candidate =>
+      candidate.find<Text>('.topology-node-title-link').some(title => title.text() === 'Controller'));
+    const body = card?.find<Rect>('Rect')[0];
+    if (!stage || !body) throw new Error('Controller body is unavailable for initial placement');
+    const origin = stage.getContent().getBoundingClientRect();
+    const center = body.getAbsoluteTransform().point({ x: body.width() / 2, y: body.height() / 2 });
+    return { x: origin.left + center.x, y: origin.top + center.y, dx: (body.width() + 80) * stage.scaleX() };
+  });
+  const compactPosition = await readCardPosition(page, 'Controller');
+  await page.mouse.move(controllerBody.x, controllerBody.y);
+  await page.mouse.down();
+  await page.mouse.move(controllerBody.x - controllerBody.dx, controllerBody.y, { steps: 6 });
+  await page.mouse.up();
+  await expect.poll(async () => (await readCardPosition(page, 'Controller')).x).toBeLessThan(compactPosition.x - 200);
+  const browseCard = async (name: string) => {
+    // A fresh focus may already have a card. Traverse at most one lap of this
+    // five-card fixture rather than tying the keyboard target to paint order.
+    await stageHost.focus();
+    for (let step = 0; step < 5; step += 1) {
+      if ((await stageHost.getAttribute('aria-label'))?.startsWith(`${name}.`)) return;
+      await stageHost.press('ArrowRight');
+    }
+    expect(await stageHost.getAttribute('aria-label')).toContain(`${name}.`);
+  };
+  // Full artwork changes label/wire presentation, not the compact port window.
+  // Expose the real sockets before checking the self-loop's direct geometry.
+  await browseCard('Controller');
+  await stageHost.press('p');
+  const inspector = page.locator('#topology-binding-chooser');
+  await inspector.getByRole('button', { name: 'Node menu' }).click();
+  await inspector.getByRole('button', { name: 'Card size' }).click();
+  const fitPorts = inspector.getByRole('button', { name: 'Fit all ports' });
+  await fitPorts.click();
+  await expect(fitPorts).toHaveAttribute('aria-pressed', 'true');
+  await expect(inspector).toContainText('Requested 3 rows; fitted 3.');
+  await inspector.getByRole('button', { name: 'Close', exact: true }).click();
+  await stageHost.press('Escape');
   await page.getByRole('button', { name: 'Reset view' }).click();
   await waitForCanvasPaint(page);
   await expect(page.locator('[data-fixture-summary]')).toContainText('5 nodes');
@@ -2517,14 +2603,14 @@ test('local mode uses scoped GETs, renders local/reference cards and direct wire
     expect(glyphRightInset).toBeCloseTo(card.titleX, 0);
   }
   for (const card of initialHeaderScene.cards) {
-    const qualifier = card.title === 'Projector Left' ? 'No advertised route' : '';
+    const qualifier = card.title === 'Projector Left' ? 'Not discovered' : '';
     expect(card.subtitle, `${card.title} header qualifier`).toEqual({ text: qualifier, visible: Boolean(qualifier) });
   }
   const badgeStrokes = initialHeaderScene.glyphs.flatMap(({ strokes }) => strokes);
   expect(new Set(badgeStrokes).size).toBe(1);
   expect(badgeStrokes[0]).toMatch(/^rgb\(/);
-    expect(initialHeaderScene.cards.find(({ title }) => title === 'Controller')?.texts).toContain('');
-    expect(initialHeaderScene.cards.find(({ title }) => title === 'Projector Left')?.texts).toContain('No advertised route');
+  expect(initialHeaderScene.cards.find(({ title }) => title === 'Controller')?.texts).toContain('');
+  expect(initialHeaderScene.cards.find(({ title }) => title === 'Projector Left')?.texts).toContain('Not discovered');
   expect(initialHeaderScene.cards.find(({ title }) => title === 'Projector Left')?.description).toContain('Host location is unknown');
   expect(initialHeaderScene.cards.find(({ title }) => title === 'Idle Local')?.texts).toContain('');
   expect(initialHeaderScene.cards.find(({ title }) => title === 'Controller')?.description).toContain('Inspection succeeded; 4 configured bindings, 1 unassigned binding.');
@@ -2658,7 +2744,6 @@ test('local mode uses scoped GETs, renders local/reference cards and direct wire
   await page.screenshot({ path: resolve(headerIndicatorArtifactDir, 'after-dark.png'), animations: 'disabled' });
   await assertCurrentGlyphAlignment(false);
 
-  const stageHost = page.locator('.canvas-stage');
   await selectTheme(page, 'dark');
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   const initialAccessibleDescription = await page.evaluate(() => {
@@ -2668,22 +2753,29 @@ test('local mode uses scoped GETs, renders local/reference cards and direct wire
   expect(initialAccessibleDescription.role).toBe('img');
   expect(initialAccessibleDescription.label).toContain('Arrow keys select a card');
   const compactSummary = await page.locator('[data-fixture-summary]').textContent();
-  await stageHost.focus();
-  // Move through the same card order used by keyboard navigation and land on
-  // the confirmed-empty local node; its full text description must be exposed.
-  const idleLocalIndex = initialHeaderScene.cards.findIndex(({ title }) => title === 'Idle Local');
-  if (idleLocalIndex < 0) throw new Error('Idle Local card is missing from the deterministic fixture');
-  for (let index = 1; index <= idleLocalIndex; index += 1) await page.keyboard.press('ArrowRight');
-  await expect.poll(() => page.locator('.canvas-stage').evaluate((element) => (element as HTMLElement).title))
-    .toContain('Inspection succeeded; 0 configured bindings, none unassigned.');
-  const idleDescription = 'Idle Local. Hosted on this page’s Nodel server. Inspection succeeded; 0 configured bindings, none unassigned. Open Idle Local. Press [ and ] to inspect port names; P opens ports and bindings.';
+  await browseCard('Idle Local');
+  // The compact title identifies the card and destination; the accessible
+  // description and live text still expose its confirmed-empty inspection.
+  await expect(stageHost).toHaveAttribute('title', 'Name: Idle Local\nHost: Hosted on this page’s Nodel server.\nAction: Open Idle Local in a new tab');
+  const idleDescription = 'Idle Local. Hosted on this page’s Nodel server. Inspection succeeded; 0 configured bindings, none unassigned. Open Idle Local in a new tab. Press [ and ] to inspect port names; P opens ports and bindings.';
   await expect(stageHost).toHaveAttribute('aria-label', idleDescription);
   await expect(page.locator('[data-fixture-summary]')).toHaveText(compactSummary ?? '');
   await expect(page.locator('.canvas-failure')).toHaveClass(/is-visually-hidden/);
   await expect(page.locator('.canvas-failure')).toContainText('Idle Local. Hosted on this page’s Nodel server. Inspection succeeded; 0 configured bindings, none unassigned.');
+  const beforeHelpPosition = await readCardPosition(page, 'Idle Local');
+  const beforeHelpRequests = requests.length;
+  expect(advertisedRequests).toEqual(['POST']);
+  const { toggle, panel, coverage } = await openInventoryHelp(page);
+  await coverage.press('Escape');
+  await expect(panel).toBeHidden();
+  await expect(toggle).toBeFocused();
+  expect(await readCardPosition(page, 'Idle Local')).toEqual(beforeHelpPosition);
+  expect(requests).toHaveLength(beforeHelpRequests);
+  expect(advertisedRequests).toEqual(['POST']);
+  await expect(page.locator('[data-fixture-summary]')).toHaveText(compactSummary ?? '');
   await selectTheme(page, 'light');
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
-  await stageHost.focus();
+  await browseCard('Idle Local');
   await expect(stageHost).toBeFocused();
   const hoveredCardPoint = await page.evaluate(() => {
     type Shape = { text(): string; find(selector: string): Shape[]; x(): number; y(): number; width(): number; height(): number; getAbsolutePosition(top: Shape): { x: number; y: number } };
@@ -2725,18 +2817,18 @@ test('local mode uses scoped GETs, renders local/reference cards and direct wire
     });
   });
   expect(finalHeaderScene).toEqual(initialHeaderScene.cards.map(({ title, position, size }) => ({ title, position, size })));
-  expect(requests.map(({ method, pathname }) => `${method} ${pathname}`)).toEqual([
+  expect(requests.map(({ method, pathname }) => `${method} ${pathname}`).sort()).toEqual([
     'GET /REST', 'GET /nodes/Controller/REST/remote', 'GET /nodes/IdleLocal/REST/remote',
     'GET /nodes/Scheduler/REST/remote', 'GET /nodes/TouchPanel/REST/remote',
     'GET /nodes/Controller/REST/remote/schema', 'GET /nodes/Scheduler/REST/remote/schema', 'GET /nodes/TouchPanel/REST/remote/schema',
     'POST /REST/nodeURLsForNode'
-  ]);
+  ].sort());
 
   const labels = await page.evaluate(() => (window as Window & { __konvaLabels?: Array<{ text: string; x: number; y: number }> }).__konvaLabels ?? []);
   for (const name of ['Controller', 'Touch Panel', 'Scheduler', 'Idle Local', 'Projector Left']) {
     expect(labels.some((label) => label.text === name), `rendered card title ${name}`).toBe(true);
   }
-  for (const state of ['No advertised route']) {
+  for (const state of ['Not discovered']) {
     expect(labels.some((label) => label.text.toLowerCase() === state.toLowerCase()), `rendered state ${state}`).toBe(true);
   }
   // Unassigned rows do not produce geometry; the five resolved bindings do.
@@ -2790,6 +2882,7 @@ test('local mode uses scoped GETs, renders local/reference cards and direct wire
   expect(selectedLoop.toSocket.stroke).toBe(selectedLoop.action);
   expect(selectedLoop.otherSocket.fill).not.toBe(selectedLoop.action);
   expect(requests).toHaveLength(9);
+  expect(advertisedRequests).toEqual(['POST']);
 });
 
 test('physical direct-wire selection keeps a shared socket highlighted through theme and view reset', async ({ page }) => {
@@ -4373,12 +4466,15 @@ test('450-advertisement browser workload records physical concurrency, token-buc
   const remoteServer = createServer((request, response) => {
     const path = new URL(request.url ?? '/', 'http://127.0.0.1').pathname;
     const owner = /^\/nodes\/(Load\d{3})\/REST\/remote$/.exec(path)?.[1];
-    if (request.method !== 'GET' || !owner) { response.writeHead(404).end(); return; }
+    const schema = path === '/nodes/Load000/REST/remote/schema';
+    if (request.method !== 'GET' || (!schema && !owner)) { response.writeHead(404).end(); return; }
     const startedAt = performance.now();
-    remoteStarts.push(startedAt);
     physicalStarts.push(startedAt);
     physicalRequests.push(`GET ${path}`);
-    requested.push(owner);
+    if (owner) {
+      remoteStarts.push(startedAt);
+      requested.push(owner);
+    }
     active += 1;
     maxActive = Math.max(maxActive, active);
     void (async () => {
@@ -4391,10 +4487,11 @@ test('450-advertisement browser workload records physical concurrency, token-buc
       response.setHeader('Vary', 'Origin');
       response.setHeader('Content-Type', 'application/json');
       response.setHeader('Cache-Control', 'no-store');
-      const bindings = owner === 'Load000'
-        ? JSON.stringify({ actions: { 'Power On': { node: 'Load001', action: 'Wake' } } })
-        : '{}';
-      response.writeHead(200).end(bindings);
+      const body = schema ? {} : {
+        actions: owner === 'Load000' ? { 'Power On': { node: 'Load001', action: 'Wake' } } : {},
+        events: {}
+      };
+      response.writeHead(200).end(JSON.stringify(body));
       active -= 1;
     })();
   });
@@ -4426,7 +4523,7 @@ test('450-advertisement browser workload records physical concurrency, token-buc
       active += 1;
       maxActive = Math.max(maxActive, active);
       await new Promise((resolve) => setTimeout(resolve, 8));
-      await route.fulfill(jsonResponse({}));
+      await route.fulfill(jsonResponse({ actions: {}, events: {} }));
       active -= 1;
       return;
     }
@@ -4450,7 +4547,9 @@ test('450-advertisement browser workload records physical concurrency, token-buc
   });
 
   try {
-    await page.goto('/topology-canvas.html?source=local');
+    // Keep the normal scan and refresh handoff, but don't mix the independent
+    // wiring checks into the measured discovery request trace.
+    await page.goto('/topology-canvas.html?source=local&health=off');
     const summaryElement = page.locator('[data-fixture-summary]');
     await advertisedInventoryStarted.promise;
     await expect(summaryElement).toContainText('4 nodes · 4 complete');
@@ -4515,16 +4614,24 @@ test('450-advertisement browser workload records physical concurrency, token-buc
     const initialCounts = parseCounts(initialProgress);
     const midCounts = parseCounts(midProgress);
     const settledCounts = parseCounts(summary);
+    const settledWireIds = async () => (await visibleBindings(page)).map(wire => wire.id).sort();
+    await expect.poll(settledWireIds).toEqual(midWire.ids);
+    const settledWireCount = (await settledWireIds()).length;
     const nativeTooltip = await summaryElement.getAttribute('title');
-    const inventoryScopeTooltip = await page.locator('[data-inventory-scope]').getAttribute('data-hint');
+    const { scope } = await openInventoryHelp(page);
+    const inventoryScopeTooltip = await scope.getAttribute('data-hint');
     await expect(summaryElement).toHaveAttribute('aria-live', 'off');
     await page.screenshot({ path: resolve(artifactDir, 'discovery-450-settled.png'), animations: 'disabled' });
     expect(maxActive).toBeGreaterThan(0);
     expect(maxActive).toBeLessThanOrEqual(4);
     expect(remoteStarts).toHaveLength(450);
-    expect(physicalRequests).toHaveLength(456);
+    expect([...physicalRequests].sort()).toEqual([
+      'GET /REST', 'POST /REST/nodeURLs', 'GET /nodes/Load000/REST/remote/schema',
+      ...[...localOwners, ...owners].map(node => `GET /nodes/${node}/REST/remote`)
+    ].sort());
     expect(physicalStarts).toHaveLength(physicalRequests.length);
     expect(new Set(requested).size).toBe(requested.length);
+    expect(initialCounts).toEqual({ nodes: 4, complete: 4, partial: 0, queued: 0, terminalNotInspected: 0 });
     expect(midProgress).toContain('454 nodes');
     expect(midProgress).toContain('queued');
     expect(midCounts.nodes).toBe(454);
@@ -4557,7 +4664,7 @@ test('450-advertisement browser workload records physical concurrency, token-buc
         exactStageCounts: {
           initial: { ...initialCounts, visibleWires: 0 },
           mid: { ...midCounts, visibleWires: midWire.visibleWireCount, wireIds: midWire.ids, heldOwner: 'Load001' },
-          settled: { ...settledCounts, visibleWires: midWire.visibleWireCount }
+          settled: { ...settledCounts, visibleWires: settledWireCount }
         },
         progressSummaryAccessibility: {
           role: await summaryElement.getAttribute('role'),

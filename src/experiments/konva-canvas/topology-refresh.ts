@@ -198,6 +198,9 @@ export class TopologyRefresh implements TopologyDiagnostics {
       if (!this.scanning) this.#queue.request(key, 'save');
     });
   }
+  get healthEnabled() { return this.checkHealth; }
+  get presentationOutcomes() { return this.#ledger.presentationOutcomes; }
+  get presentationLocalMembers() { return this.#ledger.localMembers; }
 
   track(initial: Evidence) { this.#tracker = initial; }
   get addressSession() { return this.#transport.addresses; }
@@ -247,7 +250,12 @@ export class TopologyRefresh implements TopologyDiagnostics {
 
   clearPresence() {
     this.#presence.clear();
-    for (const key of this.owners.keys()) if (!this.#work.has(key)) this.owners.delete(key);
+    const removed = new Set<string>();
+    for (const key of this.owners.keys()) if (!this.#work.has(key)) {
+      this.owners.delete(key);
+      removed.add(key);
+    }
+    if (removed.size) this.#notify(removed);
   }
 
   #sync(key: string, patch: Partial<OwnerDiagnostics> = {}) {

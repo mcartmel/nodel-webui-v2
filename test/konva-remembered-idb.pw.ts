@@ -1496,7 +1496,7 @@ test('incomplete discovery keeps history, selected events stay labeled, and clea
   try {
     await expect(page.locator('[data-fixture-summary]')).toContainText('2 last-known wires');
     unlock();
-    await expect(page.locator('[data-topology-short-summary]')).toContainText('Live discovery unavailable');
+    await expect(page.locator('[data-discovery-toggle]')).toHaveAttribute('aria-label', /Inventory unavailable/u);
     const current = await scene(page);
     expect(current.cards.every(card => card.bins.length === 0 && card.text.includes('Unconfirmed / last seen'))).toBe(true);
     await selectNative(page, '.topology-wire', current.wires.find(wire => wire.kind === 'event')!.id);
@@ -3023,7 +3023,7 @@ for (const mode of ['on', 'off']) test(`an unrelated failed owner keeps strict a
   const empty = await wireFixture(page, { empty: true });
   empty.unlock();
   await page.reload();
-  await expect(page.locator('[data-topology-short-summary]')).toContainText('No current nodes found in this scan');
+  await expect(page.locator('[data-discovery-toggle]')).toHaveAttribute('aria-label', 'Discovery details: 0 nodes');
   await expect.poll(async () => (await scene(page)).cards.find(card => card.text.includes('Old Peer'))?.bins).toEqual(['Remove Old Peer from saved map']);
   expect([...empty.requests].sort()).toEqual(['GET /REST', 'POST /REST/nodeURLs']);
 });
@@ -3105,7 +3105,7 @@ test('both unreadable node lists protect saved cards until a successful retry, i
   retry.unlock();
   await page.locator('[data-discovery-toggle]').click();
   await page.locator('[data-refresh-topology]').click();
-  await expect(page.locator('[data-topology-short-summary]')).toContainText('No current nodes found in this scan');
+  await expect(page.locator('[data-discovery-toggle]')).toHaveAttribute('aria-label', 'Discovery details: 0 nodes');
   await expect.poll(async () => (await scene(page)).cards.find(card => card.text.includes('Old Peer'))?.bins)
     .toEqual(['Remove Old Peer from saved map']);
   expect([...retry.requests].sort()).toEqual(['GET /REST', 'POST /REST/nodeURLs']);

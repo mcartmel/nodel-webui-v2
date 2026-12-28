@@ -90,7 +90,7 @@ try {
   const phase = async (expected, predicate) => {
     let latest;
     try { await expect.poll(async () => predicate(latest = await markerPixel())).toBe(true); }
-    catch (error) { throw new Error(`${expected} pixel did not match; last sample=${JSON.stringify(latest)}; summary=${await diagnosticsSummary.innerText()}; rows=${await discovery.locator('[data-diagnostics-list]').innerText()}`, { cause: error }); }
+    catch (error) { throw new Error(`${expected} pixel did not match; last sample=${JSON.stringify(latest)}; summary=${await diagnosticsSummary.innerText()}; rows=${await discovery.locator('[data-issue-list]').innerText()}`, { cause: error }); }
     const observation = await markerPixel();
     assert.ok(predicate(observation), `${expected} marker pixel: ${JSON.stringify(observation)}`);
     return observation;
@@ -150,9 +150,9 @@ try {
   assert.ok(await page.evaluate(() => document.activeElement instanceof HTMLElement), 'keyboard focus remains available');
   await page.emulateMedia({ forcedColors: 'active' });
   membership = 'missing'; await refreshTopology();
-  await expect(discovery.locator('[data-diagnostics-list]')).toContainText('Not seen on last check');
+  await expect(discovery.locator('[data-issue-list]')).toContainText('Not seen on last check');
   await refreshTopology();
-  await expect(discovery.locator('[data-diagnostics-list]')).toContainText('No longer discovered');
+  await expect(discovery.locator('[data-issue-list]')).toContainText('No longer discovered');
   await page.emulateMedia({ forcedColors: 'none' });
   const selectedPoint = await page.evaluate(() => {
     const stage = window.Konva.stages[0];

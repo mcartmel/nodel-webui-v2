@@ -52,7 +52,7 @@
         <h1 class="topology-accessible-summary">Topology</h1>
         <span data-fixture-summary aria-live="off" aria-hidden="true"></span>
         <button type="button" data-discovery-toggle hidden aria-expanded="false" aria-controls="topology-discovery" aria-label="Discovery details">
-          <span data-topology-short-summary aria-live="off"></span>
+          <span data-topology-short-summary aria-live="off" aria-hidden="true"></span>
         </button>
         <section id="topology-discovery" class="nodel-panel" data-discovery-panel aria-label="Discovery details" hidden>
           <p data-inventory-scope hidden tabindex="0" data-hint="Current includes nodes known only from current bindings, so it can exceed the scan total. HTTP advertisements only; nodes advertised over other protocols may not appear.">HTTP advertisements only <span class="sr-only">Current includes nodes known only from current bindings, so it can exceed the scan total. Nodes advertised over other protocols may not appear.</span></p>
@@ -200,8 +200,6 @@
               <span><strong class="block text-base" data-queue-partial></strong>Partial</span>
               <span><strong class="block text-base" data-queue-failed></strong>Failed</span>
             </span>
-            <span data-queue-route hidden></span>
-            <span class="text-nodel-muted" data-queue-map></span>
             <span class="text-nodel-muted" data-queue-note hidden></span>
           </span>
           <span class="topology-activity-counts" data-topology-counts aria-hidden="true"></span>

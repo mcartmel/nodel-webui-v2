@@ -1,4 +1,4 @@
-import type { LocalBindingKind } from './local-graph';
+import { localNodeKey, type LocalBindingKind } from './local-graph';
 import type { AddressDecision } from './binding-address-comparison';
 import type { BindingHealthState } from './binding-health';
 import { presencePresentation } from './topology-presentation';
@@ -32,6 +32,11 @@ export interface WiringSample {
   fault: boolean;
   checkedAt: number;
 }
+
+/** Exact assignment identity within a canonical owner. Match Java SimpleNames. */
+export function assignmentDiagnosticKey({ kind, alias, targetKey, endpoint }: Pick<WiringSample, 'kind' | 'alias' | 'targetKey' | 'endpoint'>): string {
+  return JSON.stringify([kind, localNodeKey(alias), targetKey, localNodeKey(endpoint)]);
+}
 export interface OwnerDiagnostics {
   name: string;
   address?: AddressDiagnostics | undefined;
@@ -46,6 +51,8 @@ export interface OwnerDiagnostics {
 }
 export interface TopologyDiagnostics {
   readonly owners: ReadonlyMap<string, OwnerDiagnostics>;
+  /** Whether runtime assignment checks are configured, independent of scan progress. */
+  readonly healthEnabled?: boolean;
   readonly background: boolean;
   readonly scanning: boolean;
   readonly lastInventory: number | undefined;

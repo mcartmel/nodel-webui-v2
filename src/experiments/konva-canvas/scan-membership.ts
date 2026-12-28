@@ -13,6 +13,7 @@ type Reference = Owner & HeldReference & { readonly protectionOnly?: true };
 type Result = RemoteEnrichmentResult<LocalGraph>;
 type Local = { readonly owner: Owner; readonly path?: string; readonly sharedRead?: true };
 type Bucket = keyof Omit<RemoteEnrichmentCounts, 'total' | 'pending'>;
+export type ScanMembershipDisplayOutcome = 'read' | 'partial' | 'unreachable' | 'noRoute' | 'invalid' | 'unresolved' | 'lookupFailed' | 'pending';
 
 const emptyInventory = (): RemoteInventoryProgress => ({
   coverage: 'HTTP advertisements only', state: 'pending', local: 'unknown', rows: 0, discardedRows: 0, advertised: 0, omittedAdmissions: 0
@@ -616,6 +617,25 @@ export class ScanMembership {
     this.#syncMembers();
     const total = this.#members.size;
     return { total, pending: total - this.#status.size, ...this.#counts };
+  }
+  /** Authoritative display projection only; does not change ledger buckets or removal authority. */
+  get presentationOutcomes(): ReadonlyMap<string, ScanMembershipDisplayOutcome> {
+    this.#syncMembers();
+    const result = new Map<string, ScanMembershipDisplayOutcome>();
+    for (const key of this.#members.keys()) {
+      const issue = this.#issues.get(key);
+      if (issue?.outcome === 'cutoff' || (issue?.outcome === 'unsuccessful' && issue.reason === 'lookup-interrupted')) {
+        result.set(key, 'pending');
+        continue;
+      }
+      const buckets = this.#status.get(key) ?? [];
+      const outcome = buckets.includes('read') ? 'read' : buckets.includes('partial') ? 'partial'
+        : buckets.includes('unreachable') ? 'unreachable' : buckets.includes('noRoute') ? 'noRoute'
+          : buckets.includes('invalid') ? 'invalid' : buckets.includes('unresolved') ? 'unresolved'
+            : buckets.includes('lookupFailed') ? 'lookupFailed' : 'pending';
+      result.set(key, outcome);
+    }
+    return result;
   }
   get issues(): readonly Result[] { this.#syncMembers(); return this.#issueView ??= [...this.#issues.values()]; }
 }

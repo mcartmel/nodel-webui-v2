@@ -340,6 +340,7 @@ export class BindingChooser {
   private hostImageToken = 0;
 
   constructor(host: HTMLElement, private readonly actions: ChooserActions) {
+    this.nodeName.tabIndex = 0;
     this.panel.hidden = true;
     this.panel.id = 'topology-binding-chooser';
     this.panel.setAttribute('role', 'dialog');

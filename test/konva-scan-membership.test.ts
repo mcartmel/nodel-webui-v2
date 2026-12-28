@@ -43,6 +43,9 @@ describe('ScanMembership', () => {
     expect(names(scan)).toEqual(['Local', 'Peer', 'Target']);
     expect(scan.advertised.get(key('Peer'))?.hostEvidence).toBe('peer.test');
     expect(scan.counts).toMatchObject({ total: 3, pending: 1, read: 1, unsuccessful: 1, unreachable: 1 });
+    expect(scan.presentationOutcomes).toEqual(new Map([
+      [key('Local'), 'read'], [key('Peer'), 'unreachable'], [key('Target'), 'pending']
+    ]));
     const view = scan.members;
     const issues = scan.issues;
     const { localSnapshot: _localSnapshot, ...status } = batch;
@@ -55,6 +58,17 @@ describe('ScanMembership', () => {
     expect(scan.counts).toMatchObject({ read: 2, unsuccessful: 0, noRoute: 0 });
     expect(scan.issues).toEqual([]);
     expect(scan.members).toBe(view);
+  });
+
+  it('projects cutoff and interrupted work as pending without changing ledger failure buckets', () => {
+    const scan = new ScanMembership();
+    scan.local(local(['Cutoff', 'Interrupted']));
+    scan.observations([
+      { owner: ownerFromName('Cutoff'), outcome: 'cutoff', lookupState: 'pending', issues: [], attempts: [] },
+      failedRead('Interrupted', 'lookup-interrupted', 'local')
+    ]);
+    expect(scan.counts).toMatchObject({ total: 2, pending: 0, unsuccessful: 2, lookupFailed: 1 });
+    expect(scan.presentationOutcomes).toEqual(new Map([[key('Cutoff'), 'pending'], [key('Interrupted'), 'pending']]));
   });
 
   it('follows both directions of configured references, rejects saved-only roots, and cuts off detached cycles', () => {

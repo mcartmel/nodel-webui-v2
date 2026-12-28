@@ -11,6 +11,7 @@ import { addressSession } from './address-session';
 import type { RememberedLayout } from './remembered-map-model';
 import type { SessionCardPosition } from './session-layout';
 import { RememberedScanEvidence, RememberedStartupRemoval, startRememberedScanStream } from './remembered-map-evidence';
+import { ScanMembership, type ScanMembershipDisplayOutcome } from './scan-membership';
 import { inspectionKeyForResult } from './topology-presentation';
 
 type LiveRelease = 'show-now' | 'deadline' | 'priority-settled' | 'local-connected';
@@ -28,6 +29,12 @@ interface ReleaseLatch<Reason extends PreviewRelease = LiveRelease> {
 type Batch = RemoteEnrichmentBatch<LocalGraph>;
 type SchedulerOptions = Parameters<typeof startRemoteEnrichment<LocalGraph>>[0];
 export type PreviewScanStatus = Pick<Batch, 'inventory' | 'counts' | 'paused' | 'preview' | 'finish'>;
+interface PreviewDiscoveryScope {
+  readonly members: ScanMembership['members'];
+  readonly localMembers: ScanMembership['localMembers'];
+  readonly outcomes: ReadonlyMap<string, ScanMembershipDisplayOutcome>;
+  readonly issues: Batch['results'];
+}
 interface PreviewPatchOptions { isCurrent(): boolean; applied?(): void }
 
 export interface PreviewRenderer {
@@ -91,7 +98,7 @@ export interface PreviewCallbacks {
   startupLocals?(snapshot: LocalSnapshot): void;
   /** Reject a startup owner result superseded by a local save, without rejecting inventory membership. */
   acceptStartupOwner?(key: string): boolean;
-  progress(graph: LocalGraph, batch: Batch): void;
+  progress(graph: LocalGraph, batch: Batch, discoveryScope?: PreviewDiscoveryScope): void;
   painted(): void;
   settled(empty: PreviewEmpty): void;
   failed(): void;
@@ -248,6 +255,7 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
   let settled = false;
   let frozen = false;
   let last: PreviewScanStatus | undefined;
+  let lastDiscoveryScope: PreviewDiscoveryScope | undefined;
   let pendingTerminalApply: Batch | undefined;
   let cache: PreviewCache | undefined;
   let cacheFailed = false;
@@ -365,6 +373,11 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
 
   const unsubscribe = latch.onRelease(present);
 
+  function reportProgress(batch: Batch) {
+    if (lastDiscoveryScope) callbacks.progress(graph, batch, lastDiscoveryScope);
+    else callbacks.progress(graph, batch);
+  }
+
   function launch(): ReturnType<typeof startRemoteEnrichment<LocalGraph>> {
     const withheld = { pending: 0, read: 0, partial: 0, unsuccessful: 0, unreachable: 0,
       unresolved: 0, invalid: 0, lookupFailed: 0, noRoute: 0 };
@@ -372,6 +385,10 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
     // not suppress follow-ups: this scheduler knows its own fresh local keys.
     const replace = liveOwnedByRenderer;
     const inventory = replace ? new Map<string, LocalGraphNode>() : graph.nodes;
+    // A reconnect keeps the mounted graph, including cards from the cancelled
+    // pass. Project fresh accepted deltas for Discovery only, never for routing,
+    // scheduling, removal or scene publication.
+    const discoveryMembership = replace ? new ScanMembership() : undefined;
 
     function acceptedBatch(batch: Batch): Batch {
       const accepted = callbacks.acceptStartupOwner ? batch.results.filter(result => {
@@ -414,6 +431,11 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
             inventory: batch.inventory, counts: batch.counts, paused: batch.paused,
             ...(batch.preview ? { preview: batch.preview } : {}), ...(batch.finish ? { finish: batch.finish } : {})
           };
+          if (discoveryMembership) {
+            discoveryMembership.accept(batch);
+            lastDiscoveryScope = { members: discoveryMembership.members, localMembers: discoveryMembership.localMembers,
+              outcomes: discoveryMembership.presentationOutcomes, issues: discoveryMembership.issues };
+          }
           let progressDelivered = false;
           if (liveOwnedByRenderer && (replace || batch[addressSession])) {
             const patch = { ...batch, ...(replace ? { refresh: true } : {}) };
@@ -440,7 +462,7 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
           rememberedStartup?.accepted(graph, batch);
           evaluate();
           present();
-          if (!controller.signal.aborted) callbacks.progress(graph, batch);
+          if (!controller.signal.aborted) reportProgress(batch);
           progressDelivered = true;
           settle();
         } catch { fail(); }
@@ -498,7 +520,7 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
       view.setRefreshMount?.(mountRefreshed);
       evaluate();
       present();
-      if (last && !controller.signal.aborted) callbacks.progress(graph, { ...last, discoveries: [], results: [] });
+      if (last && !controller.signal.aborted) reportProgress({ ...last, discoveries: [], results: [] });
       settle();
     },
     freeze() { frozen = true; rememberedStartup?.suspend(true); run.freeze(); },
@@ -515,6 +537,7 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
       if (restart) {
         settled = false;
         last = undefined;
+        lastDiscoveryScope = undefined;
         pendingTerminalApply = undefined;
         rememberedStartup?.restart();
         if (!liveOwnedByRenderer) graph = buildLocalGraph({ locals: [] });

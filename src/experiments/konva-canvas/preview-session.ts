@@ -50,6 +50,7 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
   let visibilityEpoch = 0;
   let initialRead: ReturnType<typeof startRememberedRead>;
   let state: RememberedViewState | undefined;
+  let publishedHistoryWarnings = 0;
   let preview: LiveRun | RememberedRun | undefined;
   let canvas: Canvas | undefined;
   let destinations: ReadonlyMap<string, string> | undefined;
@@ -60,6 +61,7 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
   let toolbarBinding: ReturnType<typeof toolbarModule.bindCanvasToolbar> | undefined;
   let unbindBackup: (() => void) | undefined;
   let discovery: (() => void) | undefined;
+  let unsubscribeSummary: (() => void) | undefined;
   let refresh: TopologyRefresh | undefined;
   let scene: LocalGraph | undefined;
   let renderers: typeof rendererModule | undefined;
@@ -73,7 +75,13 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
   const bindingChanges = remembered && !rolling ? observeStartupBindingChanges() : undefined;
   const inView = (key: string) => canvas?.ownerInView(key) ?? false;
   const details = localMode && discoveryToggle
-    ? createDiscoveryPanel(root, key => active() && !!canvas?.locateDiscoveryNode(key)) : undefined;
+    ? createDiscoveryPanel(root, key => active() && !!canvas?.locateDiscoveryNode(key), {
+      refreshEnabled: rolling,
+      healthEnabled: rolling && url.searchParams.get('health') !== 'off'
+    }) : undefined;
+  if (details) unsubscribeSummary = details.subscribeSummary(summary => {
+    if (current()) shell.setDiscoverySummary(summary);
+  });
   const onSceneCounts = (event: Event) => {
     const detail = (event as CustomEvent<SceneCounts | undefined>).detail;
     if (!detail) { details?.updateScene(undefined); return; }
@@ -98,6 +106,8 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
     root.removeEventListener(sceneCountsEvent, onSceneCounts);
     destinations = undefined;
     details?.dispose();
+    unsubscribeSummary?.();
+    unsubscribeSummary = undefined;
     if (discoveryToggle) discoveryToggle.hidden = true;
     initialRead?.cancel();
     preview?.cancel();
@@ -138,7 +148,7 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
     awaitStartupReplacement: true,
     startupLocals: snapshot => refresh?.startupLocals(snapshot),
     acceptStartupOwner: key => refresh?.acceptStartupOwner(key) ?? true,
-    progress(graph, batch) {
+    progress(graph, batch, discoveryScope) {
       if (!active()) return;
       scene = graph;
       if (batch.uiDestinations || batch.localSnapshot || batch.discoveries.length || batch.results.length) refresh?.initial(batch);
@@ -156,8 +166,11 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
       // Publish diagnostics behind those patches, including the last batch.
       const updateDetails = () => {
         if (!current()) return;
-        details?.update(graph, batch);
-        details?.updateHistoryWarnings(state?.incompleteHistoryWarnings ?? []);
+        if (discoveryScope) {
+          // The issue snapshot is cumulative: a growing membership can reset the panel's delta cache.
+          details?.update(graph, { ...batch, results: discoveryScope.issues }, discoveryScope.members, discoveryScope.outcomes, discoveryScope.localMembers);
+        } else details?.update(graph, batch);
+        publishHistoryWarnings();
         if (discoveryToggle) discoveryToggle.hidden = false;
       };
       if (!canvas?.replayAfterLayout(updateDetails)) updateDetails();
@@ -175,6 +188,15 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
     },
     failed: fail
   };
+
+  function publishHistoryWarnings() {
+    if (!details || !state || !current()) return;
+    const warnings = state.incompleteHistoryWarnings;
+    // The remembered state only adds new reasons during a session.
+    if (warnings.length <= publishedHistoryWarnings) return;
+    publishedHistoryWarnings = warnings.length;
+    details.updateHistoryWarnings(warnings);
+  }
 
   function bindBackup() {
     if (!active() || !backup || !attached || !view || unbindBackup) return;
@@ -235,11 +257,16 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
               addresses: value => { destinations = value; canvas?.setNodeDestinations(value); },
               publish(batch, isCurrent, applied) {
                 if (!scene || !view || !active()) return;
-                view.renderer.patch(batch, { graph: scene, isCurrent, applied });
+                // RememberedProjection records history warnings when the patch
+                // actually applies. A rolling summary can precede a deferred patch.
+                view.renderer.patch(batch, { graph: scene, isCurrent, applied() {
+                  applied();
+                  publishHistoryWarnings();
+                } });
               },
               summary(batch, members) {
                 if (!scene || !active()) return;
-                details?.update(scene, batch, members);
+                details?.update(scene, batch, members, refresh?.presentationOutcomes, refresh?.presentationLocalMembers);
                 if (batch.finish) {
                   details?.settle();
                   // Attachment installs a renderer but does not mean a stage
@@ -286,7 +313,7 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
                       for (const warning of owner.warnings ?? []) viewState.warn(warning);
                     }
                     for (const warning of evidence.rememberedScanWarnings(batch)) viewState.warn(warning);
-                    details?.updateHistoryWarnings(viewState.incompleteHistoryWarnings);
+                    publishHistoryWarnings();
                   }
                 });
               };
@@ -313,7 +340,7 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
 
     if (!preview && discovery) {
       // Discovery can expose the panel before Konva is available.
-      if (refresh) details?.bindDiagnostics(refresh, (key, sample) => !!canvas?.inspectFault(key, sample));
+      if (refresh) details?.bindDiagnostics(refresh, (key, sample) => active() && !!canvas?.inspectFault(key, sample));
       discovery();
     }
     if (toolbar && !toolbarBinding) toolbarBinding = toolbar.bindCanvasToolbar(root);
@@ -366,6 +393,7 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
     resume() {
       if (!paused || !current() || !options.visible()) return;
       paused = false;
+      details?.resume();
       shell.resume();
       canvas?.resume();
       preview?.resume();
@@ -377,7 +405,7 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
       if (paused) return;
       paused = true;
       visibilityEpoch += 1;
-      details?.close();
+      details?.suspend();
       refresh?.suspend();
       canvas?.suspend();
       toolbarBinding?.suspend();

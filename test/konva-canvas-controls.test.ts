@@ -1,10 +1,10 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { bindCanvasHints, glyph, iconButton, type CanvasIcon } from '../src/experiments/konva-canvas/canvas-controls';
 
 const iconNames: CanvasIcon[] = [
   'pan', 'select', 'undo', 'minus', 'plus', 'fit', 'view', 'arrange', 'more', 'info', 'close',
   'previous', 'next', 'back', 'filter', 'size', 'locate', 'follow', 'action', 'event', 'export',
-  'import', 'clear', 'check', 'arrow-left', 'arrow-right'
+  'import', 'clear', 'check', 'arrow-left', 'arrow-right', 'network', 'warning', 'binding-fault'
 ];
 
 function pointer(type: string, pointerType: string, relatedTarget?: EventTarget | null): Event {
@@ -60,6 +60,7 @@ describe('delegated canvas hints', () => {
     document.body.append(root);
     dispose = bindCanvasHints(root);
   });
+  afterEach(() => dispose());
 
   it('shows a root-contained tooltip for hover and restores descriptions on exit', () => {
     button.setAttribute('aria-describedby', 'existing-description');
@@ -94,6 +95,80 @@ describe('delegated canvas hints', () => {
     expect(root.querySelector('[role="tooltip"]')).toBeNull();
     button.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: document.body }));
     button.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    expect(root.querySelector('[role="tooltip"]')).not.toBeNull();
+  });
+
+  it('refreshes the focused tooltip and describedby when its hint changes', () => {
+    button.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    const previous = root.querySelector<HTMLElement>('[role="tooltip"]')!;
+    expect(previous.textContent).toBe('Zoom in');
+    button.dataset.hint = 'HTTP advertisements only. Health checks disabled.';
+    root.dispatchEvent(new CustomEvent('canvas-hint-update', { detail: button }));
+    const updated = root.querySelector<HTMLElement>('[role="tooltip"]')!;
+    expect(updated).not.toBe(previous);
+    expect(updated.textContent).toContain('Health checks disabled');
+    expect(button.getAttribute('aria-describedby')).toBe(updated.id);
+  });
+
+  it('renders discovery hints as safe structured summaries and updates the focused summary', () => {
+    button.dataset.hintFormat = 'discovery';
+    button.dataset.hintNodes = '12 nodes';
+    button.dataset.hintIssues = '2 warnings';
+    button.dataset.hintFaults = '1 faulty binding';
+    button.dataset.hintScope = 'HTTP advertisements';
+    button.dataset.hintInventory = 'complete';
+    button.dataset.hintInventoryAge = 'just now';
+    button.dataset.hintPassAge = '1 min ago';
+    button.dataset.hintWarnings = '<img src=x onerror=alert(1)>';
+    button.dataset.hint = '12 nodes. HTTP advertisements only. HTTP inventory complete. Full context.';
+    button.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    const tooltip = root.querySelector<HTMLElement>('[role="tooltip"]')!;
+    expect(tooltip.querySelector('.canvas-control-tooltip-count')?.textContent).toBe('12 nodes');
+    expect(tooltip.textContent).toContain('HTTP advertisements');
+    expect([...tooltip.querySelectorAll('.canvas-control-tooltip-row')].map(row => row.textContent)).toEqual([
+      'HTTP inventorycomplete', 'Last inventoryjust now', 'Last pass1 min ago'
+    ]);
+    expect(tooltip.querySelector('.canvas-control-tooltip-warnings')?.textContent).toBe('<img src=x onerror=alert(1)>');
+    expect(tooltip.querySelector('img')).toBeNull();
+    expect(tooltip.querySelector('.canvas-control-tooltip-context')?.textContent).toContain('HTTP advertisements only');
+    const summary = tooltip.querySelector('.canvas-control-tooltip-summary');
+    root.dispatchEvent(new CustomEvent('canvas-hint-update', { detail: button }));
+    expect(tooltip.querySelector('.canvas-control-tooltip-summary')).toBe(summary);
+    button.dataset.hintWarnings = 'Coverage incomplete';
+    root.dispatchEvent(new CustomEvent('canvas-hint-update', { detail: button }));
+    expect(tooltip.querySelector('.canvas-control-tooltip-warnings')?.textContent).toBe('Coverage incomplete');
+    button.dataset.hintNodes = '13 nodes';
+    button.dataset.hint = '13 nodes. HTTP advertisements only. HTTP inventory complete. Full context.';
+    root.dispatchEvent(new CustomEvent('canvas-hint-update', { detail: button }));
+    expect(root.querySelector('[role="tooltip"]')).toBe(tooltip);
+    expect(tooltip.querySelector('.canvas-control-tooltip-count')?.textContent).toBe('13 nodes');
+    expect(tooltip.querySelector('.canvas-control-tooltip-context')?.textContent).toBe(button.dataset.hint);
+    expect(button.getAttribute('aria-describedby')).toBe(tooltip.id);
+  });
+
+  it('retains the same Discovery tooltip in both directions and dismisses on exit or Escape', () => {
+    button.dataset.hintFormat = 'discovery';
+    button.dataset.hintNodes = '2 nodes';
+    button.dataset.hint = '2 nodes. HTTP advertisements only.';
+    button.setAttribute('aria-describedby', 'existing-description');
+    button.dispatchEvent(pointer('pointerover', 'mouse'));
+    const tooltip = root.querySelector<HTMLElement>('[role="tooltip"]')!;
+    button.dispatchEvent(pointer('pointerout', 'mouse', tooltip));
+    tooltip.dispatchEvent(pointer('pointerover', 'mouse', button));
+    tooltip.dispatchEvent(pointer('pointerout', 'mouse', button));
+    button.dispatchEvent(pointer('pointerover', 'mouse', tooltip));
+    expect(root.querySelector('[role="tooltip"]')).toBe(tooltip);
+    expect(button.getAttribute('aria-describedby')).toBe(`existing-description ${tooltip.id}`);
+    button.dispatchEvent(pointer('pointerout', 'mouse', tooltip));
+    tooltip.dispatchEvent(pointer('pointerout', 'mouse', document.body));
+    expect(root.querySelector('[role="tooltip"]')).toBeNull();
+    expect(button.getAttribute('aria-describedby')).toBe('existing-description');
+
+    button.dispatchEvent(pointer('pointerover', 'mouse'));
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(root.querySelector('[role="tooltip"]')).toBeNull();
+    expect(button.getAttribute('aria-describedby')).toBe('existing-description');
+    button.dispatchEvent(pointer('pointerover', 'mouse', document.body));
     expect(root.querySelector('[role="tooltip"]')).not.toBeNull();
   });
 

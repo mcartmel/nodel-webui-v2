@@ -68,7 +68,9 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  user-select: text;
 }
+.canvas-binding-node-name:is(:focus, :hover) { overflow: visible; overflow-wrap: anywhere; text-overflow: clip; white-space: normal; }
 .canvas-binding-host-detail { grid-column: 1 / -1; color: rgb(var(--nodel-muted)); font-size: .75rem; overflow-wrap: anywhere; }
 .canvas-binding-count, .canvas-binding-row-peer, .canvas-binding-evidence, .canvas-binding-row-evidence,
 .canvas-binding-endpoint-label, .canvas-binding-connection, .canvas-binding-constraint { color: rgb(var(--nodel-muted)); }
@@ -191,7 +193,7 @@
 .canvas-binding-address .nodel-collapse-summary { min-block-size: 2rem; }
 .canvas-binding-address .nodel-collapse-content { display: grid; gap: .25rem; padding: .35rem .5rem; }
 .canvas-binding-address :is(.canvas-binding-address-summary, .canvas-binding-address-item, .canvas-binding-address-reason, .canvas-binding-address-caveat) {
-  margin: 0; color: rgb(var(--nodel-muted)); overflow-wrap: anywhere; line-height: 1.35;
+  min-inline-size: 0; margin: 0; color: rgb(var(--nodel-muted)); overflow-wrap: anywhere; line-height: 1.35; user-select: text;
 }
 .canvas-binding-address-caveat { border-inline-start: 2px solid rgb(var(--nodel-border)); padding-inline-start: .4rem; }
 .canvas-binding-wiring-status[data-fault='true'] { font-weight: 600; }

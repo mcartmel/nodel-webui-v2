@@ -112,7 +112,10 @@ try {
     { scheme: 'dark', device: 'mobile', viewport: { width: 390, height: 760 } },
     { scheme: 'light', device: 'desktop', viewport: { width: 1360, height: 840 }, dpr: 2, forcedColors: 'active' }
   ];
-  for (const { scheme, device, viewport, dpr = 1, forcedColors } of profiles) {
+  const only = process.env.KONVA_HEALTH_PROFILE;
+  const selected = only ? profiles.filter(({ scheme, device, forcedColors }) => `${device}-${forcedColors === 'active' ? 'forced' : scheme}` === only) : profiles;
+  assert.ok(selected.length, `Unknown KONVA_HEALTH_PROFILE: ${only}`);
+  for (const { scheme, device, viewport, dpr = 1, forcedColors } of selected) {
     const touch = device === 'mobile';
     const page = await browser.newPage({ viewport, deviceScaleFactor: dpr, hasTouch: touch, isMobile: touch, colorScheme: scheme, forcedColors });
     const auditChurn = device === 'desktop' && scheme === 'light' && !forcedColors;
@@ -411,7 +414,7 @@ try {
 
       const discoveryToggle = page.locator('[data-discovery-toggle]');
       await discoveryToggle.click();
-      await discovery.getByRole('checkbox', { name: 'Background checks' }).uncheck();
+      await discovery.getByRole('switch', { name: 'Background checks' }).uncheck();
       await discoveryToggle.click();
       await clickCard('Owner');
       const chooser = page.locator('#topology-binding-chooser');
@@ -456,7 +459,8 @@ try {
       await refreshRound(refreshBindings, actionReport('ResolutionFailure', 3));
       await discoveryToggle.click();
       await expect(discovery).toBeVisible();
-      await expect(discovery).toContainText(/Binding faults 1/);
+      await expect(discovery.getByRole('button', { name: 'Faults 1' })).toBeVisible();
+      await expect(discoveryToggle).toHaveAccessibleName(/1 faulty binding/);
       const faultWirePixels = await pixels('wires');
       const faultCardPixels = await pixels('cards');
       assert.notEqual(faultWirePixels, wiredWirePixels, 'ResolutionFailure repaints actual custom wire pixels');
@@ -483,7 +487,8 @@ try {
 
       // Inspect through the actual diagnostic row. The exact alias/kind must open
       // the existing binding chooser on the exact Self Link action, not merely select the owner card.
-      const inspect = page.locator('[data-discovery-panel] [data-inspect-owner][data-inspect-alias="Self Link"][data-inspect-kind="action"]');
+      await discovery.locator('[data-issue-faults]:not([hidden]) summary').click();
+      const inspect = discovery.locator('[data-inspect-owner][data-inspect-alias="Self Link"][data-inspect-kind="action"]');
       await expect(inspect).toBeVisible();
       await inspect.click();
       await expect(page.locator('#topology-binding-chooser')).toBeVisible();

@@ -1752,6 +1752,23 @@ describe('TopologyRefresh session', () => {
     expect(page.summary.mock.lastCall?.[1].has(ownerKey)).toBe(true);
   });
 
+  it('notifies diagnostics of the exact noncurrent keys removed by clearing presence', async () => {
+    const page = harness({ background: true, fetch: async url => String(url) === '/REST' ? inventory('Current') : Response.json(
+      String(url).endsWith('/nodeURLs') ? [] : atRest) });
+    page.start([read('Owner'), read('Current')]);
+    await advance(125_000);
+    expect(page.owner()?.presence).toBe('lost');
+    const current = page.owner('Current');
+    expect(current).toBeDefined();
+    page.changed.mockClear();
+    page.refresh.clearPresence();
+    expect(page.owner()).toBeUndefined();
+    expect(page.owner('Current')).toBe(current);
+    expect(page.changed).toHaveBeenCalledExactlyOnceWith(new Set([ownerKey]));
+    page.refresh.clearPresence();
+    expect(page.changed).toHaveBeenCalledTimes(1);
+  });
+
   it('counts a complete omission even if the remembered presence read settles later', async () => {
     const saved = deferred<ReadonlyMap<string, presenceStore.ConfirmedPresence>>();
     vi.spyOn(presenceStore, 'openRememberedPresenceStore').mockReturnValue({ read: () => saved.promise,

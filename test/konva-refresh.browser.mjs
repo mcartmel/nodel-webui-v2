@@ -67,7 +67,7 @@ try {
       const refreshTopology = discovery.locator('[data-refresh-topology]');
       const nodeCounts = discovery.locator('[data-map-stats] tbody tr').nth(0).locator('td');
       const wireCounts = discovery.locator('[data-map-stats] tbody tr').nth(1).locator('td');
-      const scanCounts = discovery.locator('[data-discovery-total]');
+      const scanCounts = discovery.locator('[data-discovery-info-body] [data-discovery-total]');
       const fullRefresh = async () => {
         await expect(refreshTopology).toBeEnabled();
         await refreshTopology.click();
@@ -215,18 +215,19 @@ try {
       await expect.poll(powerStatus).toEqual([true]);
       await expect(nodeCounts).toHaveText(['2', '1', '3']);
       await expect(wireCounts).toHaveText(['0', '1', '1']);
-      await expect(scanCounts).toHaveText('3 on map · 2 admitted · 2 local');
-      await expect(toggle.locator('[data-topology-short-summary]')).toHaveText('2 nodes');
+      await expect(scanCounts).toHaveText('3 on map · 2 in scan · 2 local · 0 other');
+      await expect(toggle.locator('[data-discovery-scan-count] b')).toHaveText('2');
+      await expect(toggle).toHaveAccessibleName(/2 nodes\b/);
       await toggle.click();
       await toggle.click();
-      await expect(scanCounts).toHaveText('3 on map · 2 admitted · 2 local');
+      await expect(scanCounts).toHaveText('3 on map · 2 in scan · 2 local · 0 other');
       await cardPoint('Owner');
       membership = 'local';
       await fullRefresh();
       await expect.poll(powerStatus).toEqual([false]);
       await expect(nodeCounts).toHaveText(['3', '0', '3']);
       await expect(wireCounts).toHaveText(['1', '0', '1']);
-      await expect(scanCounts).toHaveText('3 on map · 3 admitted · 3 local');
+      await expect(scanCounts).toHaveText('3 on map · 3 in scan · 3 local · 0 other');
       const beforeRemote = ownerReads.length;
       membership = 'remote';
       await fullRefresh();
