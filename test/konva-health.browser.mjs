@@ -59,9 +59,13 @@ try {
       ] });
       if (path === '/REST/nodeURLsForNode') return route.fulfill({ json: [] });
       if (path === '/nodes/Owner/REST/remote') return route.fulfill({ json: {
-        actions: { 'Self Link': { node: 'Peer', action: 'On' } },
-        events: { 'Self Link': { node: 'Peer', event: 'Show Ready' } }
+        actions: { 'Self Link': { node: 'Peer', action: 'On' }, 'Dormant Link': { node: 'Missing', action: 'Never' } },
+        events: { 'Self Link': { node: 'Peer', event: 'Show Ready' }, 'Dormant Link': { node: 'Missing', event: 'Never' } }
       } });
+      if (path === '/nodes/Owner/REST/remote/schema') return route.fulfill({ json: { type: 'object', properties: {
+        actions: { type: 'object', properties: { 'Self Link': { type: 'object', properties: { node: { type: 'string' }, action: { type: 'string' } } } } },
+        events: { type: 'object', properties: { 'Self Link': { type: 'object', properties: { node: { type: 'string' }, event: { type: 'string' } } } } }
+      } } });
       if (path === '/nodes/Owner/REST/remoteActions') return route.fulfill({ json: actionRows });
       if (path === '/nodes/Owner/REST/remoteEvents') return route.fulfill({ json: eventRows });
       if (/^\/nodes\/Peer\/REST\/remote$/.test(path)) return route.fulfill({ json: { actions: {}, events: {} } });
@@ -111,6 +115,8 @@ try {
       await clickCard('Owner');
       const chooser = page.locator('#topology-binding-chooser');
       await expect(chooser).toBeVisible();
+      await expect(chooser).not.toContainText('Dormant Link');
+      assert.ok(!requests.some(({ path }) => /\/nodes\/Missing\//.test(path)), 'inactive saved aliases do not trigger node lookups');
       await chooser.getByRole('button', { name: 'Node menu' }).click();
       const refreshBindings = chooser.getByRole('button', { name: 'Refresh bindings', exact: true });
       await expect(refreshBindings).toBeVisible();

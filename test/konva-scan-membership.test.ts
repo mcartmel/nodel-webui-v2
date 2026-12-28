@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { NodelRemoteBindings } from '../src/api/nodel-types';
+import { declaredBindings } from '../src/experiments/konva-canvas/declared-bindings';
 import { maxEnrichmentOwners, ownerFromName, type RemoteInventory } from '../src/experiments/konva-canvas/enrichment-transport';
 import { localNodeKey, prepareRemoteOwnerInspection, type LocalGraph } from '../src/experiments/konva-canvas/local-graph';
 import type { LocalSnapshot } from '../src/experiments/konva-canvas/local-snapshot';
@@ -94,6 +95,46 @@ describe('ScanMembership', () => {
     scan.observations([read('Root', 'local', { actions: { Kept: {}, Gone: {} } })]);
     expect(names(scan)).toEqual(['Root']);
     expect(scan.issues).toEqual([]);
+  });
+
+  it.each(['rolling', 'replacement', 'withheld replacement', 'later rolling'] as const)('cuts only schema-excluded reference paths in %s evidence', mode => {
+    const original = new ScanMembership();
+    original.local(local(['Root']));
+    original.http(inventory(['Advertised']));
+    original.observations([
+      read('Root', 'local', { actions: { Kept: action('Unknown'), Sibling: action('Shared'), Gone: action('Detached'),
+        AlsoGone: action('Shared'), LocalAd: action('Advertised'), Dispute: action('Disputed'), DISPUTE: action('Other') },
+      events: { Kept: { node: 'Event Only', event: 'Changed' } } }),
+      read('Detached', 'remote', { actions: { Child: action('Descendant') } })
+    ]);
+    const actionDefinition = { type: 'object', properties: { node: { type: 'string' }, action: { type: 'string' } } };
+    const partial = read('Root', 'local', declaredBindings({ actions: { Kept: { action: 'Run' }, Gone: action('Detached') }, events: {} },
+      { type: 'object', properties: { actions: { type: 'object', properties: { 'K-ept': actionDefinition, Sibling: actionDefinition } } } }));
+    expect(partial.outcome).toBe('partial');
+    const scan = mode === 'rolling' ? original : new ScanMembership();
+    if (mode !== 'rolling') {
+      scan.local(local(['Root']));
+      scan.http(inventory(['Advertised']));
+      if (mode !== 'later rolling') {
+        scan.observations([partial]);
+        scan.stageRemovalExclusions(original, partial);
+      }
+      scan.inheritRemoval(original, new Set(mode === 'withheld replacement' ? [key('Root')] : []));
+    }
+    if (mode === 'withheld replacement') {
+      expect(scan.removalMembers).toEqual(original.removalMembers);
+      expect(names(scan)).toEqual(['Advertised', 'Root']);
+      return;
+    }
+    if (mode !== 'replacement') {
+      expect(scan.changesReferences({ ...partial, issues: ['identity-conflict'] })).toBe(false);
+      expect(scan.changesReferences(partial)).toBe(true);
+      scan.observations([partial]);
+    }
+    expect(scan.removalMembers).toEqual(new Set(['Root', 'Advertised', 'Shared', 'Unknown'].map(key)));
+    expect(names(scan)).toEqual(mode === 'rolling' ? ['Advertised', 'Root', 'Shared', 'Unknown'] : ['Advertised', 'Root']);
+    expect(scan.changesReferences(partial)).toBe(false);
+    expect(scan.counts.partial).toBe(1);
   });
 
   it('preserves known local and HTTP membership on incomplete or failed inventories', () => {

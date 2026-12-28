@@ -1,7 +1,8 @@
 import { isUsableNodeName } from '../../utils/node-name';
+import { isUndeclaredAlias } from './declared-bindings';
 import {
   localGraphBindingId, localGraphExactAssignment, localGraphNodeId, localGraphOwnerIndex, localGraphPortId, localNodeKey,
-  removeLocalGraphConnection, replaceLocalGraphOwnerDiagnostics, writeLocalGraphConnection,
+  preparedOwnerDeclaredAliases, removeLocalGraphConnection, replaceLocalGraphOwnerDiagnostics, writeLocalGraphConnection,
   type LocalGraph, type LocalGraphConnection, type LocalGraphMutation, type LocalGraphNode, type LocalGraphPort
 } from './local-graph';
 import { decodeRememberedAssignment } from './remembered-map-model';
@@ -69,23 +70,33 @@ function inspect(result: Extract<Result, { outcome: 'read' | 'partial' }>) {
     ownerKey: owner.key, kind: row.kind, alias: row.alias, targetKey: target.key, endpoint: endpoint.name
   }));
   return { node: validOwner ? node : undefined, conflicts, assignments, partial, incomplete: prepared.incompleteAssignments,
-    complete: !partial && cacheable && !result.issues.includes('identity-conflict') };
+    complete: !partial && cacheable && !result.issues.includes('identity-conflict'), declared: preparedOwnerDeclaredAliases(result) };
 }
 
 /** An order-independent semantic key for an accepted attempt, not a freshness key.
  * URLs, runtime arguments, timing and retry history are not needed for graph publication. */
 export function resultKey(result: Result): string {
+  return semanticKey(result, true);
+}
+
+/** Health follows the existing read/assignment identity, not optional schema evidence. */
+export function healthScopeKey(result: Result): string {
+  return semanticKey(result, false);
+}
+
+function semanticKey(result: Result, includeDeclarations: boolean): string {
   const common = [result.owner.id, result.owner.key, result.owner.name, result.outcome, result.lookupState,
     // undefined leaves previous evidence in place; null revokes it.
     result.hostEvidence === undefined ? [] : [result.hostEvidence], [...new Set(result.issues)].sort(compare)];
   if (result.outcome === 'cutoff') return JSON.stringify(common);
   if (result.outcome === 'unsuccessful') return JSON.stringify([...common, result.source, result.reason]);
-  const { node, conflicts, assignments, partial, complete } = inspect(result);
+  const { node, conflicts, assignments, partial, complete, declared } = inspect(result);
   const rows = [...assignments.values()].sort((a, b) => compare(a.row.id, b.row.id)).map(({ row, alias, endpoint, target, targetName, endpointName }) =>
     [row.id, row.alias, row.fromPortId, row.toPortId, alias.name, endpoint.name, target.name, targetName, endpointName]);
   const disputes = conflicts.map(({ kind, alias, rows: count }) => JSON.stringify([kind, alias, count])).sort(compare);
+  const aliasKeys = includeDeclarations && declared ? [[...declared.actions].sort(compare), [...declared.events].sort(compare)] : undefined;
   return JSON.stringify([...common, result.source, complete, partial, node?.bindingsRead, node?.localReadFailure,
-    node?.bindingCounts?.set, node?.bindingCounts?.total, result.prepared.incompleteAssignments, disputes, rows]);
+    node?.bindingCounts?.set, node?.bindingCounts?.total, result.prepared.incompleteAssignments, disputes, rows, aliasKeys]);
 }
 
 // Same public status/failure vocabulary as applyPreviewOwnerResult. In contrast
@@ -178,7 +189,7 @@ export function reconcileOwner(graph: LocalGraph, result: Result): OwnerGraphMut
   for (const id of owned) {
     if (read?.assignments.has(id)) continue;
     const row = graph.connections.get(id)!;
-    if (read?.complete) {
+    if (read?.complete || isUndeclaredAlias(read?.declared, row.kind, row.alias)) {
       touchEndpoints(row, true);
       removeLocalGraphConnection(graph, row);
       removedConnectionIds.add(id);

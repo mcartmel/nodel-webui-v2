@@ -5,7 +5,7 @@ import { localNodeUrl, remoteNodeEndpoint } from '../../utils/urls';
 import { isUsableNodeName } from '../../utils/node-name';
 import { javaSimpleNameKey } from './local-simple-name';
 import type { EnrichmentLimiter } from './enrichment-limiter';
-import { enrichmentReadFailure, EnrichmentResponseLimit, fetchEnrichmentJson, InvalidEnrichmentJson } from './enrichment-transport';
+import { enrichmentReadFailure, EnrichmentResponseLimit, fetchEnrichmentJson, InvalidEnrichmentJson, withSchemaRead } from './enrichment-transport';
 
 export const localSnapshotBudgetMs = 10_000;
 const ownerBudgetMs = 3_000;
@@ -169,7 +169,7 @@ async function bindingsAt(url: string, signal: AbortSignal) {
   signal.throwIfAborted();
   const bindings = decodeRemoteBindings(value, 'GET local REST/remote');
   freezeJson(bindings);
-  return bindings;
+  return withSchemaRead(bindings, fetch, url, true, () => true);
 }
 
 /** One inventory operation; the shared scheduler owns timeouts and assignment dispatch. */

@@ -6,7 +6,7 @@ import { ScanMembership } from './scan-membership';
 import { NodePresence } from './node-presence';
 import type { LocalSnapshot } from './local-snapshot';
 import { OwnerHealth } from './owner-health';
-import { resultKey } from './owner-reconciliation';
+import { healthScopeKey, resultKey } from './owner-reconciliation';
 import { RefreshTransport } from './refresh-transport';
 import { RefreshQueue, type RefreshJob, type RefreshStatusKind, type RefreshOutcome } from './refresh-queue';
 import { RememberedScanEvidence } from './remembered-map-evidence';
@@ -51,7 +51,7 @@ export class TopologyRefresh implements TopologyDiagnostics {
   readonly #work = new Map<string, ReadonlySet<RefreshStatusKind>>();
   readonly #queue = new RefreshQueue({ run: (job, signal) => this.#run(job, signal), retryAt: key => this.#transport.retryAt(key),
     inView: key => this.output.inView?.(key) ?? false });
-  readonly #config = new Map<string, string>();
+  readonly #config = new Map<string, { publication: string; health: string }>();
   // Dirty owners are still due for configuration retries. Removal waits only
   // for the first settled attempt covering the latest save, not all retries.
   readonly #dirty = new Map<string, number>();
@@ -302,6 +302,7 @@ export class TopologyRefresh implements TopologyDiagnostics {
   }
 
   #invalidate(key: string) {
+    this.#transport.discardSchema(key);
     this.#versions.set(key, (this.#versions.get(key) ?? 0) + 1);
     this.#config.delete(key);
     this.#revokeHealth(key);
@@ -326,18 +327,18 @@ export class TopologyRefresh implements TopologyDiagnostics {
           ...(result.hostEvidence === undefined ? {} : { hostEvidence: result.hostEvidence }) });
       }
     } else if (result.outcome === 'unsuccessful' && result.reason === 'no-route') this.#presence.unresolved(key);
-    const signature = resultKey(result);
+    const health = healthScopeKey(result);
     const membership = this.#pendingLedger ?? this.#ledger;
     // Until local ownership is established a remote result cannot inherit a
     // previous scan's same-name local route (or its credential scope).
     const route = this.scanning && result.source === 'remote' && membership.inventory.local !== 'known'
       ? undefined : this.#transport.routeIdentity(key);
-    const changed = this.#config.get(key) !== signature || !this.#routes.has(key) || this.#routes.get(key) !== route;
+    const changed = this.#config.get(key)?.health !== health || !this.#routes.has(key) || this.#routes.get(key) !== route;
+    this.#config.set(key, { publication: resultKey(result), health });
     // Only a new, authoritative configuration read in a freshly resolved
     // transport epoch may establish a new baseline for a reset sequence.
     const reset = changed || (newPass && result.outcome === 'read' && this.#health.needsRevalidation(key));
     if (reset) {
-      this.#config.set(key, signature);
       this.#routes.set(key, route);
       this.#work.set(key, this.checkHealth && route ? this.#health.configure(key, result) : new Set());
     }
@@ -556,7 +557,7 @@ export class TopologyRefresh implements TopologyDiagnostics {
       // Discovery may already have cleared the previous glyph (even in
       // this very batch). An identical winning result must restore it.
       for (const row of batch.discoveries) if (row.hostEvidence === null) clearedHosts.add(row.owner.key);
-      const changed = results.filter(result => this.#config.get(result.owner.key) !== resultKey(result) ||
+      const changed = results.filter(result => this.#config.get(result.owner.key)?.publication !== resultKey(result) ||
         (result.hostEvidence && clearedHosts.has(result.owner.key)));
       // The renderer can defer reading a batch until drag/save completion.
       // Revalidate just the affected owners, not the whole pass: skipping the
@@ -576,7 +577,10 @@ export class TopologyRefresh implements TopologyDiagnostics {
           const accepted = this.output.accepted?.(result) !== false;
           if (result.outcome !== 'cutoff' && result.source === 'local') this.#settleSave(key, revision, accepted && result.outcome === 'read');
           if (!accepted) { withheld.add(key); this.#invalidate(key); }
-          else this.#observe(result, true);
+          else {
+            next.stageRemovalExclusions(this.#ledger, result);
+            this.#observe(result, true);
+          }
           keys.add(key);
         }
         if (batch.finish) {
@@ -739,11 +743,12 @@ export class TopologyRefresh implements TopologyDiagnostics {
     const background = priority === 'background' || priority === 'inspector';
     if (!owner || (background && this.#outage && !this.scanning)) return false;
     const generation = this.#generation;
-    const signature = this.#config.get(key);
+    const scope = kind === 'bindings' ? 'publication' : 'health';
+    const signature = this.#config.get(key)?.[scope];
     const version = this.#versions.get(key);
     const saveRevision = this.#dirty.get(key);
     const current = () => !signal.aborted && generation === this.#generation && this.output.active() &&
-      version === this.#versions.get(key) && signature === this.#config.get(key);
+      version === this.#versions.get(key) && signature === this.#config.get(key)?.[scope];
     const keys = new Set([key]);
     if (kind !== 'bindings') {
       if (!signature || !this.checkHealth || !this.#work.get(key)?.has(kind) ||

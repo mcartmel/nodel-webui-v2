@@ -271,6 +271,7 @@ async function installGuard(
 ) {
   const requests: RequestRecord[] = [];
   const emptyDiscoveryNames = new Set(options.emptyDiscoveryNames ?? []);
+  const remoteOwners = new Set<string>();
   await page.route('**/*', async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -290,6 +291,25 @@ async function installGuard(
     }
     const record = { method: request.method(), pathname: url.pathname, search: url.search };
     requests.push(record);
+    if (request.method() === 'GET' && /^\/nodes\/[^/]+\/REST\/remote\/schema$/.test(url.pathname)) {
+      const owner = decodeURIComponent(url.pathname.split('/')[2] ?? '');
+      if (!remoteOwners.has(owner)) {
+        await route.abort('blockedbyclient');
+        throw new Error(`Schema lookup without a fixture remote read blocked: ${owner}`);
+      }
+      await route.fulfill(jsonResponse({}));
+      return;
+    }
+    if (request.method() === 'GET' && /^\/nodes\/[^/]+\/REST\/remote$/.test(url.pathname)) remoteOwners.add(decodeURIComponent(url.pathname.split('/')[2] ?? ''));
+    if (request.method() === 'GET' && /^\/nodes\/[^/]+\/REST\/remote(?:Actions|Events)$/.test(url.pathname)) {
+      const owner = decodeURIComponent(url.pathname.split('/')[2] ?? '');
+      if (!remoteOwners.has(owner)) {
+        await route.abort('blockedbyclient');
+        throw new Error(`Binding status lookup without a fixture remote read blocked: ${owner}`);
+      }
+      await route.fulfill(jsonResponse({}));
+      return;
+    }
     if (request.method() !== 'GET') {
       if (request.method() === 'POST' && url.pathname === '/REST/nodeURLsForNode') {
         const body = request.postDataJSON() as { name?: unknown };
@@ -463,6 +483,8 @@ async function installExactEnrichmentFixture(page: Page, remoteOrigin: string, r
         'Call Alpha': { node: 'Alpha', action: 'Prepare' },
         'Call Beta': { node: 'Beta', action: 'Prepare' }
       } }));
+    } else if (url.pathname === '/nodes/Owner/REST/remote/schema' && request.method() === 'GET') {
+      await route.fulfill(jsonResponse({}));
     } else if (url.pathname === '/REST/nodeURLsForNode' && request.method() === 'POST') {
       const body = request.postDataJSON() as { name?: unknown };
       const name = body.name;
@@ -759,13 +781,15 @@ async function openLocalFixture(page: Page, requests: RequestRecord[]) {
   const expectedRequests: RequestRecord[] = [
     { method: 'GET', pathname: '/REST', search: '' },
     ...['Controller', 'IdleLocal', 'Scheduler', 'TouchPanel'].map((name) => ({ method: 'GET', pathname: `/nodes/${name}/REST/remote`, search: '' })),
+    ...['Controller', 'Scheduler', 'TouchPanel'].map((name) => ({ method: 'GET', pathname: `/nodes/${name}/REST/remote/schema`, search: '' })),
     { method: 'POST', pathname: '/REST/nodeURLsForNode', search: '' }
   ];
   // Current-recipe action inspection is scheduled only if the fixture's live
   // status response advertises it; keep both complete request traces exact.
-  expect([expectedRequests, [...expectedRequests,
+  const sortRequests = (records: RequestRecord[]) => [...records].sort((a, b) => `${a.method} ${a.pathname}${a.search}`.localeCompare(`${b.method} ${b.pathname}${b.search}`));
+  expect([sortRequests(expectedRequests), sortRequests([...expectedRequests,
     { method: 'GET', pathname: '/nodes/Controller/REST/remoteActions', search: '' }
-  ]]).toContainEqual(requests);
+  ])]).toContainEqual(sortRequests(requests));
 }
 
 async function installLocalFixture(page: Page, options: { stalledOwners?: string[]; inventoryStatus?: number; emptyInventory?: boolean; inventory?: { nodes: Record<string, unknown> } } = {}) {
@@ -1304,6 +1328,10 @@ test('local preview paints a connected group before held HTTP inventory and pres
       await route.fulfill(jsonResponse({ actions: { 'Run Scheduler': { node: 'Scheduler', action: 'Run' } } }));
     } else if (url.pathname === '/nodes/Scheduler/REST/remote' && request.method() === 'GET') {
       await route.fulfill(jsonResponse({ events: { 'Controller Ready': { node: 'Controller', event: 'Ready' } } }));
+    } else if ((url.pathname === '/nodes/Controller/REST/remote/schema' || url.pathname === '/nodes/Scheduler/REST/remote/schema') && request.method() === 'GET') {
+      await route.fulfill(jsonResponse({ unavailable: true }, 404));
+    } else if ((url.pathname === '/nodes/Controller/REST/remoteActions' || url.pathname === '/nodes/Scheduler/REST/remoteEvents') && request.method() === 'GET') {
+      await route.fulfill(jsonResponse({}));
     } else {
       await route.abort('blockedbyclient');
       throw new Error(`Unexpected preview fixture request ${request.method()} ${url.pathname}`);
@@ -2690,7 +2718,9 @@ test('local mode uses scoped GETs, renders local/reference cards and direct wire
   expect(finalHeaderScene).toEqual(initialHeaderScene.cards.map(({ title, position, size }) => ({ title, position, size })));
   expect(requests.map(({ method, pathname }) => `${method} ${pathname}`)).toEqual([
     'GET /REST', 'GET /nodes/Controller/REST/remote', 'GET /nodes/IdleLocal/REST/remote',
-    'GET /nodes/Scheduler/REST/remote', 'GET /nodes/TouchPanel/REST/remote', 'POST /REST/nodeURLsForNode'
+    'GET /nodes/Scheduler/REST/remote', 'GET /nodes/TouchPanel/REST/remote',
+    'GET /nodes/Controller/REST/remote/schema', 'GET /nodes/Scheduler/REST/remote/schema', 'GET /nodes/TouchPanel/REST/remote/schema',
+    'POST /REST/nodeURLsForNode'
   ]);
 
   const labels = await page.evaluate(() => (window as Window & { __konvaLabels?: Array<{ text: string; x: number; y: number }> }).__konvaLabels ?? []);
@@ -2750,7 +2780,7 @@ test('local mode uses scoped GETs, renders local/reference cards and direct wire
   expect(selectedLoop.toSocket.fill).toBe(selectedLoop.action);
   expect(selectedLoop.toSocket.stroke).toBe(selectedLoop.action);
   expect(selectedLoop.otherSocket.fill).not.toBe(selectedLoop.action);
-  expect(requests).toHaveLength(6);
+  expect(requests).toHaveLength(9);
 });
 
 test('physical direct-wire selection keeps a shared socket highlighted through theme and view reset', async ({ page }) => {
@@ -2888,12 +2918,10 @@ test('physical direct-wire selection keeps a shared socket highlighted through t
   expect(reset.wires.bravo.click.y).toBeGreaterThanOrEqual(0);
   expect(reset.wires.bravo.click.y).toBeLessThan(reset.viewport.height);
   assertSelection(reset, 'bravo');
-  expect(requests).toEqual([
-    { method: 'GET', pathname: '/REST', search: '' },
-    { method: 'GET', pathname: '/nodes/Alpha/REST/remote', search: '' },
-    { method: 'GET', pathname: '/nodes/Bravo/REST/remote', search: '' },
-    { method: 'POST', pathname: '/REST/nodeURLsForNode', search: '' }
-  ]);
+  expect(requests.map(({ method, pathname, search }) => `${method} ${pathname}${search}`).sort()).toEqual([
+    'GET /REST', 'GET /nodes/Alpha/REST/remote', 'GET /nodes/Bravo/REST/remote',
+    'GET /nodes/Alpha/REST/remote/schema', 'GET /nodes/Bravo/REST/remote/schema', 'POST /REST/nodeURLsForNode'
+  ].sort());
 });
 
 async function assertLocalLoopFitsViewport(page: Page): Promise<void> {
@@ -2953,7 +2981,10 @@ test('local stage mount failure remains visible and explicit navigation returns 
   // A zero-delay mount failure can abort discovery before all owners start.
   const budget = await page.evaluate(() => window.topologyStartupShell!.previewDeadline - performance.timeOrigin);
   expect(requests.filter(({ pathname }) => pathname === '/REST')).toHaveLength(1);
-  if (budget === 3000) expect(requests).toHaveLength(6);
+  if (budget === 3000) {
+    expect(requests.filter(({ pathname }) => !pathname.endsWith('/REST/remote/schema'))).toHaveLength(6);
+    expect(requests.filter(({ pathname }) => pathname.endsWith('/REST/remote/schema'))).toHaveLength(3);
+  }
 
   const requestsAtSwitch = [...requests];
   await page.goto('/topology-canvas.html?source=synthetic&nodes=9');
@@ -3296,11 +3327,10 @@ test('event binding keeps Example 2.LogLevel directed to Example Frontend.Preset
   await page.mouse.click(pick.x, pick.y);
   await expect(page.locator('#topology-binding-chooser').getByRole('heading', { name: 'Binding details' })).toBeVisible();
   await expect(page.locator('.canvas-binding-alias')).toContainText('Preset');
-  expect(requests).toEqual([
-    { method: 'GET', pathname: '/REST', search: '' },
-    { method: 'GET', pathname: '/nodes/Example2/REST/remote', search: '' },
-    { method: 'GET', pathname: '/nodes/ExampleFrontend/REST/remote', search: '' }
-  ]);
+  expect(requests.map(({ method, pathname, search }) => `${method} ${pathname}${search}`).sort()).toEqual([
+    'GET /REST', 'GET /nodes/Example2/REST/remote', 'GET /nodes/ExampleFrontend/REST/remote',
+    'GET /nodes/ExampleFrontend/REST/remote/schema'
+  ].sort());
 });
 
 test('Room Controller action and event aliases keep typed direction and paint through a card drag', async ({ page }) => {
@@ -3450,11 +3480,10 @@ test('Room Controller action and event aliases keep typed direction and paint th
   await selectTheme(page, 'light');
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
   await screenshots('light-selected-projector-event-dragged');
-  expect(requests).toEqual([
-    { method: 'GET', pathname: '/REST', search: '' },
-    { method: 'GET', pathname: '/nodes/Projector/REST/remote', search: '' },
-    { method: 'GET', pathname: '/nodes/RoomController/REST/remote', search: '' }
-  ]);
+  expect(requests.map(({ method, pathname, search }) => `${method} ${pathname}${search}`).sort()).toEqual([
+    'GET /REST', 'GET /nodes/Projector/REST/remote', 'GET /nodes/RoomController/REST/remote',
+    'GET /nodes/Projector/REST/remote/schema', 'GET /nodes/RoomController/REST/remote/schema'
+  ].sort());
 });
 
 test('cold BFCache preserves the in-flight local request and accepts its binding after back navigation', async ({ page }) => {

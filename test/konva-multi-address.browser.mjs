@@ -42,6 +42,7 @@ async function runFixture(origin, { multiAddress, remembered = false }) {
         localOwnerReads.push(url.pathname);
         return route.fulfill({ json: { actions: {}, events: {} } });
       }
+      if (/^\/nodes\/(?:Owner|Peer)\/REST\/remote\/schema$/.test(url.pathname) && request.method() === 'GET') return route.fulfill({ status: 404 });
       errors.push(`Unexpected loopback REST request ${request.method()} ${url.pathname}`);
       return route.abort();
     }
@@ -54,6 +55,9 @@ async function runFixture(origin, { multiAddress, remembered = false }) {
       const selectedAddressIndex = multiAddress ? (comparison === 'failover' ? 0 : 2) : 0;
       if (addressIndex === selectedAddressIndex) return route.fulfill({ status: 200, json: { nodes: {} } });
       return route.abort('failed');
+    }
+    if (addressIndex >= 0 && url.pathname === '/nodes/Owner/REST/remote/schema' && request.method() === 'GET') {
+      return route.fulfill({ status: 404, headers: { 'access-control-allow-origin': origin } });
     }
     if (addressIndex >= 0 && /^\/nodes\/Owner\/REST\/(?:remote|remoteActions|remoteEvents)$/.test(url.pathname) && request.method() === 'GET') {
       if (url.pathname.endsWith('/remoteActions') || url.pathname.endsWith('/remoteEvents')) {
@@ -328,6 +332,7 @@ async function runMixedInventoryRegression(origin) {
         ] });
       }
       if (url.pathname === '/REST/nodeURLsForNode') return route.fulfill({ json: [] });
+      if (url.pathname === '/nodes/Alpha/REST/remote/schema' || url.pathname === '/nodes/Beta/REST/remote/schema') return route.fulfill({ status: 404 });
       if (url.pathname === '/nodes/Local/REST/remote') return route.fulfill({ json: { actions: {}, events: {} } });
       if (url.pathname === '/nodes/Local/REST/remoteActions' || url.pathname === '/nodes/Local/REST/remoteEvents') {
         return route.fulfill({ json: {} });

@@ -1,5 +1,7 @@
 import { expect, it, vi } from 'vitest';
-import { buildLocalGraph, localNodeKey, prepareRemoteOwnerInspection, type LocalGraph } from '../src/experiments/konva-canvas/local-graph';
+import { declaredBindings } from '../src/experiments/konva-canvas/declared-bindings';
+import { buildLocalGraph, localGraphBindingId, localNodeKey, prepareRemoteOwnerInspection, type LocalGraph } from '../src/experiments/konva-canvas/local-graph';
+import { rememberedOwnerEvidence } from '../src/experiments/konva-canvas/remembered-map-evidence';
 import { assignmentKey, type RememberedAssignment } from '../src/experiments/konva-canvas/remembered-map-model';
 import { RememberedOverlay } from '../src/experiments/konva-canvas/remembered-map-overlay';
 import { graphIdForKey, rememberedEdgeId, RememberedProjection } from '../src/experiments/konva-canvas/remembered-projection';
@@ -19,6 +21,36 @@ function refresh(input: Partial<RemoteEnrichmentBatch<LocalGraph>>): RemoteEnric
     inventory: { coverage: 'HTTP advertisements only', state: 'complete', local: 'known', rows: 0, discardedRows: 0, advertised: 0, omittedAdmissions: 0 },
     counts: { total: 0, pending: 0, read: 0, partial: 0, unsuccessful: 0, unreachable: 0, unresolved: 0, invalid: 0, lookupFailed: 0, noRoute: 0 }, ...input };
 }
+
+it.each(['startup', 'refresh'] as const)('removes schema-excluded wires from remembered %s while retaining an active unknown', phase => {
+  const state = new RememberedViewState();
+  const stage = vi.spyOn(state, 'stage');
+  const project = new RememberedProjection(state, () => true);
+  const active = wire(a, b, 'Active'), inactive = wire(a, b, 'Inactive'), cachedOnly = wire(a, b, 'Cached Only');
+  project.observeHistory({ cards: [a, b], assignments: [active, inactive, cachedOnly] });
+  expect(project.take(720, place).wires).toHaveLength(3);
+  const graph = buildLocalGraph({ locals: [{ name: a.name, readState: 'read', actions: phase === 'refresh'
+    ? [active, inactive].map(row => ({ alias: row.alias, node: b.name, endpoint: row.endpoint })) : [] }] });
+  const result = { owner: owner(a), lookupState: 'found', source: 'local', issues: [], attempts: [],
+    ...prepareRemoteOwnerInspection(owner(a), declaredBindings({
+      actions: { Active: { action: active.endpoint }, Inactive: { node: b.name, action: inactive.endpoint } }, events: {}
+    }, { type: 'object', properties: { actions: { type: 'object', properties: {
+      Active: { type: 'object', properties: { node: { type: 'string' }, action: { type: 'string' } } }
+    } } } })) } as const;
+  expect(result.outcome).toBe('partial');
+  let cut;
+  if (phase === 'startup') project.attach(graph, [rememberedOwnerEvidence(result)], 20);
+  else {
+    project.attach(graph, [], 10);
+    project.take(720, place);
+    cut = project.patch(refresh({ results: [result] }), 20);
+    expect(graph.connections.get(localGraphBindingId(a.key, 'action', active.alias))?.historical).toBe(true);
+    expect(graph.connections.has(localGraphBindingId(a.key, 'action', inactive.alias))).toBe(false);
+  }
+  expect(project.take(720, place, 8, 32, true, cut).wires).toEqual([{ id: edgeId(inactive) }, { id: edgeId(cachedOnly) }]);
+  expect([...project.arrangementGraph().connections.values()].map(row => row.alias)).toEqual([active.alias]);
+  expect(stage.mock.lastCall?.[0].assignments).toEqual(new Map([[assignmentKey(inactive), null], [assignmentKey(cachedOnly), null]]));
+});
 
 it('removes shared incident wires only once and preserves unrelated endpoint ports', () => {
   const forgotten = [wire(a, b, 'Connect'), wire(a, a, 'Loop'), wire(b, c, 'Share'), wire(c, b, 'Receive', 'event')];

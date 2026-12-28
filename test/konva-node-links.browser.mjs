@@ -40,6 +40,7 @@ try {
           { node: nodeName, address: `${remoteOrigin}/nodes/${nodeName}/`, host: 'topology-remote.invalid' }
         ] });
         if (url.pathname === '/REST/nodeURLsForNode') return route.fulfill({ json: [] });
+        if (url.pathname === '/nodes/Owner/REST/remote/schema') return route.fulfill({ status: 404 });
         if (url.pathname === '/nodes/Owner/REST/remote') return route.fulfill({ json: { actions: {
           FollowLink: { node: nodeName, action: 'Receive' }, SearchFallback: { node: 'MissingNode', action: 'Receive' }
         }, events: {} } });

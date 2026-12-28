@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildLocalGraph, localNodeKey, prepareRemoteOwnerInspection } from '../src/experiments/konva-canvas/local-graph';
+import { declaredBindings } from '../src/experiments/konva-canvas/declared-bindings';
 import { directCurves } from '../src/experiments/konva-canvas/direct-wires';
 import { createIndexedDbRememberedAdapter, createMemoryRememberedAdapter, RememberedAdapterError, rememberedRowBytes } from '../src/experiments/konva-canvas/remembered-map-adapter';
 import { rememberedOwnerEvidence, RememberedScanEvidence, rememberedScanWarnings, startRememberedScanStream, type RememberedScanBatch } from '../src/experiments/konva-canvas/remembered-map-evidence';
@@ -706,6 +707,35 @@ describe('remembered store', () => {
 });
 
 describe('live evidence and history overlay', () => {
+  it('fences late history for schema-excluded aliases without treating partial coverage as a complete read', () => {
+    const kept = wire(), excluded = wire('Old alias'), lateExcluded = wire('Late old alias');
+    const overlay = new RememberedOverlay();
+    const owner = { id: JSON.stringify(['node', a.key]), key: a.key, name: a.name };
+    const common = { owner, lookupState: 'found', issues: [], attempts: [], source: 'remote' } as const;
+    const body = { actions: { Trigger: { action: 'Endpoint' }, OldAlias: { node: b.name, action: 'Endpoint' } }, events: {} };
+    const action = { type: 'object', properties: { node: { type: 'string' }, action: { type: 'string' } } };
+    const schema = (properties: Record<string, unknown>) => ({ type: 'object', properties: { actions: { type: 'object', properties } } });
+    const evidence = rememberedOwnerEvidence({ ...common, ...prepareRemoteOwnerInspection(owner,
+      declaredBindings(body, schema({ 'Trigg-er': action }))) });
+    expect(evidence).toMatchObject({ coverage: 'partial', assignments: [] });
+    overlay.reconcileOwner(evidence);
+
+    // A later partial read can re-declare an alias, but its unknown assignment
+    // cannot supersede the prior exclusion or let a stale cache resurrect it.
+    const redeclared = prepareRemoteOwnerInspection(owner, declaredBindings({ actions: { Trigger: body.actions.Trigger }, events: {} },
+      schema({ Trigger: action, OldAlias: action })));
+    overlay.reconcileOwner(rememberedOwnerEvidence({ ...common, ...redeclared }));
+    const replay = overlay.addHistory({ cards: [a, b], assignments: [kept, excluded, lateExcluded] });
+    expect(overlay.counts).toEqual({ live: 0, historical: 1 });
+    expect(replay.wires).toMatchObject([{ op: 'add', wire: { row: kept, evidence: 'historical' } }]);
+    expect(replay.persist.assignments).toEqual(new Map([[assignmentKey(excluded), null], [assignmentKey(lateExcluded), null]]));
+
+    const rebound = rememberedOwnerEvidence({ ...common, ...prepareRemoteOwnerInspection(owner,
+      declaredBindings(body, schema({ Trigger: action, OldAlias: action }))) });
+    expect(overlay.reconcileOwner(rebound).wires).toMatchObject([{ op: 'add', wire: { row: { alias: 'OldAlias' }, evidence: 'live' } }]);
+    expect(overlay.counts).toEqual({ live: 1, historical: 1 });
+  });
+
   it('matches aliases by owner and Java SimpleName, promotes in place and retains shared ports through event retarget', () => {
     const old = wire('Tríggèr -- comment');
     const e1 = wire('Listen', b.key, 'event');

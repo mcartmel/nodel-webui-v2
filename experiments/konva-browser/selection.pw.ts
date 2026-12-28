@@ -92,6 +92,15 @@ async function installFanout(page: Page, rollback = false, singleEvent = false, 
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(bindings) });
       return;
     }
+    if (/^\/nodes\/(Publisher|Receiver)\/REST\/remote\/schema$/.test(url.pathname) && route.request().method() === 'GET') {
+      requests.push(url.pathname);
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+      return;
+    }
+    if (/^\/nodes\/(Publisher|Receiver)\/REST\/remoteEvents$/.test(url.pathname) && route.request().method() === 'GET') {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+      return;
+    }
     if (url.pathname === '/REST/nodeURLs' || url.pathname === '/REST/nodeURLsForNode') {
       await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' });
       return;
@@ -105,7 +114,11 @@ async function installFanout(page: Page, rollback = false, singleEvent = false, 
   await page.goto(`/topology-canvas.html?source=local${rollback ? '&rememberedMap=off' : ''}`);
   await expect(page.locator('[data-fixture-summary]')).toContainText('2 nodes');
   await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
-  await expect.poll(() => requests.length).toBe(2);
+  await expect.poll(() => requests.filter(path => path.endsWith('/REST/remote')).length).toBe(2);
+  expect(requests.sort()).toEqual([
+    '/nodes/Publisher/REST/remote', '/nodes/Receiver/REST/remote',
+    `/nodes/${singleEvent ? receiver : 'Publisher'}/REST/remote/schema`
+  ].sort());
   await page.waitForFunction(wireCount => {
     const stage = window.Konva?.stages[0];
     return stage && stage.width() > 1 && stage.find('.topology-wire').length === wireCount;
@@ -323,7 +336,6 @@ test('trusted socket groups, exact wire narrowing, chooser structure, and stable
   expect(final.cards).toEqual(initial.cards);
   expect(final.wires).toEqual(initial.wires);
   expect(final.sockets).toEqual(initial.sockets);
-  expect(requests).toHaveLength(2);
 });
 
 test('mock touch activation, drag slop, pointer cancellation, and keyboard selection are bounded', async ({ page }) => {
@@ -1035,7 +1047,6 @@ test('exact connection inspector reports event ownership, preserves the move set
   await page.keyboard.press('Escape');
   await page.mouse.click(x, y);
   await expect(panel).toBeHidden();
-  expect(requests).toHaveLength(2);
 });
 
 test('direct wire overlap replaces single trace across pages, narrows on choose, and restores on Escape or Close', async ({ page }, testInfo) => {

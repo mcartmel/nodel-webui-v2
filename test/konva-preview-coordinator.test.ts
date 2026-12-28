@@ -373,6 +373,7 @@ describe('single-generation local preview', () => {
     const fetcher = vi.fn<typeof fetch>().mockImplementation(async (url) => {
       if (String(url) === '/REST') return local.promise;
       if (String(url).endsWith('/REST/nodeURLs')) return http.promise;
+      if (String(url).endsWith('/REST/remote/schema')) return response({});
       if (String(url).includes('/Subscriber/')) return response({ ...emptyBindings, events: { ready: { node: 'Publisher', event: 'ready' } } });
       return response(emptyBindings);
     });
@@ -382,7 +383,7 @@ describe('single-generation local preview', () => {
     expect(test.starts().map(({ operation }) => operation)).toEqual(['local-inventory', 'inventory']);
     expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'POST']);
     local.resolve(response(localListing(['Subscriber', 'Publisher'])));
-    await advance(100);
+    await advance(300); // Both local reads use the last burst tokens; the schema needs the first refill.
     expect(test.released).toHaveBeenCalledExactlyOnceWith('local-connected');
     expect(test.mount).toHaveBeenCalledTimes(1);
     expect(test.graph().ports.get([...test.graph().connections.values()][0]!.fromPortId)?.nodeId).toBe(id('Publisher'));
@@ -398,7 +399,38 @@ describe('single-generation local preview', () => {
     expect(test.patch.mock.calls.flatMap(([batch]) => batch.results).map(({ owner }) => owner.id)).toEqual([id('New')]);
     expect(test.callbacks.settled).toHaveBeenCalledExactlyOnceWith(false);
     expect(test.mount).toHaveBeenCalledTimes(1);
-    expect(fetcher.mock.calls.filter(([url]) => String(url).includes('/Subscriber/'))).toHaveLength(1);
+    expect(fetcher.mock.calls.filter(([url]) => String(url).includes('/Subscriber/') && String(url).endsWith('/REST/remote'))).toHaveLength(1);
+    expect(fetcher.mock.calls.filter(([url]) => String(url).includes('/Subscriber/') && String(url).endsWith('/REST/remote/schema'))).toHaveLength(1);
+  });
+
+  it('projects only schema-declared local aliases while drawing declared fault and unknown targets', async () => {
+    const configured: NodelRemoteBindings = { actions: {
+      declaredFault: { node: 'FaultTarget', action: 'missing' },
+      declaredUnknown: { node: 'UnknownTarget', action: 'unknown' },
+      omitted: { node: 'OmittedTarget', action: 'hidden' }
+    }, events: {} };
+    const actionSchema = { type: 'object', properties: { node: { type: 'string' }, action: { type: 'string' } } };
+    const schema = { type: 'object', properties: { actions: { type: 'object', properties: {
+      declaredFault: actionSchema, declaredUnknown: actionSchema
+    } } } };
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async input => {
+      const url = String(input);
+      if (url === '/REST') return response(localListing(['Root']));
+      if (url.endsWith('/REST/nodeURLs')) return response([]);
+      if (url.endsWith('/REST/remote/schema')) return response(schema);
+      if (url.endsWith('/REST/remote')) return response(configured);
+      return response([]);
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const test = harness();
+    await advance(2_000);
+    test.draw();
+    expect(test.graph().nodes.has(id('FaultTarget'))).toBe(true);
+    expect(test.graph().nodes.has(id('UnknownTarget'))).toBe(true);
+    expect(test.graph().nodes.has(id('OmittedTarget'))).toBe(false);
+    expect(test.graph().connections.size).toBe(2);
+    expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith('/REST/remote/schema'))).toHaveLength(1);
+    test.run.cancel();
   });
 
   it.each(['show-now', 'deadline'] as const)('latches %s before data and before asynchronous renderer attachment', async (reason) => {
@@ -455,11 +487,12 @@ describe('single-generation local preview', () => {
       const url = String(input);
       if (url === '/REST') return response(localListing(['Root', 'Other']));
       if (url.endsWith('/REST/nodeURLs')) return http.promise;
+      if (url.endsWith('/REST/remote/schema')) return response({});
       if (url.includes('/Other/')) return pendingLocal.promise;
       return response({ ...emptyBindings, actions: { start: { node: 'Other', action: 'start' } } });
     }));
     const test = harness();
-    await advance(100);
+    await advance(300);
     expect(test.callbacks.progress.mock.lastCall?.[0].connections.size).toBe(1);
     expect(test.released).not.toHaveBeenCalled();
     pendingLocal.resolve(response(emptyBindings));
@@ -475,16 +508,20 @@ describe('single-generation local preview', () => {
       const url = String(input);
       if (url === '/REST') return response(localListing(['Root']));
       if (url.endsWith('/REST/nodeURLs')) return bulk.promise;
-      if (url.includes('/Root/')) return response({ ...emptyBindings, events: { ready: { node: 'Target', event: 'ready' } } });
       if (url.endsWith('/REST/nodeURLsForNode')) return response(listing(['Target']));
+      if (url.endsWith('/REST/remote/schema')) return response({});
+      if (url.includes('/Root/')) return response({ ...emptyBindings, events: { ready: { node: 'Target', event: 'ready' } } });
       if (url.endsWith('/REST') || url.startsWith('https://second.test')) return response(emptyBindings);
       return read.promise;
     });
     vi.stubGlobal('fetch', fetcher);
     const test = harness(0);
-    await advance(150);
+    await advance(300); // Root's schema uses the last burst token; the exact lookup needs a refill.
     const target = test.graph().nodes.get(id('Target'));
+    expect(target).toBeDefined();
     expect(target).not.toHaveProperty('hostEvidence');
+    expect(test.measures.filter(({ event, operation, ownerId }) =>
+      event === 'settle' && operation === 'lookup' && ownerId === id('Target'))).toHaveLength(1);
     expect(test.starts().filter(({ operation }) => operation === 'remote-read')).toHaveLength(0);
 
     bulk.resolve(response([{ node: 'Target', address: 'https://second.test/nodes/Target/' }]));
@@ -497,7 +534,10 @@ describe('single-generation local preview', () => {
     await advance(500);
     expect(target?.hostEvidence).toBe('remote.test');
     expect(test.patch.mock.calls.flatMap(([batch]) => batch.results).filter(({ owner }) => owner.id === id('Target'))).toHaveLength(1);
-    expect(fetcher).toHaveBeenCalledTimes(8);
+    expect(test.starts().map(({ operation }) => operation)).toEqual([
+      'local-inventory', 'inventory', 'local-read', 'binding-schema', 'lookup', 'host-probe', 'host-probe', 'remote-read', 'remote-read'
+    ]);
+    expect(fetcher).toHaveBeenCalledTimes(9);
   });
 
   it.each([false, true])('looks up a direct event owner while POST is held and honors subsequent path conflicts (%s)', async (conflict) => {
@@ -506,6 +546,7 @@ describe('single-generation local preview', () => {
       const url = String(input);
       if (url === '/REST') return response(localListing(['Root']));
       if (url.endsWith('/REST/nodeURLs')) return bulk.promise;
+      if (url.endsWith('/REST/remote/schema')) return response({});
       if (url.includes('/Root/')) return response({ ...emptyBindings, events: { ready: { node: 'Target', event: 'ready' } } });
       if (url.endsWith('/REST/nodeURLsForNode')) {
         expect(JSON.parse(String(request?.body))).toEqual({ name: 'Target' });
@@ -515,7 +556,7 @@ describe('single-generation local preview', () => {
     });
     vi.stubGlobal('fetch', fetcher);
     const test = harness(0);
-    await advance(150);
+    await advance(300);
     expect(test.starts().filter(({ operation }) => operation === 'lookup')).toHaveLength(1);
     expect(test.starts().filter(({ operation }) => operation === 'remote-read')).toHaveLength(0);
     bulk.resolve(response(conflict ? [...listing(['Target']), { node: 'Different', address: `${origin}/nodes/Target/` }] : listing(['Target'])));
@@ -542,11 +583,15 @@ describe('single-generation local preview', () => {
 
   it('retains physical reservations and resumes only unaccepted owner work across BFCache', async () => {
     const http = deferred<Response>();
-    const bob = deferred<Response>();
+    const bob = deferred<void>();
     const fetcher = vi.fn<typeof fetch>().mockImplementation(async (url) => {
       if (String(url) === '/REST') return response(localListing(['Alice', 'Bob']));
       if (String(url).endsWith('/REST/nodeURLs')) return http.promise;
-      if (String(url).includes('/Bob/')) return bob.promise;
+      if (String(url).endsWith('/REST/remote/schema')) return response({});
+      if (String(url).includes('/Bob/')) {
+        await bob.promise;
+        return response(emptyBindings); // A retried fetch needs a fresh body after the first is cancelled.
+      }
       return response({ ...emptyBindings, actions: { start: { node: 'Bob', action: 'start' } } });
     });
     vi.stubGlobal('fetch', fetcher);
@@ -558,20 +603,27 @@ describe('single-generation local preview', () => {
     expect(test.limiter.active).toBe(2);
     expect(fetcher.mock.calls.find(([url]) => String(url).includes('/Bob/'))?.[1]?.signal?.aborted).toBe(true);
     http.resolve(response(listing(['New'])));
-    bob.resolve(response(emptyBindings));
+    bob.resolve();
     await advance(50);
     expect(test.limiter.active).toBe(0);
     expect(fetcher).toHaveBeenCalledTimes(4);
     test.run.resume();
-    await advance(500);
+    await advance(1_000); // One refill each for Alice's schema, Bob's retry, and New's read and schema.
+    expect(test.starts().slice(4)).toMatchObject([
+      { operation: 'binding-schema', ownerId: id('Alice') },
+      { operation: 'local-read', ownerId: id('Bob') },
+      { operation: 'remote-read', ownerId: id('New') },
+      { operation: 'binding-schema', ownerId: id('New') }
+    ]);
     expect(test.graph()).toBe(original);
     expect(test.mount).toHaveBeenCalledTimes(1);
     expect(test.callbacks.painted).toHaveBeenCalledTimes(1);
     expect(test.callbacks.settled).toHaveBeenCalledExactlyOnceWith(false);
-    expect(fetcher.mock.calls.filter(([url]) => String(url).includes('/Alice/'))).toHaveLength(1);
+    expect(fetcher.mock.calls.filter(([url]) => String(url).includes('/Alice/') && String(url).endsWith('/REST/remote'))).toHaveLength(1);
     const bobPath = `${window.location.origin}/nodes/Bob/REST/remote`;
-    expect(fetcher.mock.calls.map(([url]) => String(url)).filter(url => url.includes('/Bob/'))).toEqual([bobPath, bobPath]);
-    expect(test.patch.mock.calls.flatMap(([batch]) => batch.results).filter(({ owner }) => owner.id === id('Bob'))).toHaveLength(1);
+    expect(fetcher.mock.calls.map(([url]) => String(url)).filter(url => url.includes('/Bob/') && url.endsWith('/REST/remote'))).toEqual([bobPath, bobPath]);
+    expect(test.patch.mock.calls.flatMap(([batch]) => batch.results).filter(({ owner }) => owner.id === id('Bob')))
+      .toMatchObject([{ outcome: 'read' }]);
   });
 
   it('restarts an interrupted scan with fresh local and remote authority on the same stage', async () => {
@@ -694,6 +746,7 @@ describe('single-generation local preview', () => {
       if (url === '/REST') return response(localListing(['A', 'B', 'C']));
       if (url.endsWith('/REST/nodeURLs')) return bulk.promise;
       if (url.endsWith('/REST/nodeURLsForNode')) return response([]);
+      if (url.endsWith('/REST/remote/schema')) return response({});
       if (url.endsWith('/A/REST/remote')) return response({ actions: { Go: { node: 'Peer', action: 'Go' } }, events: {} });
       return response(emptyBindings);
     });
@@ -701,7 +754,8 @@ describe('single-generation local preview', () => {
     const run = startLocalPreview(makeLatch().latch, {
       progress: vi.fn(), painted: vi.fn(), settled: vi.fn(), failed: vi.fn()
     }, { timing, priority: owner => owner.name === 'Peer' });
-    await advance(300);
+    await advance(550);
+    expect(fetcher.mock.calls.map(([input]) => String(input))).toContain(`${window.location.origin}/nodes/C/REST/remote`);
     bulk.resolve(response(listing(['Peer'])));
     await advance(1_000);
     await run.idle;
@@ -725,13 +779,16 @@ describe('single-generation local preview', () => {
       if (url === '/REST') return response(localListing(['Root']));
       if (url.endsWith('/REST/nodeURLs')) return http.promise;
       if (url.endsWith('/REST/nodeURLsForNode')) return response([]);
+      if (url.endsWith('/REST/remote/schema')) return response({});
       return response({ ...emptyBindings, ...bindings[url.split('/').at(-3)!] });
     });
     vi.stubGlobal('fetch', fetcher);
     const test = harness();
-    await advance(100);
+    await advance(300); // Allow the first speculative lookup, but not the second, before bulk takes over.
+    expect(test.starts().filter(({ operation }) => operation === 'lookup')).toMatchObject([{ ownerId: id('Large') }]);
     http.resolve(response(listing(names)));
-    await advance(5_000);
+    // 2 inventories + 17 reads + 5 schemas + 1 lookup, with four burst tokens.
+    await advance(5_250);
     await test.run.idle;
     const reads = test.starts().filter(({ operation }) => operation.endsWith('-read'));
     const ids = reads.map(({ ownerId }) => ownerId);
@@ -739,6 +796,9 @@ describe('single-generation local preview', () => {
     expect(test.starts().find(({ ownerId }) => ownerId === id('AOld'))?.dispatch).toBe('reserved');
     expect(ids.indexOf(id('P2'))).toBeLessThan(ids.indexOf(id('P4')));
     expect(new Set(test.starts().filter(({ dispatch }) => dispatch === 'priority').map(({ ownerId }) => ownerId)).size).toBe(8);
+    const schemas = test.starts().filter(({ operation }) => operation === 'binding-schema');
+    expect(schemas.map(({ ownerId }) => ownerId).sort()).toEqual(Object.keys(bindings).map(id).sort());
+    expect(schemas.every(({ dispatch }) => dispatch === undefined)).toBe(true);
     expect(new Set(ids).size).toBe(names.length + 1);
     expect(reads).toHaveLength(names.length + 1);
   });
@@ -757,6 +817,7 @@ describe('single-generation local preview', () => {
       if (url === '/REST') return response(localListing(['Root']));
       if (url.endsWith('/REST/nodeURLs')) return http.promise;
       if (url.endsWith('/REST/nodeURLsForNode')) return response(listing([JSON.parse(String(request?.body)).name as string]));
+      if (url.endsWith('/REST/remote/schema')) return response({});
       const name = url.split('/').at(-3)!;
       return name === 'B' ? heldB.promise : response({ ...emptyBindings, ...bindings[name] });
     });
@@ -764,8 +825,12 @@ describe('single-generation local preview', () => {
     const test = harness();
     await advance(100);
     http.resolve(response(listing(['A', 'B', 'C'])));
-    for (let i = 0; i < 80 && !test.measures.some(({ event, operation, ownerId }) =>
-      event === 'settle' && operation === 'remote-read' && ownerId === id('D')); i += 1) await advance(25);
+    // Wait for D's published result, not just the configuration GET: its schema
+    // must already have projected the outgoing reference before B shortens it.
+    const inspectedD = () => test.callbacks.progress.mock.calls.some(([, batch]) =>
+      batch.results.some(result => result.owner.id === id('D') && result.outcome === 'read'));
+    for (let i = 0; i < 80 && !inspectedD(); i += 1) await advance(25);
+    expect(inspectedD()).toBe(true);
     expect(test.starts().find(({ ownerId }) => ownerId === id('D'))).toMatchObject({ operation: 'lookup', referenceDistance: 3 });
     expect(test.starts().some(({ ownerId }) => ownerId === id('E'))).toBe(false);
     heldB.resolve(response({ ...emptyBindings, events: { closer: { node: 'D', event: 'ready' } } }));
@@ -914,6 +979,7 @@ describe('remembered preview ordering contract', () => {
       const url = String(input);
       if (url === '/REST') return response(localListing(['Root', 'Peer']));
       if (url.endsWith('/nodeURLs')) return response([]);
+      if (url.endsWith('/REST/remote/schema')) return response({});
       return url.includes('/Root/') ? oldRead.promise : tail.promise;
     });
     vi.stubGlobal('fetch', fetcher);
@@ -933,7 +999,7 @@ describe('remembered preview ordering contract', () => {
     expect(test.run.mounted).toBe(shouldAttach);
     dirty.add(root.key); // Parent save invalidation arrives while the owner response is held.
     oldRead.resolve(response(body));
-    await advance(60);
+    await advance(260); // Publish the nonempty response after its schema attempt at the first refill.
     expect(acceptStartupOwner).toHaveBeenCalledWith(root.key);
     expect(test.callbacks.progress.mock.lastCall?.[1].counts).toMatchObject({ total: 2, pending: 2, read: 0 });
     expect(test.callbacks.progress.mock.lastCall?.[0].nodes.get(root.id)?.origin).toBe('local');
@@ -1000,6 +1066,7 @@ describe('remembered preview ordering contract', () => {
       const url = String(input);
       if (url === '/REST') return local.promise;
       if (url.endsWith('/REST/nodeURLs')) return remote.promise;
+      if (url.endsWith('/REST/remote/schema')) return response({});
       if (url.includes('/Root/')) return response({ ...emptyBindings, actions: { send: { node: 'Peer', action: 'go' } } });
       return response(emptyBindings);
     });
@@ -1017,8 +1084,11 @@ describe('remembered preview ordering contract', () => {
     test.draw();
     expect(test.trace).toEqual(['mount-cache', 'painted']);
 
-    local.resolve(response(localListing(['Root', 'Peer'])));
+    // Refill one token while both inventories are held so the two local
+    // reads and the schema all fit before the first live publication.
     await advance(250);
+    local.resolve(response(localListing(['Root', 'Peer'])));
+    await advance(40);
     expect(test.handoff()).toEqual({ nodes: [id('Peer'), id('Root')], wires: 1 });
     expect(test.renderer.patch.mock.calls.flatMap(([batch]) => batch.results)).toEqual([]);
     expect(test.renderer.patch.mock.calls.some(([batch]) => batch.localSnapshot)).toBe(false);
@@ -1034,7 +1104,8 @@ describe('remembered preview ordering contract', () => {
     expect(test.graph().nodes.has(id('Late'))).toBe(true);
     expect(test.graph().nodes.has(id('History'))).toBe(false);
     expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual(['/REST', `${window.location.origin}/REST/nodeURLs`,
-      `${window.location.origin}/nodes/Peer/REST/remote`, `${window.location.origin}/nodes/Root/REST/remote`, `${origin}/nodes/Late/REST/remote`]);
+      `${window.location.origin}/nodes/Peer/REST/remote`, `${window.location.origin}/nodes/Root/REST/remote`,
+      `${window.location.origin}/nodes/Root/REST/remote/schema`, `${origin}/nodes/Late/REST/remote`]);
   });
 
   it('mounts and settles live data without waiting for late cache, then delivers history but no camera', async () => {

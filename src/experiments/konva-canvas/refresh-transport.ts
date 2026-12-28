@@ -4,10 +4,11 @@ import { getVerySimpleName } from '../../utils/node-name';
 import { isRecord } from '../../utils/records';
 import { hostMatchesRemoteNodeUrl, localNodeUrl, remoteNodeEndpoint } from '../../utils/urls';
 import { getPageEnrichmentLimiter } from './enrichment-limiter';
+import { declaredBindings } from './declared-bindings';
 import { AddressSession, addressSession, addressFailure, type Evaluation } from './address-session';
 import {
   enrichmentReadFailure, EnrichmentResponseLimit, fetchEnrichmentJson, InvalidEnrichmentJson,
-  maxEnrichmentOwners, maxEnrichmentResponseBytes, usableOwnerKey, validOwner,
+  maxEnrichmentOwners, maxEnrichmentResponseBytes, schemaReadFor, usableOwnerKey, validOwner, withSchemaRead,
   type RemoteEnrichmentOwner, type RemoteInventory
 } from './enrichment-transport';
 import { localNodeKey, prepareRemoteOwnerInspection, type LocalGraph } from './local-graph';
@@ -33,6 +34,7 @@ interface Dispatch {
   readonly ownerKey?: string;
   readonly anonymous?: boolean;
   readonly probe?: boolean;
+  readonly optional?: boolean;
   readonly firstTrial?: boolean;
   readonly current: () => boolean;
 }
@@ -143,6 +145,9 @@ export class RefreshTransport {
   #seedAllowed = true;
   #addresses: AddressSession;
   readonly #pending = new Map<string, Evaluation>();
+  readonly #schemas = new Map<string, {
+    background: boolean; current: () => boolean; finish: (signal: AbortSignal) => Promise<Result>;
+  }>();
   readonly #rolling = new WeakSet<Evaluation>();
   readonly #lastTrial = new Map<string, number>();
   // A sighting belongs to the exact candidate revision, not to a staged body.
@@ -343,6 +348,7 @@ export class RefreshTransport {
     this.#epoch = new AbortController();
     this.#running.clear();
     this.#pending.clear();
+    this.#schemas.clear();
     this.#freshExact = new WeakSet();
     this.#sleeping.clear();
     this.#localRequest = this.#httpRequest = 0;
@@ -494,6 +500,11 @@ export class RefreshTransport {
     const session = this.#addresses;
     const { key } = owner;
     const context = this.#remote;
+    const pending = this.#schemas.get(key);
+    if (pending) {
+      this.#schemas.delete(key);
+      if (pending.background === background && pending.current()) return pending.finish(signal);
+    }
     if (this.#locals.has(key) || this.#seedBase(context, key) || !this.#allowedRemote(context, key) || this.#seedClaimRevoked(context, key)) {
       return this.#direct(owner, signal, background);
     }
@@ -612,14 +623,42 @@ export class RefreshTransport {
     // happened. Do not publish a failed owner observation for it.
     if (decision.state === 'incomplete' && decision.reason === 'address-limit') return 'incomplete';
     const common = { owner, source: 'remote' as const, ...fields, attempts: job.attempts, hostEvidence: session.host(key) };
-    let result: Result;
     const bindings = decision.state === 'selected' ? decision.bindings : decision.reason === 'partial' ? partial : undefined;
-    if (bindings) {
-      const prepared = prepareRemoteOwnerInspection(owner, bindings);
-      result = { ...common, ...prepared, outcome: decision.state === 'selected' ? prepared.outcome : 'partial' };
-    } else result = { ...common, outcome: 'unsuccessful', reason: addressFailure(decision, job.attempts) };
+    if (bindings) return this.#project(key, bindings, background, epoch, current, filtered => {
+      const prepared = prepareRemoteOwnerInspection(owner, filtered);
+      const result: Result = { ...common, ...prepared, outcome: decision.state === 'selected' ? prepared.outcome : 'partial' };
+      this.#revisions.set(result, current);
+      return result;
+    });
+    const result: Result = { ...common, outcome: 'unsuccessful', reason: addressFailure(decision, job.attempts) };
     this.#revisions.set(result, current);
     return result;
+  }
+
+  discardSchema(key: string) { this.#schemas.delete(key); }
+
+  // One physical GET per queue turn. Never carry a configuration across a
+  // save, a change of route, or a foreground request superseding a sweep.
+  #project(key: string, bindings: NodelRemoteBindings, background: boolean, epoch: AbortSignal,
+    valid: () => boolean, project: (bindings: NodelRemoteBindings) => Result): Step {
+    const request = schemaReadFor(bindings);
+    if (!request) return project(bindings);
+    const current = () => valid() && request.current();
+    // Limit retained bodies if many owners are interrupted between dispatches.
+    if (this.#schemas.size >= 5) this.#schemas.delete(this.#schemas.keys().next().value!);
+    this.#schemas.set(key, { background, current, finish: async signal => {
+      let schema: unknown;
+      try {
+        schema = await this.#physical(signal, epoch, background, request.read,
+          { origin: request.origin, ownerKey: key, anonymous: !this.#locals.has(key), optional: true, current });
+      } catch {
+        // An unavailable schema (including a cooldown deferral) does not
+        // invalidate the config. Check actual cancellation and route loss below.
+      }
+      active(signal, epoch, current);
+      return project(declaredBindings(bindings, schema));
+    } });
+    return 'continue';
   }
 
   /** Only real transport strikes contribute a shared backoff deadline. */
@@ -637,7 +676,7 @@ export class RefreshTransport {
     return until;
   }
 
-  async #direct(owner: RemoteEnrichmentOwner, signal: AbortSignal, background: boolean): Promise<Result> {
+  async #direct(owner: RemoteEnrichmentOwner, signal: AbortSignal, background: boolean): Promise<Step> {
     const epoch = this.#epoch.signal;
     owner = Object.freeze({ ...owner });
     let address: Address | undefined;
@@ -648,9 +687,12 @@ export class RefreshTransport {
       const actions = isRecord(bindings.actions);
       const events = isRecord(bindings.events);
       preparation = true;
-      const result = prepareRemoteOwnerInspection(owner, bindings);
-      const outcome = actions && events ? result.outcome : 'partial';
-      return { owner, source: address.source, ...address.fields, attempts: [], ...result, outcome };
+      const { source, fields, current } = address;
+      return this.#project(owner.key, bindings, background, epoch, current, filtered => {
+        const result = prepareRemoteOwnerInspection(owner, filtered);
+        const outcome = actions && events ? result.outcome : 'partial';
+        return { owner, source, ...fields, attempts: [], ...result, outcome };
+      });
     } catch (error) {
       active(signal, epoch, address?.current);
       if (isAbort(error)) throw error;
@@ -729,14 +771,14 @@ export class RefreshTransport {
       }
       const bindings = decodeRemoteBindings(value, 'GET refresh REST/remote');
       if (!isRecord(bindings.actions) && !isRecord(bindings.events)) throw new InvalidEnrichmentJson();
-      return bindings;
+      return withSchemaRead(bindings, this.#fetch, url, local, address.current);
     }, { origin: new URL(url).origin, ownerKey: key, anonymous: !local, current: address.current });
     active(signal, epoch, address.current);
     return body;
   }
 
   #physical<T>(signal: AbortSignal, epoch: AbortSignal, background: boolean, run: (inner: AbortSignal) => Promise<T>,
-    { origin, ownerKey, anonymous, current, probe, firstTrial }: Dispatch): Promise<T> {
+    { origin, ownerKey, anonymous, current, probe, firstTrial, optional }: Dispatch): Promise<T> {
     const win = this.#win;
     const hosts = this.#background.hosts;
     const remoteOrigin = anonymous ? origin : undefined;
@@ -810,10 +852,10 @@ export class RefreshTransport {
           if (done) return;
           if (signal.aborted || epoch.aborted || !current() || isAbort(error)) { abort(); return; }
           const evidence = this.#fetchEvidence.get(controller.signal);
-          if (!probe && background && evidence !== 'ignored' && enrichmentReadFailure(error) === 'transport' &&
+          if (!probe && !optional && background && evidence !== 'ignored' && enrichmentReadFailure(error) === 'transport' &&
             (evidence === 'network' || evidence === 'server-unavailable' || error instanceof RequestTimeout || error instanceof TypeError)) {
             rememberHostFailure(hosts, origin, ownerKey, win.performance.now(), previous);
-          } else if (!probe && background && previous && 'cooldown' in previous && hosts.get(origin) === previous) {
+          } else if (!probe && !optional && background && previous && 'cooldown' in previous && hosts.get(origin) === previous) {
             // An unsupported/invalid probe neither strengthens nor clears the
             // suspicion. Keep one trial per window instead of fanning out.
             hosts.set(origin, { ...previous, until: win.performance.now() + previous.cooldown });
@@ -828,7 +870,7 @@ export class RefreshTransport {
             active(signal, epoch, current);
             if (win.performance.now() >= expires) timeout();
             else if (finish()) {
-              if (!probe) hosts.delete(origin);
+              if (!probe && !optional) hosts.delete(origin);
               resolve(value);
             }
           } catch (error) {

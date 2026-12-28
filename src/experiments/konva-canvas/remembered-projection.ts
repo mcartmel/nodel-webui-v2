@@ -153,7 +153,7 @@ export function noteRefreshedOwner(graph: LocalGraph, result: RemoteEnrichmentRe
 }
 
 /** Match the overlay's positive evidence to rows accepted by the logical cut.
- * Cached-only assignments remain eligible for deletion only on a complete read. */
+ * Cached-only assignments require complete coverage or a schema exclusion for deletion. */
 function refreshEvidence(graph: LocalGraph, result: RemoteEnrichmentResult<LocalGraph>): RememberedOwnerEvidence {
   const { assignments: prepared, liveOnly: preparedLiveOnly, ...evidence } = rememberedOwnerEvidence(result);
   let complete = evidence.coverage === 'complete' && graph.nodes.get(result.owner.id)?.inspectionState === 'read';

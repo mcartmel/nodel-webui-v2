@@ -110,6 +110,22 @@ async function installLocalFixture(page: Page, options: { delayed?: string; node
       const ownerIndex = names.findIndex(name => name.replaceAll(' ', '') === owner);
       const next = names[ownerIndex + 1];
       await route.fulfill(response(next ? { actions: { [`Call ${next}`]: { node: next, action: 'Respond' } } } : {}));
+    } else if (/^\/nodes\/[^/]+\/REST\/remote\/schema$/.test(url.pathname) && request.method() === 'GET') {
+      const owner = decodeURIComponent(url.pathname.split('/')[2] ?? '');
+      const ownerIndex = names.findIndex(name => name.replaceAll(' ', '') === owner);
+      if (ownerIndex < 0 || !names[ownerIndex + 1]) {
+        await route.abort('blockedbyclient');
+        throw new Error(`Schema lookup requested for an owner without saved aliases: ${owner}`);
+      }
+      await route.fulfill(response({}));
+    } else if (/^\/nodes\/[^/]+\/REST\/remoteActions$/.test(url.pathname) && request.method() === 'GET') {
+      const owner = decodeURIComponent(url.pathname.split('/')[2] ?? '');
+      const ownerIndex = names.findIndex(name => name.replaceAll(' ', '') === owner);
+      if (ownerIndex < 0 || !names[ownerIndex + 1]) {
+        await route.abort('blockedbyclient');
+        throw new Error(`Status lookup requested for an owner without saved aliases: ${owner}`);
+      }
+      await route.fulfill(response({}));
     } else {
       await route.abort('blockedbyclient');
       throw new Error(`Unexpected fixture request ${request.method()} ${url.pathname}`);

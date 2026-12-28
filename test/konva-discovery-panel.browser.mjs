@@ -28,6 +28,7 @@ try {
       if (path === '/REST') return route.fulfill({ json: { nodes: { Controller: {}, Screen: {}, Sound: {}, Projector: {} } } });
       if (path === '/REST/nodeURLs' && inventoryOnly) return route.abort('connectionrefused');
       if (path === '/REST/nodeURLs' || path === '/REST/nodeURLsForNode') return route.fulfill({ json: [] });
+      if (path === '/nodes/Controller/REST/remote/schema') return route.fulfill({ status: 404 });
       if (inventoryOnly && path.endsWith('/REST/remote')) return route.fulfill({ json: { actions: {}, events: {} } });
       if (path === '/nodes/Controller/REST/remote') return route.fulfill({ json: { actions: {
         Start: { node: 'Screen', action: 'Wake' }, Power: { node: 'Projector', action: 'On' },

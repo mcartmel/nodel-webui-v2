@@ -1,4 +1,5 @@
 import { localNodeKey, type LocalPortKind } from './local-graph';
+import { isUndeclaredAlias, type DeclaredAliasKeys } from './declared-bindings';
 import {
   assignmentKey, decodeRememberedAssignment, decodeRememberedCard, incompleteHistory, isRememberedKey,
   type RememberedAssignment, type RememberedCard, type RememberedHistoryWarning
@@ -67,6 +68,7 @@ export class RememberedOverlay {
   private readonly awaitingEvidence = new Set<string>();
   private readonly forgotten = new Set<string>();
   private readonly completeOwners = new Set<string>();
+  private readonly stillEligibleForHistory = new Map<string, DeclaredAliasKeys>();
   private readonly byOwner = new Map<string, Map<string, RememberedWire>>();
   private readonly incident = new Map<string, Map<string, RememberedWire>>();
   private readonly visible = new Map<string, RememberedWire>();
@@ -125,7 +127,8 @@ export class RememberedOverlay {
           // A late cache read may have preceded this generation's successful forget.
           continue;
         }
-        if (this.byOwner.get(row.ownerKey)?.has(id) || this.completeOwners.has(row.ownerKey)) {
+        if (this.byOwner.get(row.ownerKey)?.has(id) || this.completeOwners.has(row.ownerKey) ||
+          isUndeclaredAlias(this.stillEligibleForHistory.get(row.ownerKey), row.kind, row.alias)) {
           const current = this.byOwner.get(row.ownerKey)?.get(id);
           if (current?.evidence === 'live') {
             patch.storedAssignments.set(id, decodeRememberedAssignment(this.visible.get(id)?.row) ?? null);
@@ -177,7 +180,7 @@ export class RememberedOverlay {
   reconcileOwner(evidence: RememberedOwnerEvidence): RememberedOverlayChange {
     return this.change((patch) => {
       patch.warnings.push(...(evidence.warnings ?? []));
-      const { ownerKey } = evidence;
+      const { ownerKey, declaredAliases } = evidence;
       const old = this.byOwner.get(ownerKey);
       const positive = new Map<string, RememberedAssignment>();
       const conflicts = new Set<string>();
@@ -193,10 +196,21 @@ export class RememberedOverlay {
       }
       if (omitted) patch.warnings.push(incompleteHistory('assignment-not-cacheable', omitted));
       for (const id of conflicts) positive.delete(id);
-      if (complete) this.completeOwners.add(ownerKey);
+      if (complete) {
+        this.completeOwners.add(ownerKey);
+        this.stillEligibleForHistory.delete(ownerKey);
+      } else if (declaredAliases && !this.completeOwners.has(ownerKey)) {
+        // A later declaration can make a new assignment possible, but cannot
+        // revive an old cached assignment that an earlier schema ruled out.
+        const prior = this.stillEligibleForHistory.get(ownerKey);
+        const intersection = (old: ReadonlySet<string>, current: ReadonlySet<string>) => new Set([...old].filter(key => current.has(key)));
+        this.stillEligibleForHistory.set(ownerKey, prior ? {
+          actions: intersection(prior.actions, declaredAliases.actions), events: intersection(prior.events, declaredAliases.events)
+        } : declaredAliases);
+      }
       for (const before of [...(old?.values() ?? [])]) {
         if (positive.has(before.id)) continue;
-        if (complete) this.setWire(undefined, before, patch, true);
+        if (complete || isUndeclaredAlias(declaredAliases, before.row.kind, before.row.alias)) this.setWire(undefined, before, patch, true);
         else if (before.evidence === 'live') this.setWire({ ...before, evidence: 'historical' }, before, patch, false);
       }
       for (const row of positive.values()) {

@@ -32,6 +32,7 @@ try {
         return route.fulfill({ json: { nodes: { Owner: {}, Peer: {}, Next: {}, Late: {} } } });
       }
       if (url.pathname === '/REST/nodeURLs') return route.fulfill({ json: [] });
+      if (url.pathname === '/nodes/Owner/REST/remote/schema' || url.pathname === '/nodes/Late/REST/remote/schema') return route.fulfill({ status: 404 });
       if (url.pathname === '/nodes/Owner/REST/remoteActions') return route.fulfill({ json: {} });
       if (url.pathname === '/nodes/Owner/REST/remote') {
         await owner.promise;

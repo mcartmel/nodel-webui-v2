@@ -22,6 +22,7 @@ try {
     if (!url.pathname.includes('/REST')) return route.continue();
     if (url.pathname === '/REST') return route.fulfill({ json: { nodes: membership === 'local' ? { Owner: {}, Peer: {} } : { Peer: {} } } });
     if (url.pathname === '/REST/nodeURLs' || url.pathname === '/REST/nodeURLsForNode') return route.fulfill({ json: [] });
+    if (url.pathname === '/nodes/Owner/REST/remote/schema') return route.fulfill({ status: 404 });
     if (url.pathname === '/nodes/Owner/REST/remoteActions') return route.fulfill({ json: { Power: { name: 'Power', node: 'Peer', action: 'On', bindingState: 'Wired' } } });
     if (url.pathname === '/nodes/Owner/REST/remote') {
       ownerReads.push(request.method());
@@ -170,6 +171,7 @@ try {
     if (url.origin !== origin) return route.abort();
     if (url.pathname === '/REST') return route.fulfill({ json: { nodes: membership2 === 'local' ? { Owner: {}, Peer: {} } : { Peer: {} } } });
     if (url.pathname === '/REST/nodeURLs' || url.pathname === '/REST/nodeURLsForNode') return route.fulfill({ json: [] });
+    if (url.pathname === '/nodes/Owner/REST/remote/schema') return route.fulfill({ status: 404 });
     if (url.pathname === '/nodes/Owner/REST/remoteActions') return route.fulfill({ json: { Power: { name: 'Power', node: 'Peer', action: 'On', bindingState: 'Wired' } } });
     if (url.pathname === '/nodes/Owner/REST/remote') return route.fulfill({ json: { actions: { Power: { node: 'Peer', action: 'On' } }, events: {} } });
     if (url.pathname === '/nodes/Peer/REST/remote') return route.fulfill({ json: { actions: {}, events: {} } });

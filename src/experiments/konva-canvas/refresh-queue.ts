@@ -354,7 +354,7 @@ export class RefreshQueue {
     if (now < this.#nextStart) { this.#wake(this.#nextStart); return; }
     let nextRollingDue = Infinity;
     let nextIntentDue = Infinity;
-    let targeted: Work | undefined;
+    let targeted: (Work & { intent: Intent }) | undefined;
     let discovery: Slot | undefined;
     let inspected: Slot | undefined;
     let routine: Slot | undefined;
@@ -380,9 +380,15 @@ export class RefreshQueue {
         // A same-slot intent may have been queued before handoff, without the
         // usual request-time cancellation. Let it supersede the scan status.
         if (rolling && !rolling.fromScan && rolling.work.slot === slot && !rolling.controller.signal.aborted) continue;
-        if (slot && intent.due < nextIntentDue) {
-          nextIntentDue = intent.due;
-          if (intent.due <= now) targeted = { slot, priority: intent.reason, intent };
+        if (slot) {
+          nextIntentDue = Math.min(nextIntentDue, intent.due);
+          // Complete admitted comparisons and schema reads before starting
+          // more targeted configs. Otherwise a burst can evict every pending
+          // body before its turn, indefinitely restarting the same reads.
+          if (intent.due <= now && (!targeted || (slot.continuing && !targeted.slot.continuing) ||
+            (!!slot.continuing === !!targeted.slot.continuing && intent.due < targeted.intent.due))) {
+            targeted = { slot, priority: intent.reason, intent };
+          }
         }
         // Do not read config/status again in the ordinary lanes while a targeted
         // round is queued or backing off after a restart.

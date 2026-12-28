@@ -29,6 +29,7 @@ try {
       if (!url.pathname.includes('/REST')) return route.continue();
       if (url.pathname === '/REST') { inventories++; return route.fulfill({ json: { nodes } }); }
       if (url.pathname === '/REST/nodeURLs') return route.fulfill({ json: [] });
+      if (url.pathname === '/nodes/Owner/REST/remote/schema') return route.fulfill({ status: 404 });
       if (url.pathname === '/nodes/Peer/REST/remote') return route.fulfill({ json: { actions: {}, events: {} } });
       if (url.pathname === '/nodes/Owner/REST/remote') {
         reads++;

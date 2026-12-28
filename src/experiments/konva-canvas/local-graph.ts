@@ -4,6 +4,7 @@ import type { RemoteEnrichmentLookupState, RemoteEnrichmentResult } from './remo
 import type { RemoteHostEvidence } from './enrichment-transport';
 import type { NodelRemoteBindings } from '../../api/nodel-types';
 import { isUsableNodeName } from '../../utils/node-name';
+import { projectedDeclaredAliasKeys, type DeclaredAliasKeys } from './declared-bindings';
 
 export type LocalReadState = 'read' | 'partial' | 'unread' | 'not-requested';
 export type LocalBindingKind = 'action' | 'event';
@@ -167,7 +168,19 @@ export interface LocalGraph {
 const conflictIndexes = new WeakMap<LocalGraph, Set<string>>();
 const incompleteByOwner = new WeakMap<LocalGraph, Map<string, number>>();
 const exactAssignments = new WeakMap<LocalGraphConnection, { readonly targetName: string; readonly endpoint: string }>();
-const disputedTargets = new WeakMap<LocalGraph, Map<string, Map<string, RemoteEnrichmentOwner>>>();
+type DisputedTarget = RemoteEnrichmentOwner & { readonly kind: LocalBindingKind; readonly alias: string };
+const disputedTargets = new WeakMap<LocalGraph, Map<string, Map<string, DisputedTarget>>>();
+const preparedAliasKeys = new WeakMap<LocalGraphNode, DeclaredAliasKeys>();
+
+/** Use schema exclusions only for the same, unambiguous prepared owner. */
+export function preparedOwnerDeclaredAliases(result: RemoteEnrichmentResult<LocalGraph>): DeclaredAliasKeys | undefined {
+  if ((result.outcome !== 'read' && result.outcome !== 'partial') || result.issues.includes('identity-conflict')) return;
+  const { id, key, name } = result.owner;
+  const node = result.prepared.nodes.get(id);
+  if (node?.id !== id || node.key !== key || localNodeKey(name) !== key || localNodeKey(node.name) !== key ||
+    node.origin !== 'local' || (node.bindingsRead !== 'read' && node.bindingsRead !== 'partial')) return;
+  return preparedAliasKeys.get(node);
+}
 
 const tupleId = (...parts: string[]): string => JSON.stringify(parts);
 const compareText = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
@@ -200,7 +213,7 @@ export const localGraphBindingId = (key: string, kind: LocalBindingKind, alias: 
 export const localGraphExactAssignment = (row: LocalGraphConnection) => exactAssignments.get(row);
 
 /** Names in disputed bindings are removal evidence, not graph rows or follow-up work. */
-export function localGraphDisputedTargets(graph: LocalGraph, ownerId: string): Iterable<RemoteEnrichmentOwner> {
+export function localGraphDisputedTargets(graph: LocalGraph, ownerId: string): Iterable<DisputedTarget> {
   return disputedTargets.get(graph)?.get(ownerId)?.values() ?? [];
 }
 
@@ -343,7 +356,7 @@ function reconstructLocalGraph(snapshot: LocalSnapshot, followUpOwners?: Map<str
   const ports = new Map<string, LocalGraphPort>();
   const connections = new Map<string, LocalGraphConnection>();
   const conflicts: LocalGraphConflict[] = [];
-  const disputed = new Map<string, Map<string, RemoteEnrichmentOwner>>();
+  const disputed = new Map<string, Map<string, DisputedTarget>>();
   const incomplete = new Map<string, number>();
   const markIncomplete = (id: string) => incomplete.set(id, (incomplete.get(id) ?? 0) + 1);
 
@@ -432,9 +445,10 @@ function reconstructLocalGraph(snapshot: LocalSnapshot, followUpOwners?: Map<str
             if (!name || !isUsableNodeName(name)) continue;
             const key = localNodeKey(name);
             let targets = disputed.get(owner.id);
-            if (!targets) disputed.set(owner.id, targets = new Map<string, RemoteEnrichmentOwner>());
-            const previous = targets.get(key);
-            if (!previous || name < previous.name) targets.set(key, { id: localGraphNodeId(key), key, name });
+            if (!targets) disputed.set(owner.id, targets = new Map<string, DisputedTarget>());
+            const id = tupleId(kind, nameIdentity(alias), key);
+            const previous = targets.get(id);
+            if (!previous || name < previous.name) targets.set(id, { id: localGraphNodeId(key), key, name, kind, alias });
           }
           markPartial(owner);
           continue;
@@ -549,6 +563,8 @@ export function prepareRemoteOwnerInspection(
   const followUps = inventory ? new Map<string, RemoteEnrichmentOwner>() : undefined;
   const prepared = reconstructLocalGraph({ locals: [{ name: owner.name, readState: 'read', actions: rows(bindings.actions, 'action'), events: rows(bindings.events, 'event') }] }, followUps);
   const localOwner = prepared.nodes.get(owner.id);
+  const declared = projectedDeclaredAliasKeys(bindings);
+  if (localOwner && declared) preparedAliasKeys.set(localOwner, declared);
   // Inventory wins even if a local owner was unread or unaddressable.
   const followUpOwners = localOwner && inventory && followUps?.size
     ? [...followUps.values()].filter(({ id }) => inventory.get(id)?.origin !== 'local') : undefined;

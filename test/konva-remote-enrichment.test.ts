@@ -502,8 +502,11 @@ describe('expanding initial inspection', () => {
       if (url === `${page}/REST/nodeURLsForNode`) return json(String(init?.body).includes('Exact') ? [exact] : []);
       if (safe.some(row => url === `${row.address}REST/remote`)) {
         const name = safe.find(row => url === `${row.address}REST/remote`)!.node;
-        return json({ actions: { Link: { node: name, action: 'Run' } }, events: {} });
+        return json({ actions: { Link: { node: name, action: 'Run' } }, events: { Ignored: { node: 'Unused', event: 'Status' } } });
       }
+      if (safe.some(row => url === `${row.address}REST/remote/schema`)) return json({ type: 'object', properties: {
+        actions: { type: 'object', properties: { Link: { type: 'object', properties: { node: { type: 'string' }, action: { type: 'string' } } } } }
+      } });
       if (url === `${other}/REST` || url === 'https://alternate.test/REST') return json({});
       throw new Error('Unexpected synthetic request');
     }));
@@ -533,7 +536,10 @@ describe('expanding initial inspection', () => {
     const getCalls = vi.mocked(readers.candidateSource!.fetcher).mock.calls.filter(([, init]) => init?.method === 'GET').map(([url]) => String(url));
     const bindingUrls = safe.map(row => `${row.address}REST/remote`);
     expect(getCalls.filter(url => url.endsWith('/REST/remote')).sort()).toEqual(bindingUrls.sort());
-    expect(getCalls.every(url => bindingUrls.includes(url) || url === `${other}/REST` || url === 'https://alternate.test/REST')).toBe(true);
+    const schemas = [single, multi[1]!, exact].map(row => `${row.address}REST/remote/schema`);
+    expect(getCalls.filter(url => url.endsWith('/schema')).sort()).toEqual(schemas.sort());
+    expect(getCalls.every(url => bindingUrls.includes(url) || schemas.includes(url) || url === `${other}/REST` || url === 'https://alternate.test/REST')).toBe(true);
+    expect(nodes.some(node => node.name === 'Unused')).toBe(false);
   });
 
   it.each([
@@ -730,6 +736,33 @@ describe('dispatch limits, age fairness and lifetime', () => {
     await Promise.all([old.handle.idle, replacement.handle.idle]);
     expect(old.results()).toHaveLength(4);
     expect(replacement.batches.at(-1)?.finish).toBe('complete');
+  });
+
+  it('does not let schema follow-ups take the third slot on a contested origin', async () => {
+    const limiter = createEnrichmentLimiter(timing);
+    const starts: string[] = [];
+    let second: (() => void) | undefined;
+    const readers = createRemoteEnrichmentReaders(page, async input => {
+      const url = String(input);
+      if (url.endsWith('/nodeURLs')) return json([ad('A'), ad('B', page)]);
+      starts.push(url);
+      if (url.endsWith('/A/REST/remote')) {
+        // Simulate overlapping physical work from a retained generation.
+        second = limiter.tryStart(other);
+        return json({ actions: { Run: { node: 'A', action: 'Go' } }, events: {} });
+      }
+      return json({ actions: {}, events: {} });
+    });
+    const first = limiter.tryStart(other)!;
+    const run = start(readers, { limiter });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(starts[0]).toBe(`${other}/nodes/A/REST/remote`);
+    expect(limiter.remoteActive(other)).toBe(2);
+    await vi.advanceTimersByTimeAsync(500);
+    first(); second?.();
+    await vi.runAllTimersAsync();
+    expect(starts).toEqual([`${other}/nodes/A/REST/remote`, `${page}/nodes/B/REST/remote`, `${other}/nodes/A/REST/remote/schema`]);
+    expect(run.results()).toHaveLength(2);
   });
 
   it('caps a busy remote origin at two when another origin has ready owners', async () => {

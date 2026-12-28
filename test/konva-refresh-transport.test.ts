@@ -519,6 +519,41 @@ describe('refresh request authority', () => {
 });
 
 describe('refresh response coverage and physical budget', () => {
+  it.each(['local', 'remote'])('checks the selected %s schema in a separate slot and drops ignored assignments', async source => {
+    const base = `${source === 'local' ? page : peer}/nodes/Alpha/REST/remote`;
+    const { transport, fetcher, urls } = fixture(async url => {
+      if (url === '/REST') return Response.json({ nodes: { Alpha: {} } });
+      if (String(url).endsWith('/nodeURLsForNode')) return Response.json([ad('Alpha')]);
+      if (url === base) return Response.json({ actions: { Call: { node: 'Beta', action: 'Go' } },
+        events: { Listen: { node: 'Hidden', event: 'Status' } } });
+      return Response.json({ type: 'object', properties: {} });
+    });
+    if (source === 'local') await transport.inventory('local', signal(), false);
+    else expect(await transport.step(alpha, signal(), false)).toBe('continue');
+    expect(await transport.step(alpha, signal(), false)).toBe('continue');
+    expect(urls().at(-1)).toBe(base);
+    const result = await transport.step(alpha, signal(), false);
+    expect(urls().at(-1)).toBe(`${base}/schema`);
+    expect(fetcher.mock.lastCall?.[1]).toMatchObject({ method: 'GET', redirect: 'error',
+      credentials: source === 'local' ? 'same-origin' : 'omit', mode: source === 'local' ? 'same-origin' : 'cors' });
+    expect(result).toMatchObject({ outcome: 'read', source, prepared: { connections: new Map(), ports: new Map() } });
+    if (typeof result !== 'string' && result.outcome === 'read') expect(result.prepared.nodes.size).toBe(1);
+  });
+
+  it.each(['unavailable', 'ambiguous'])('preserves configured wires on a %s schema and rechecks declarations on the next refresh', async reason => {
+    const { transport, fetcher } = fixture();
+    transport.seed(batch({ uiDestinations: destinations([alpha.key, ad('Alpha').address]).view }));
+    const saved = { actions: {}, events: { Listen: { node: 'Beta', event: 'Ready' } } };
+    const failed = reason === 'unavailable' ? new Response(null, { status: 404 })
+      : new Response('{"type":"object","properties":{"events":{}},"propert\\u0069es":{}}');
+    fetcher.mockResolvedValueOnce(Response.json(saved)).mockResolvedValueOnce(failed)
+      .mockResolvedValueOnce(Response.json(saved)).mockResolvedValueOnce(Response.json({ type: 'object', properties: {} }));
+    const unknown = await transport.read(alpha, signal(), false);
+    expect(unknown.outcome === 'read' && unknown.prepared.connections.size).toBe(1);
+    const inactive = await transport.read(alpha, signal(), false);
+    expect(inactive.outcome === 'read' && inactive.prepared.connections.size).toBe(0);
+  });
+
   it('never treats an unknown envelope or one-sided coverage as a complete empty configuration', async () => {
     const { transport, fetcher } = fixture();
     transport.seed(batch({ uiDestinations: destinations([alpha.key, ad('Alpha').address]).view }));
@@ -529,16 +564,20 @@ describe('refresh response coverage and physical budget', () => {
     expect(partial.outcome).toBe('partial');
     if (partial.outcome === 'partial') expect(partial.prepared.connections.size).toBe(1);
     fetcher.mockResolvedValueOnce(Response.json({ actions: { Call: { node: 'Beta', action: 'Go' }, CALL: { node: 'Other', action: 'Go' } }, events: {} }));
-    const conflict = await transport.read(alpha, signal(), false);
+    const conflictPending = transport.read(alpha, signal(), false);
+    await vi.advanceTimersByTimeAsync(250);
+    const conflict = await conflictPending;
     expect(conflict.outcome).toBe('partial');
     if (conflict.outcome === 'partial') expect(conflict.prepared.connections.size).toBe(0);
     fetcher.mockResolvedValueOnce(Response.json({ actions: { Call: {} }, events: {} }));
-    const unset = await transport.read(alpha, signal(), false);
+    const unsetPending = transport.read(alpha, signal(), false);
+    await vi.advanceTimersByTimeAsync(500);
+    const unset = await unsetPending;
     expect(unset.outcome).toBe('read');
     if (unset.outcome === 'read') expect(unset.prepared.connections.size).toBe(0);
     fetcher.mockResolvedValueOnce(Response.json({ actions: { Run: { action: 'Go' } }, events: {} }));
     const endpointOnlyPending = transport.read(alpha, signal(), false);
-    await vi.advanceTimersByTimeAsync(250);
+    await vi.advanceTimersByTimeAsync(500);
     const endpointOnly = await endpointOnlyPending;
     expect(endpointOnly.outcome).toBe('partial');
     if (endpointOnly.outcome === 'partial') expect(endpointOnly.prepared.connections.size).toBe(0);
@@ -674,6 +713,35 @@ describe('shared host outage protection', () => {
     await vi.advanceTimersByTimeAsync(2_000);
     return result;
   }
+
+  it('meters optional schema reads without counting them as host outages', async () => {
+    const { transport, urls } = fixture(async input => {
+      const url = String(input);
+      if (url.endsWith('/schema') || url.includes('/Beta/')) return new Response(null, { status: 503 });
+      return Response.json(url.includes('/Alpha/') ? { actions: { Run: { node: 'Gamma', action: 'Go' } }, events: {} } : config);
+    });
+    transport.seed(batch({ uiDestinations: destinations([alpha.key, ad('Alpha').address], [beta.key, ad('Beta').address],
+      [gamma.key, ad('Gamma').address]).view }));
+    await expect(rolling(transport, alpha)).resolves.toMatchObject({ outcome: 'read' });
+    await expect(rolling(transport, beta)).resolves.toMatchObject(lost);
+    await expect(rolling(transport, gamma)).resolves.toMatchObject({ outcome: 'read' });
+    expect(urls()).toEqual(['Alpha/REST/remote', 'Alpha/REST/remote/schema', 'Beta/REST/remote', 'Gamma/REST/remote']
+      .map(path => `${peer}/nodes/${path}`));
+  });
+
+  it('keeps the config if a new host cooldown defers only the schema step', async () => {
+    const { transport, urls } = fixture(async input => String(input).includes('/Alpha/')
+      ? Response.json({ actions: { Run: { node: 'Gamma', action: 'Go' } }, events: {} })
+      : new Response(null, { status: 503 }));
+    transport.seed(batch({ uiDestinations: destinations([alpha.key, ad('Alpha').address], [beta.key, ad('Beta').address],
+      [gamma.key, ad('Gamma').address]).view }));
+    expect(await transport.step(alpha, signal(), true)).toBe('continue');
+    await expect(rolling(transport, beta)).resolves.toMatchObject(lost);
+    await expect(rolling(transport, gamma)).resolves.toMatchObject(lost);
+    const result = await transport.read(alpha, signal(), true);
+    expect(result.outcome === 'read' && result.prepared.connections.size).toBe(1);
+    expect(urls()).toHaveLength(3);
+  });
 
   it('combines distinct local and same-origin anonymous failures, not repeated checks of one owner', async () => {
     let available = false;

@@ -43,6 +43,7 @@ try {
         return route.fulfill({ json: advertisements });
       }
       if (url.pathname === '/REST/nodeURLsForNode') return route.fulfill({ json: advertisements });
+      if (url.pathname === '/nodes/Owner/REST/remote/schema') return route.fulfill({ status: 404 });
       if (url.pathname === '/nodes/Owner/REST/remoteActions' && request.method() === 'GET') {
         return route.fulfill({ json: assignment ? { Power: { name: 'Power', ...assignment,
           bindingState: discovering ? 'ResolutionFailure' : 'Wired' } } : {} });

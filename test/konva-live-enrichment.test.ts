@@ -614,6 +614,7 @@ describe('Konva enrichment projection', () => {
         return Response.json([{ node: name, address: `${peer}/nodes/${name}/` }]);
       }
       if (url === `${peer}/nodes/Denied/REST/remote`) return new Response(null, { status: 403 });
+      if (url.endsWith('/REST/remote/schema')) return new Response(null, { status: 404 });
       const name = /^https:\/\/peer\.test\/nodes\/([^/]+)\/REST\/remote$/.exec(url)?.[1];
       if (!name || !Object.hasOwn(bindings, name)) throw new Error(`Unexpected request: ${url}`);
       return Response.json(bindings[name]);
@@ -632,7 +633,9 @@ describe('Konva enrichment projection', () => {
 
     expect(lookupNames.slice(0, 3)).toEqual(['Alpha', 'Beta', 'Self']);
     expect(lookupNames.slice(3).sort()).toEqual(['Denied', 'Gamma', 'ThirdHop']);
-    expect(fetcher).toHaveBeenCalledTimes(13);
+    expect(fetcher).toHaveBeenCalledTimes(16);
+    expect(fetcher.mock.calls.map(([input]) => String(input)).filter(url => url.endsWith('/schema')).sort())
+      .toEqual(['Alpha', 'Beta', 'Gamma'].map(name => `${peer}/nodes/${name}/REST/remote/schema`));
     for (const [, init] of fetcher.mock.calls.filter(([, init]) => init?.method === 'GET')) {
       expect(init).toMatchObject({ credentials: 'omit', mode: 'cors', redirect: 'error', referrerPolicy: 'no-referrer' });
     }

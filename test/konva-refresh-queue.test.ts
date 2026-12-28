@@ -63,6 +63,23 @@ function deferred() {
 }
 
 describe('RefreshQueue', () => {
+  it('completes each admitted targeted config before a burst can evict its schema continuation', async () => {
+    const configured = new Set<string>();
+    const keys = Array.from({ length: 6 }, (_, i) => `owner-${i}`);
+    const { queue, starts, time } = harness(({ key }) => new Promise(resolve => {
+      time.clock.setTimer(() => {
+        if (configured.delete(key)) resolve(true);
+        else { configured.add(key); resolve('continue'); }
+      }, 5);
+    }));
+    queue.setOwners(ownerMap(keys.map(key => [key])));
+    for (const key of keys) queue.request(key, 'manual');
+    queue.resume();
+    await time.advance(12 * spacing);
+    expect(starts.filter(job => job.priority === 'manual').map(job => job.key)).toEqual(keys.flatMap(key => [key, key]));
+    queue.dispose();
+  });
+
   it.each([634, 1128])('covers %i rolling owners and configured statuses without starving either inventory', async (count) => {
     const { queue, time, starts } = harness();
     const owners = ownerMap(Array.from({ length: count }, (_, i) => [`owner-${i}`, i % 2 ? 'event' : 'action']));

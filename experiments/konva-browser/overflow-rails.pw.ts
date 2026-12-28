@@ -76,6 +76,8 @@ test('real topology overflow rails share measured bands, hit targets, and page b
     if (url.pathname === '/REST/nodeURLs' && route.request().method() === 'POST') return route.fulfill(json([]));
     if (url.pathname === '/REST' && route.request().method() === 'GET') return route.fulfill(json({ nodes: { Controller: {} } }));
     if (url.pathname === '/nodes/Controller/REST/remote' && route.request().method() === 'GET') return route.fulfill(json({ actions }));
+    if (url.pathname === '/nodes/Controller/REST/remote/schema' && route.request().method() === 'GET') return route.fulfill(json({}));
+    if (url.pathname === '/nodes/Controller/REST/remoteActions' && route.request().method() === 'GET') return route.fulfill(json({}));
     if (url.pathname === '/REST/nodeURLsForNode' && route.request().method() === 'POST') return route.fulfill(json([]));
     if (!url.pathname.startsWith('/REST/') && !url.pathname.startsWith('/nodes/')) return route.continue();
     throw new Error(`Unexpected local API request ${route.request().method()} ${url.pathname}`);

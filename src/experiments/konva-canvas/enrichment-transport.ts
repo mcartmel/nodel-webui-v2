@@ -5,6 +5,7 @@ import { getVerySimpleName, isUsableNodeName } from '../../utils/node-name';
 import { isRecord } from '../../utils/records';
 import { hostMatchesRemoteNodeUrl, remoteNodeEndpoint, safeJavaAbsoluteHttpUrl, safeRemoteNodeUrl } from '../../utils/urls';
 import type { AddressDecision } from './binding-address-comparison';
+import { hasConfiguredAliases } from './declared-bindings';
 import { javaSimpleNameKey } from './local-simple-name';
 import type { createOriginHints } from './origin-hints';
 
@@ -73,6 +74,29 @@ export const maxEnrichmentResponseBytes = 4 * 1024 * 1024;
 export const routeLimit = 8;
 export class InvalidEnrichmentJson extends Error {}
 export class EnrichmentResponseLimit extends Error {}
+
+// Keep the optional schema GET tied to the exact config response. Compare raw
+// configurations first: a projection must never grant a route or mask a conflict.
+export interface SchemaRead {
+  readonly origin: string;
+  readonly current: () => boolean;
+  readonly read: (signal: AbortSignal) => Promise<unknown>;
+}
+const schemaReads = new WeakMap<NodelRemoteBindings, SchemaRead>();
+
+export function withSchemaRead(bindings: NodelRemoteBindings, fetcher: typeof fetch, url: string,
+  local: boolean, current: () => boolean): NodelRemoteBindings {
+  if (hasConfiguredAliases(bindings)) schemaReads.set(bindings, {
+    origin: new URL(url).origin, current,
+    read: signal => fetchEnrichmentJson(fetcher, `${url}/schema`, {
+      method: 'GET', mode: local ? 'same-origin' : 'cors', credentials: local ? 'same-origin' : 'omit',
+      redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer', headers: { Accept: 'application/json' }, signal
+    }, verifySchemaKeys)
+  });
+  return bindings;
+}
+
+export function schemaReadFor(bindings: NodelRemoteBindings) { return schemaReads.get(bindings); }
 
 export function enrichmentReadFailure(error: unknown): 'invalid-data' | 'transport' {
   return error instanceof NodelApiDecodeError || error instanceof InvalidEnrichmentJson || error instanceof EnrichmentResponseLimit
@@ -386,7 +410,7 @@ export function createRemoteEnrichmentReaders(origin: string, fetcher: typeof fe
       const value = await getBindings(fetcher, route, signal);
       signal.throwIfAborted();
       if (!allows(owner, route)) throw new Error('Remote route authority was revoked');
-      return decodeRemoteBindings(value, 'GET remote REST/remote');
+      return withSchemaRead(decodeRemoteBindings(value, 'GET remote REST/remote'), fetcher, route.url, false, () => allows(owner, route));
     },
     allows
   };
@@ -458,6 +482,29 @@ function exactSupplement(base: CandidateClaims | undefined, claim: CandidateClai
   const overflow = claim.overflow && !base.overflow, limited = claim.limited && !base.limited;
   if (choices.length || issues.length || pathName || overflow || limited) return { choices, issues, pathName, overflow, limited };
   return undefined;
+}
+
+// A repeated `properties` or section key can make a non-empty schema look
+// empty after JSON.parse. Do not accept ambiguous evidence for removal.
+function verifySchemaKeys(text: string) {
+  const keys: Set<string>[] = [];
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '{') {
+      if (keys.length >= 64) throw new InvalidEnrichmentJson();
+      keys.push(new Set());
+    } else if (text[i] === '}') keys.pop();
+    else if (text[i] === '"') {
+      const start = i++;
+      while (text[i] !== '"') { if (text[i++] === '\\') i++; }
+      let next = i + 1;
+      while (text[next] === ' ' || text[next] === '\r' || text[next] === '\n' || text[next] === '\t') next++;
+      if (text[next] !== ':') continue;
+      const key = JSON.parse(text.slice(start, i + 1)) as string;
+      const current = keys.at(-1)!;
+      if (current.size >= MAX_API_COLLECTION_ITEMS || current.has(key)) throw new InvalidEnrichmentJson();
+      current.add(key);
+    }
+  }
 }
 
 // JSON.parse erases repeated wire keys. Check the already valid text only at the
@@ -828,7 +875,7 @@ export function createRemoteCandidateReaders(origin: string, fetcher: typeof fet
       if (!allows(owner, set, route)) throw new Error('Remote route authority was revoked');
       const bindings = decodeRemoteBindings(value, 'GET remote REST/remote');
       readable.set(bindings, { set, route });
-      return bindings;
+      return withSchemaRead(bindings, fetcher, route.url, false, () => allows(owner, set, route));
     },
     async probe(owner: RemoteEnrichmentOwner, set: RemoteCandidateSet, route: RemoteCandidate, signal: AbortSignal,
       request: ReachabilityRequestExecutor, timeoutMs: number) {

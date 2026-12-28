@@ -1,4 +1,5 @@
 import type { NodelRemoteBindings } from '../src/api/nodel-types';
+import { declaredBindings } from '../src/experiments/konva-canvas/declared-bindings';
 import {
   applyRemoteEnrichmentResult, buildLocalGraph, localGraphBindingId, localGraphExactAssignment, localGraphNodeId,
   localGraphPortId, localNodeKey, prepareRemoteOwnerInspection, type LocalGraph, type LocalGraphConnection
@@ -51,6 +52,37 @@ function expectCoherent(graph: LocalGraph) {
 }
 
 describe('repeated owner reconciliation', () => {
+  it('removes a schema-excluded wire on a partial read without removing declared unknowns', () => {
+    const graph = seed();
+    const malformed = binding('A', 'action', 'Start Up');
+    const omitted = binding('A', 'action', 'Side');
+    const inactive = binding('A', 'event', 'Start Up');
+    const incoming = binding('Peer Owner', 'event', 'Hear A');
+    const body = { actions: { 'Start Up': { action: 'Run' } }, events: { Startup: { node: 'A', event: 'Changed' } } };
+    const action = { type: 'object', properties: { node: { type: 'string' }, action: { type: 'string' } } };
+    const schema = (actions: Record<string, unknown>) => ({ type: 'object', properties: { actions: { type: 'object', properties: actions } } });
+    const current = read('A', declaredBindings(body, schema({ 'start-up': action, Side: action })));
+    expect(current.outcome).toBe('partial');
+
+    const withoutSchema = read('A', { actions: body.actions, events: {} });
+    expect(resultKey(current)).not.toBe(resultKey(withoutSchema));
+    expect(resultKey(current)).toBe(resultKey(read('A', declaredBindings(body, schema({ Side: action, Startup: action })))));
+    expect(resultKey(current)).not.toBe(resultKey(read('A', declaredBindings(body, schema({ Startup: action })))));
+
+    expect(reconcileOwner(graph, { ...current, issues: ['identity-conflict'] }).removedConnectionIds.size).toBe(0);
+    expect(graph.connections.get(inactive)?.historical).toBe(true);
+    const { toPortId: inactiveAlias, fromPortId: sharedEndpoint } = graph.connections.get(inactive)!;
+    expect(reconcileOwner(graph, current)).toMatchObject({ removedConnectionIds: new Set([inactive]), removedPortIds: new Set([inactiveAlias]) });
+    expect(graph.connections.has(inactive)).toBe(false);
+    expect(graph.connections.get(malformed)?.historical).toBe(true);
+    expect(graph.connections.get(omitted)?.historical).toBe(true);
+    expect(graph.connections.get(incoming)?.historical).toBeUndefined();
+    expect(graph.ports.has(sharedEndpoint)).toBe(true);
+    expect(node(graph, 'A').inspectionState).toBe('partial');
+    expectCoherent(graph);
+    expect(reconcileOwner(graph, current)).toEqual(emptyPatch);
+  });
+
   it('keeps an old wire after a direct refresh returns an endpoint-only action row', () => {
     const graph = buildLocalGraph({ locals: [{ name: 'A', readState: 'read', actions: [{ alias: 'Run', node: 'B', endpoint: 'Go' }], events: [] }] });
     const existing = binding('A', 'action', 'Run');

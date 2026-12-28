@@ -1,10 +1,11 @@
 import type { NodelRemoteBindings } from '../../api/nodel-types';
 import { AddressSession, addressSession, addressFailure, SupersededAddressLookup, type Evaluation } from './address-session';
 import { createEnrichmentLimiter, enrichmentClock, type EnrichmentClock, type EnrichmentLimiter } from './enrichment-limiter';
+import { declaredBindings } from './declared-bindings';
 import {
   createRemoteEnrichmentReaders, enrichmentReadFailure, EnrichmentResponseLimit, maxEnrichmentOwners,
-  ownerFromName, routeLimit, validOwner, type PolicyIssue, type RemoteAdvertisement,
-  type RemoteEnrichmentOwner, type RemoteEnrichmentReaders, type RemoteHostEvidence, type RemoteInventory, type RemoteLookup
+  ownerFromName, routeLimit, schemaReadFor, validOwner, type PolicyIssue, type RemoteAdvertisement,
+  type RemoteEnrichmentOwner, type RemoteEnrichmentReaders, type RemoteHostEvidence, type RemoteInventory, type RemoteLookup, type SchemaRead
 } from './enrichment-transport';
 import { localSnapshotBudgetMs, unfinishedLocalReader, type LocalSnapshot, type LocalSnapshotOwner } from './local-snapshot';
 import { createUiDestinationEvidence } from './ui-destination-evidence';
@@ -96,7 +97,7 @@ export interface RemoteEnrichmentBatch<T> {
   readonly finish?: 'complete';
 }
 
-type OperationKind = 'local-inventory' | 'inventory' | 'lookup' | 'remote-read' | 'local-read' | 'host-probe';
+type OperationKind = 'local-inventory' | 'inventory' | 'lookup' | 'remote-read' | 'local-read' | 'host-probe' | 'binding-schema';
 export type RemoteEnrichmentMeasurement = {
   readonly event: 'start' | 'settle';
   readonly operation: OperationKind;
@@ -192,6 +193,7 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
   const locals = new Set(options.localSnapshot?.owners.map(localIdentity));
   const work = new Map<string, Work>();
   const ready = new Set<Work>();
+  const schemas = new Map<Work, { bindings: NodelRemoteBindings; partial: boolean; request: SchemaRead }>();
   // These already have discovery evidence but may become uncovered references
   // before the rest of the queue settles. Publish just one terminal outcome.
   const withoutRoute = new Set<Work>();
@@ -476,6 +478,14 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
   }
 
   function settleBindings(item: Work, bindings: NodelRemoteBindings, partial = false) {
+    const request = schemaReadFor(bindings);
+    if (!request) return projectBindings(item, bindings, partial);
+    schemas.set(item, { bindings, partial, request });
+    enqueue(item);
+    schedule();
+  }
+
+  function projectBindings(item: Work, bindings: NodelRemoteBindings, partial: boolean) {
     let prepared: ReturnType<RemoteEnrichmentOptions<T>['prepare']>;
     try { prepared = prepare(item.owner, bindings, true); }
     catch { unsuccessful(item, 'prepare-failed'); return; }
@@ -630,7 +640,7 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
   }
 
   function pick() {
-    type Lane = { oldest?: Work; preferred?: Work; oldestNormal?: Work; visible?: Work };
+    type Lane = { oldest?: Work; preferred?: Work; oldestNormal?: Work; visible?: Work; schema?: Work };
     const reserve = dispatches % 4 === 3;
     const bulkPending = !inventoryAccepted || cursor < incoming.length;
     const open: Lane = {};
@@ -645,11 +655,13 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
           if (!item.referenced || item.distance !== 1 || item.lookupStarted || item.discovery?.routes.length) continue;
         }
       }
+      const schema = schemas.get(item);
       const multiple = (item.discovery?.routes.length ?? 0) > 1;
       if (addresses && multiple && !item.evaluation && evaluating.size >= 4) continue;
-      const pending = addresses && (multiple || item.evaluation) ? step(item) : undefined;
+      const pending = !schema && addresses && (multiple || item.evaluation) ? step(item) : undefined;
       if (pending === 'waiting') continue;
-      const origin = addresses ? (pending && pending !== 'deferred' ? pending.route.origin : item.discovery?.routes[0]?.origin) : nextRoute(item)?.origin;
+      const origin = schema ? (item.local ? undefined : schema.request.origin) : addresses
+        ? (pending && pending !== 'deferred' ? pending.route.origin : item.discovery?.routes[0]?.origin) : nextRoute(item)?.origin;
       let lane = open;
       if (origin && limiter.remoteActive(origin) >= 2) {
         if (cappedOrigin && cappedOrigin !== origin) contested = true;
@@ -657,6 +669,13 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
         lane = capped;
       }
       lane.oldest ??= item;
+      // Finish admitted configurations before retaining more bodies, but
+      // only in a lane eligible under the same per-origin policy as reads.
+      if (schema) {
+        lane.schema ??= item;
+        if (lane === open) break;
+        continue;
+      }
       // Only reorder eligible work within its origin lane. Keep the preview
       // eligibility rules and the every-fourth reservation independent of view.
       // Don't promote an early exact lookup that bulk discovery could avoid.
@@ -667,11 +686,12 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
         (item.distance === lane.preferred.distance && item.owner.key < lane.preferred.owner.key))))) {
         lane.preferred = item;
       }
-      if (reserve ? open.oldestNormal : !concurrent && open.preferred) break;
+      if (!schemas.size && (reserve ? open.oldestNormal : !concurrent && open.preferred)) break;
     }
     // A sole busy origin may use spare physical slots, but only after applying
     // the same priority and every-fourth oldest-normal reservation to its jobs.
     const lane = open.oldest ? open : !contested ? capped : undefined;
+    if (lane?.schema) return { item: lane.schema, dispatch: undefined };
     // Keep shortest-hop preview order when the usual winner is visible too.
     if (lane?.visible && (!lane.preferred || !priority?.(lane.preferred.owner))) {
       return { item: lane.visible, dispatch: 'viewport' as const };
@@ -681,6 +701,21 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
   }
 
   function dispatch(item: Work, lane: RemoteEnrichmentMeasurement['dispatch']) {
+    const schema = schemas.get(item);
+    if (schema) {
+      const { bindings, partial, request } = schema;
+      const finish = (value?: unknown) => {
+        schemas.delete(item);
+        if (!request.current()) unsuccessful(item, 'policy-blocked');
+        else projectBindings(item, declaredBindings(bindings, value), partial);
+      };
+      if (!request.current()) { ready.delete(item); finish(); return true; }
+      const release = limiter.tryStart(item.local ? undefined : request.origin);
+      if (!release) return false;
+      ready.delete(item);
+      start('binding-schema', release, request.read, finish, () => finish(), item);
+      return true;
+    }
     const pending = step(item);
     if (pending === 'waiting') return false;
     if (addresses && item.evaluation && (!pending || pending === 'deferred')) {
@@ -896,7 +931,7 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
       if (!next || !dispatch(next.item, next.dispatch)) break;
       left -= 1;
     }
-    if (inventoryAccepted && localAccepted && cursor >= incoming.length && !ready.size && !active.size) {
+    if (inventoryAccepted && localAccepted && cursor >= incoming.length && !ready.size && !active.size && !schemas.size) {
       for (const item of withoutRoute) {
         if (!runnable() || left <= 0 || timing.now() >= expires || results.size >= sliceItems) break;
         withoutRoute.delete(item);
@@ -942,6 +977,7 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
     results.clear();
     intake.length = 0;
     ready.clear();
+    schemas.clear();
     evaluating.clear();
     withoutRoute.clear();
     promotions.clear();

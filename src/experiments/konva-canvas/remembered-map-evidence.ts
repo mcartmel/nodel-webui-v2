@@ -1,4 +1,5 @@
-import type { LocalGraph, LocalGraphConnection } from './local-graph';
+import type { DeclaredAliasKeys } from './declared-bindings';
+import { preparedOwnerDeclaredAliases, type LocalGraph, type LocalGraphConnection } from './local-graph';
 import {
   assignmentKey, decodeRememberedAssignment, incompleteHistory, rememberedAssignmentKey,
   type RememberedAssignment, type RememberedHistoryWarning
@@ -13,8 +14,10 @@ import { ScanMembership } from './scan-membership';
 export interface RememberedOwnerEvidence {
   readonly ownerKey: string;
   readonly coverage: 'complete' | 'partial' | 'failed' | 'capped' | 'conflicting' | 'cancelled' | 'pending';
-  /** Affirmative, decoded assignments only. Empty is destructive only with coverage === 'complete'. */
+  /** Affirmative, decoded assignments only. An omission alone is destructive only for complete coverage. */
   readonly assignments: readonly RememberedAssignment[];
+  /** A trusted schema rules out undeclared aliases even if assignments are partial. */
+  readonly declaredAliases?: DeclaredAliasKeys;
   /** Positive rows which are renderable but outside the durable format. */
   readonly liveOnly?: readonly RememberedAssignment[];
   readonly warnings?: readonly RememberedHistoryWarning[];
@@ -59,7 +62,9 @@ export function rememberedOwnerEvidence(result: RemoteEnrichmentResult<LocalGrap
   }
   // A rejected alternative route is negative evidence for completeness, not
   // a reason to discard the assignments decoded from the accepted route.
+  const declaredAliases = preparedOwnerDeclaredAliases(result);
   return { ownerKey, coverage: routeConflict ? 'conflicting' : coverage, assignments, ...(liveOnly.length ? { liveOnly } : {}),
+    ...(declaredAliases ? { declaredAliases } : {}),
     ...(omitted ? { warnings: [incompleteHistory('assignment-not-cacheable', omitted)] } : {}) };
 }
 

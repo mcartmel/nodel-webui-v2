@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NodelRemoteBindings } from '../src/api/nodel-types';
 import { captureBindingInvalidation } from '../src/data/binding-invalidation';
+import { declaredBindings } from '../src/experiments/konva-canvas/declared-bindings';
 import { maxEnrichmentOwners } from '../src/experiments/konva-canvas/enrichment-transport';
 import { applyUnmountedRefresh } from '../src/experiments/konva-canvas/local-enrichment-projection';
 import { buildLocalGraph, localGraphBindingId, localGraphExactAssignment, localGraphNodeId, localNodeKey, prepareRemoteOwnerInspection } from '../src/experiments/konva-canvas/local-graph';
@@ -683,6 +684,9 @@ describe('TopologyRefresh session', () => {
         case '/REST': return source === 'local' ? inventory('New', 'Slow') : inventory('Slow');
         case `${origin}/REST/nodeURLs`: return Response.json(source === 'local' ? [] : [{ node: 'New', address: base }]);
         case `${base}REST/remote`: return Response.json(bindings('Slow', 'Go'));
+        case `${base}REST/remote/schema`: return Response.json({ type: 'object', properties: {
+          actions: { type: 'object', properties: { Link: { type: 'object', properties: { node: { type: 'string' }, action: { type: 'string' } } } } }
+        } });
         case `${origin}/nodes/Slow/REST/remote`: return pending.promise;
         case `${base}REST/remoteActions`:
           return Response.json({ Link: { name: 'Link', node: 'Slow', action: 'Go', bindingState: 'ResolutionFailure' } });
@@ -693,9 +697,8 @@ describe('TopologyRefresh session', () => {
     page.holdLayout();
     page.refresh.refresh();
     await advance(300);
-    expect(page.fetcher.mock.calls.map(([url]) => String(url)).sort()).toEqual([
-      '/REST', `${origin}/REST/nodeURLs`, `${origin}/nodes/Slow/REST/remote`, `${base}REST/remote`
-    ].sort());
+    expect(page.fetcher).toHaveBeenCalledTimes(5);
+    expect(page.fetcher.mock.lastCall?.[0]).toBe(`${base}REST/remote/schema`);
     page.releaseLayout();
     await advance(300);
     expect(page.refresh.scanning).toBe(true);
@@ -704,7 +707,7 @@ describe('TopologyRefresh session', () => {
     pending.resolve(Response.json(atRest));
     await advance(5_000);
     expect(page.refresh.scanning).toBe(false);
-    expect(page.fetcher).toHaveBeenCalledTimes(5);
+    expect(page.fetcher).toHaveBeenCalledTimes(6);
   });
 
   it('cancels an early check on save and ignores its late failure report', async () => {
@@ -1450,6 +1453,79 @@ describe('TopologyRefresh session', () => {
     expect(wire()?.historical).not.toBe(true);
   });
 
+  it('removes a previously visible wire when the recipe drops the alias, then restores it on redeclaration', async () => {
+    let declared = true;
+    const saved = bindings('Owner', 'Go');
+    const page = harness({ health: true, fetch: async url => {
+      switch (String(url)) {
+        case '/REST': return inventory('Owner');
+        case `${origin}/REST/nodeURLs`: return Response.json([]);
+        case `${origin}/nodes/Owner/REST/remote`: return Response.json(saved);
+        case `${origin}/nodes/Owner/REST/remote/schema`: return Response.json({ type: 'object', properties: declared ? {
+          actions: { type: 'object', properties: { Link: { type: 'object', properties: { node: { type: 'string' }, action: { type: 'string' } } } } }
+        } : {} });
+        default: throw new Error(`Unexpected request ${String(url)}`);
+      }
+    } });
+    const graph = buildLocalGraph({ locals: [] });
+    page.applied.mockImplementation(batch => applyUnmountedRefresh(graph, batch));
+    page.start([]);
+    for (const expected of [1, 0, 1]) {
+      declared = expected === 1;
+      page.refresh.refresh();
+      await advance(1500);
+      expect(page.refresh.scanning).toBe(false);
+      expect(graph.connections.size).toBe(expected);
+      expect(graph.ports.size).toBe(2 * expected);
+      expect(page.owner()?.eligible).toBe(expected);
+    }
+  });
+
+  it.each(['targeted refresh', 'full refresh'] as const)('preserves a fault and sequence watermark when only optional schema changes during %s', async mode => {
+    const saved = bindings('Owner', 'Go');
+    const schema = { type: 'object', properties: { actions: { type: 'object', properties: {
+      Link: { type: 'object', properties: { node: { type: 'string' }, action: { type: 'string' } } }
+    } } } };
+    const sample = (bindingState: string, bindingStateSeqNum: number) =>
+      ({ Link: { name: 'Link', node: 'Owner', action: 'Go', bindingState, bindingStateSeqNum } });
+    const fault = sample('ResolutionFailure', 10);
+    const stale = deferred<unknown>();
+    const status = vi.spyOn(RefreshTransport.prototype, 'status').mockResolvedValueOnce(fault).mockReturnValue(stale.promise);
+    const configure = vi.spyOn(OwnerHealth.prototype, 'configure');
+    let available = true;
+    const page = harness({ health: true, fetch: async url => {
+      switch (String(url)) {
+        case '/REST': return inventory('Owner');
+        case `${origin}/REST/nodeURLs`: return Response.json([]);
+        case `${origin}/nodes/Owner/REST/remote`: return Response.json(saved);
+        case `${origin}/nodes/Owner/REST/remote/schema`: return available ? Response.json(schema) : new Response(null, { status: 404 });
+        default: throw new Error(`Unexpected request ${String(url)}`);
+      }
+    } });
+    page.start([read('Owner', declaredBindings(saved, schema))]);
+    page.refresh.refresh(ownerKey);
+    await advance(2 * REFRESH_REQUEST_SPACING_MS + 20);
+    expect(status).toHaveBeenCalledTimes(1);
+    expect(page.owner()?.samples).toMatchObject([{ alias: 'Link', fault: true }]);
+    const original = page.owner()?.samples;
+    configure.mockClear();
+    page.applied.mockClear();
+    available = false;
+    page.refresh.refresh(mode === 'targeted refresh' ? ownerKey : undefined);
+    await advance(2 * REFRESH_REQUEST_SPACING_MS + 20);
+    expect(endpoints(page.applied.mock.calls.map(([batch]) => batch), 'Owner')).toEqual(['Go']);
+    expect(configure).not.toHaveBeenCalled();
+    expect(page.owner()?.samples).toEqual(original);
+
+    // An older matching tuple cannot become a new baseline after the schema failure.
+    if (status.mock.calls.length === 1) page.refresh.refresh(ownerKey);
+    await advance(2 * REFRESH_REQUEST_SPACING_MS + 20);
+    expect(status.mock.calls.length).toBeGreaterThan(1);
+    stale.resolve(sample('Wired', 9));
+    await advance(20);
+    expect(page.owner()).toMatchObject({ eligible: 1, samples: [] });
+  });
+
   it('coalesces early manual refresh until the empty preview is attached', async () => {
     const page = harness({ fetch: async url => String(url) === '/REST' ? inventory('Owner') :
       Response.json(String(url).endsWith('/nodeURLs') ? [] : atRest) });
@@ -1609,13 +1685,15 @@ describe('TopologyRefresh session', () => {
         case `${origin}/REST/nodeURLs`: return Response.json([]);
         case `${origin}/nodes/Owner/REST/remote`: return Response.json(bindings('Owner', endpoint));
         case `${origin}/nodes/Other/REST/remote`: return Response.json(bindings('Other', 'Unrelated'));
+        case `${origin}/nodes/Owner/REST/remote/schema`:
+        case `${origin}/nodes/Other/REST/remote/schema`: return new Response(null, { status: 404 });
         default: throw new Error(`Unexpected request ${String(url)}`);
       }
     } });
     page.start([read('Owner', bindings('Owner', 'Startup')), read('Other')]);
     page.holdLayout();
     page.refresh.refresh();
-    await advance(500);
+    await advance(600);
     expect(endpoints(page.publish.mock.calls.map(([batch]) => batch), 'Owner')).toEqual(['PreSave']);
     expect(page.applied).not.toHaveBeenCalled();
     expect(page.refresh.scanning).toBe(true);

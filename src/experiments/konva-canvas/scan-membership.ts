@@ -1,11 +1,15 @@
 import { ownerFromName, maxEnrichmentOwners, maxEnrichmentResponseBytes, validOwner, type RemoteEnrichmentOwner, type RemoteInventory } from './enrichment-transport';
-import { localGraphBindingId, localGraphDisputedTargets, localGraphExactAssignment, localGraphPortId, localNodeKey, type LocalGraph } from './local-graph';
+import { isUndeclaredAliasKey, type DeclaredAliasKeys } from './declared-bindings';
+import { localGraphBindingId, localGraphDisputedTargets, localGraphExactAssignment, localGraphPortId, localNodeKey,
+  preparedOwnerDeclaredAliases, type LocalBindingKind, type LocalGraph } from './local-graph';
+import { javaSimpleNameKey } from './local-simple-name';
 import type { LocalSnapshot } from './local-snapshot';
 import type { RemoteDiscovery, RemoteEnrichmentBatch, RemoteEnrichmentCounts, RemoteEnrichmentResult, RemoteInventoryProgress } from './remote-enrichment';
 import { isUsableNodeName } from '../../utils/node-name';
 
 type Owner = RemoteEnrichmentOwner;
-type Reference = Owner & { readonly protectionOnly?: true };
+type HeldReference = { readonly key: string; readonly binding?: { readonly kind: LocalBindingKind; readonly aliasKey: string } };
+type Reference = Owner & HeldReference & { readonly protectionOnly?: true };
 type Result = RemoteEnrichmentResult<LocalGraph>;
 type Local = { readonly owner: Owner; readonly path?: string; readonly sharedRead?: true };
 type Bucket = keyof Omit<RemoteEnrichmentCounts, 'total' | 'pending'>;
@@ -25,6 +29,14 @@ function sameOwners<T extends Owner>(a: ReadonlyMap<string, T>, b: ReadonlyMap<s
   if (a.size !== b.size) return false;
   for (const [key, { name }] of a) if (b.get(key)?.name !== name) return false;
   return true;
+}
+
+function excludes(declared: DeclaredAliasKeys | undefined, ref: HeldReference): boolean {
+  return !!declared && !!ref.binding && isUndeclaredAliasKey(declared, ref.binding.kind, ref.binding.aliasKey);
+}
+
+function heldId({ binding, key }: HeldReference): string {
+  return binding ? JSON.stringify([binding.kind, binding.aliasKey, key]) : key;
 }
 
 function readReferences(result: Extract<Result, { outcome: 'read' | 'partial' }>) {
@@ -64,15 +76,15 @@ function readReferences(result: Extract<Result, { outcome: 'read' | 'partial' }>
       complete = false;
       continue;
     }
-    references.set(id, ownerFromName(candidate.name, candidate.key));
+    references.set(id, { ...ownerFromName(candidate.name, candidate.key), binding: { kind: row.kind, aliasKey: javaSimpleNameKey(row.alias) } });
   }
   complete &&= root.bindingCounts?.set === references.size;
   for (const target of localGraphDisputedTargets(prepared, owner.id)) {
     if (!validOwner(target)) continue;
     if (references.size >= maxEnrichmentOwners) return { complete: false, references, limited: true };
-    // Canonical target keys cannot collide with serialized binding IDs. Only
-    // an undisputed binding may put a target on the discovery worklist.
-    references.set(target.key, { ...target, protectionOnly: true });
+    // Only an undisputed binding may put a target on the discovery worklist.
+    const reference = { ...ownerFromName(target.name, target.key), binding: { kind: target.kind, aliasKey: javaSimpleNameKey(target.alias) }, protectionOnly: true } as const;
+    references.set(heldId(reference), reference);
   }
   return { complete, references, limited: false };
 }
@@ -112,9 +124,10 @@ export class ScanMembership {
   #limitedRefs = new Set<string>();
   #completeReads = new Set<string>();
   // A replacement must not inherit inspection authority. Keep only canonical
-  // keys, never the old ledger, paths, binding IDs, results or worklist.
+  // target and alias keys, never paths, owner results or the old worklist.
   #heldLocals = new Set<string>();
-  #heldRefs = new Map<string, ReadonlySet<string>>();
+  #heldRefs = new Map<string, readonly HeldReference[]>();
+  #inheritExclusions = new Map<string, ReadonlySet<HeldReference>>();
   #heldOverflow = new Set<string>();
   // Only for loss without an identifiable source to reread.
   #untrackedReferences = false;
@@ -126,6 +139,26 @@ export class ScanMembership {
   #dirty = false;
 
   constructor() { }
+
+  /** Stage only committed replacement evidence against the bounded previous ledger, not entire schemas. */
+  stageRemovalExclusions(previous: ScanMembership, result: Result): void {
+    const { key, name } = result.owner;
+    const local = this.#localRoots.get(key);
+    if (!validOwner(result.owner) || !this.members.has(key) ||
+      (local && (local.sharedRead || local.path !== name)) || result.outcome === 'cutoff' ||
+      result.source !== (local ? 'local' : 'remote')) return;
+    this.#inheritExclusions.delete(key);
+    const declared = preparedOwnerDeclaredAliases(result);
+    if (!declared) return;
+    const excluded = new Set<HeldReference>();
+    for (const ref of previous.#retainedReferences(key)) if (excludes(declared, ref)) excluded.add(ref);
+    if (excluded.size) this.#inheritExclusions.set(key, excluded);
+  }
+
+  *#retainedReferences(key: string): Iterable<HeldReference> {
+    yield* this.#heldRefs.get(key) ?? [];
+    yield* this.#refs.get(key)?.values() ?? [];
+  }
 
   /** Reconcile once at publication, after all discovery deltas have arrived. */
   inheritRemoval(previous: ScanMembership, withheld: ReadonlySet<string>): void {
@@ -151,7 +184,7 @@ export class ScanMembership {
       }
     }
     // Follow old positives only from still possible roots. A complete read
-    // cuts the old branch, even when a different owner failed this pass.
+    // cuts the old branch; a trusted schema cuts only undeclared aliases.
     const reachable = new Set(this.#removalMembers);
     for (const key of this.#heldLocals) reachable.add(key);
     for (const key of this.#unadmittedAdvertisements) reachable.add(key);
@@ -160,22 +193,25 @@ export class ScanMembership {
     for (const key of reachable) {
       if (this.#completeReads.has(key) && !withheld.has(key) && !this.#heldLocals.has(key)) continue;
       if (previous.#heldOverflow.has(key) || previous.#limitedRefs.has(key)) this.#heldOverflow.add(key);
-      const held = previous.#heldRefs.get(key);
-      const refs = previous.#refs.get(key);
-      if (!held && !refs) continue;
-      const targets = new Set(held);
-      for (const target of refs?.values() ?? []) targets.add(target.key);
+      const excluded = !withheld.has(key) && !this.#heldLocals.has(key) ? this.#inheritExclusions.get(key) : undefined;
+      const targets = new Map<string, HeldReference>();
+      for (const ref of previous.#retainedReferences(key)) if (!excluded?.has(ref)) {
+        const { key, binding } = ref;
+        targets.set(heldId(ref), binding ? { key, binding } : { key });
+      }
+      if (!targets.size) continue;
       let cost = key.length;
-      for (const target of targets) cost += target.length;
+      for (const [id, target] of targets) cost += id.length + target.key.length;
       if (targets.size > maxEnrichmentOwners || assignments + targets.size > maxRetainedAssignments || units + cost > maxRetainedUnits) {
         this.#heldOverflow.add(key);
         continue;
       }
       units += cost;
       assignments += targets.size;
-      this.#heldRefs.set(key, targets);
-      for (const target of targets) reachable.add(target);
+      this.#heldRefs.set(key, [...targets.values()]);
+      for (const target of targets.values()) reachable.add(target.key);
     }
+    this.#inheritExclusions.clear();
     this.#untrackedReferences ||= previous.#untrackedReferences && (this.#inventory.local !== 'known' ||
       this.#inventory.state !== 'complete' || this.#memberOmissions > 0 || withheld.size > 0 || this.#completeReads.size !== this.#members.size);
     this.#dirty = true;
@@ -359,7 +395,10 @@ export class ScanMembership {
     const { references, complete, limited } = readReferences(result);
     const { key } = result.owner;
     const prior = this.#refs.get(key) ?? emptyRefs;
+    const declared = this.#localRoots.get(key)?.sharedRead ? undefined : preparedOwnerDeclaredAliases(result);
     return limited || (complete && (prior.size !== references.size || this.#limitedRefs.has(key) || this.#heldOverflow.has(key) || this.#heldRefs.has(key))) ||
+      (declared !== undefined && ([...prior.values()].some(ref => excludes(declared, ref)) ||
+        ((result.source === 'local' || !this.#heldLocals.has(key)) && this.#heldRefs.get(key)?.some(ref => excludes(declared, ref)) === true))) ||
       [...references].some(([id, owner]) => prior.get(id)?.key !== owner.key);
   }
 
@@ -378,24 +417,23 @@ export class ScanMembership {
       const previous = this.#refs.get(key);
       const shared = result.source === 'local' && this.#localRoots.get(key)?.sharedRead;
       const replace = complete && !shared;
-      const next = replace ? references : new Map(previous);
+      const declared = shared ? undefined : preparedOwnerDeclaredAliases(result);
+      const retained = declared && previous ? new Map([...previous].filter(([, ref]) => !excludes(declared, ref))) : previous;
+      const next = replace ? references : new Map(retained);
       let overflow = limited;
       if (!replace) for (const [binding, target] of references) {
         const id = shared ? target.key : binding;
         if (!next.has(id) && next.size >= maxEnrichmentOwners) { overflow = true; continue; }
-        next.set(id, shared ? { ...target, protectionOnly: true } : target);
+        next.set(id, shared ? { ...ownerFromName(target.name, target.key), protectionOnly: true } : target);
       }
-      if (this.#retainedAssignments - (previous?.size ?? 0) + next.size > maxRetainedAssignments) overflow = true;
-      if (!overflow && !sameOwners(previous ?? emptyRefs, next)) {
-        let units = 0;
-        for (const [id, owner] of next) units += id.length + owner.id.length + owner.key.length + owner.name.length;
-        const difference = units - (this.#referenceUnits.get(key) ?? 0);
-        if (this.#retainedUnits + difference > maxRetainedUnits) overflow = true;
-        else {
-          this.#retainedUnits += difference;
-          this.#retainedAssignments += next.size - (previous?.size ?? 0);
-          if (next.size) { this.#refs.set(key, next); this.#referenceUnits.set(key, units); }
-          else { this.#refs.delete(key); this.#referenceUnits.delete(key); }
+      if (!overflow) overflow = !this.#writeRefs(key, next);
+      if (overflow && retained !== previous && retained) this.#writeRefs(key, retained);
+      if (declared && (result.source === 'local' || !this.#heldLocals.has(key))) {
+        const held = this.#heldRefs.get(key);
+        const remaining = held?.filter(ref => !excludes(declared, ref));
+        if (remaining && remaining.length !== held?.length) {
+          if (remaining.length) this.#heldRefs.set(key, remaining);
+          else this.#heldRefs.delete(key);
           this.#dirty = true;
         }
       }
@@ -429,6 +467,23 @@ export class ScanMembership {
           { ...fields, outcome: 'partial', source: issue.source, prepared: issueGraph });
       this.#issueView = undefined;
     } else if (!issue && this.#issues.delete(key)) this.#issueView = undefined;
+  }
+
+  #writeRefs(key: string, next: ReadonlyMap<string, Reference>): boolean {
+    const previous = this.#refs.get(key) ?? emptyRefs;
+    const assignments = this.#retainedAssignments - previous.size + next.size;
+    if (assignments > maxRetainedAssignments) return false;
+    if (sameOwners(previous, next)) return true;
+    let units = 0;
+    for (const [id, owner] of next) units += id.length + owner.id.length + owner.key.length + owner.name.length + (owner.binding?.aliasKey.length ?? 0);
+    const difference = units - (this.#referenceUnits.get(key) ?? 0);
+    if (this.#retainedUnits + difference > maxRetainedUnits) return false;
+    this.#retainedUnits += difference;
+    this.#retainedAssignments = assignments;
+    if (next.size) { this.#refs.set(key, next); this.#referenceUnits.set(key, units); }
+    else { this.#refs.delete(key); this.#referenceUnits.delete(key); }
+    this.#dirty = true;
+    return true;
   }
 
   #setStatus(key: string, latest?: readonly Bucket[]): void {
@@ -484,14 +539,14 @@ export class ScanMembership {
       if (result) this.#observe(result);
       for (const owner of this.#refs.get(key)?.values() ?? []) {
         if (owner.protectionOnly) removalMembers.add(owner.key);
-        else admit(owner);
+        else admit(ownerFromName(owner.name, owner.key));
       }
     }
     for (const key of prior.keys()) if (!next.has(key)) this.#forget(key);
     for (const key of this.#heldLocals) removalMembers.add(key);
     if (this.#heldRefs.size) {
       for (const key of removalMembers) {
-        for (const target of this.#heldRefs.get(key) ?? []) removalMembers.add(target);
+        for (const target of this.#heldRefs.get(key) ?? []) removalMembers.add(target.key);
       }
       for (const key of this.#heldRefs.keys()) if (!removalMembers.has(key)) this.#heldRefs.delete(key);
     }
@@ -525,6 +580,7 @@ export class ScanMembership {
     this.#completeReads.clear();
     this.#heldLocals.clear();
     this.#heldRefs.clear();
+    this.#inheritExclusions.clear();
     this.#heldOverflow.clear();
     this.#untrackedReferences = false;
     this.#memberOmissions = 0;
