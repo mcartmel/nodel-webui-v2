@@ -159,7 +159,7 @@ test.describe('catalogue code copy', () => {
         duplicateIds: [...document.querySelectorAll('[id]')].map((element) => element.id).filter((id, index, ids) => ids.indexOf(id) !== index)
       };
     });
-    expect(inventory).toEqual({ blocks: 70, containers: 70, buttons: 70, statuses: 70, uniqueButtons: 70, uniqueStatuses: 70, iconOnly: true, meaningfulLabels: true, quickstartLabel: 'Copy code: Quickstart', backgroundLabels: ['Copy code: Backgrounds, App', 'Copy code: Backgrounds, Page override'], insideExamples: 0, referenceCells: 0, duplicateIds: [] });
+    expect(inventory).toEqual({ blocks: 71, containers: 71, buttons: 71, statuses: 71, uniqueButtons: 71, uniqueStatuses: 71, iconOnly: true, meaningfulLabels: true, quickstartLabel: 'Copy code: Quickstart', backgroundLabels: ['Copy code: Backgrounds, App', 'Copy code: Backgrounds, Page override'], insideExamples: 0, referenceCells: 0, duplicateIds: [] });
     await saveCapture(page.locator('nodel-page[data-page-id="App"][active]'), testInfo, 'catalogue-inventory.png');
   });
 

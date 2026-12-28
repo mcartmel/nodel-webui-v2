@@ -28,6 +28,8 @@
       "elements.nodel-app.attributes.background-pattern-strength: added",
       "elements.nodel-app.attributes.background-pattern: added",
       "elements.nodel-control-grid.attributes.fill: added",
+      "elements.nodel-fader.attributes.readout-position: added",
+      "elements.nodel-fader.attributes.visual: added",
       "elements.nodel-group.attributes.fill: added",
       "elements.nodel-host-log.attributes.collapse-preview: added",
       "elements.nodel-icon.attributes.family: added",
@@ -49,6 +51,9 @@
       "elements.nodel-toolbar.attributes.show-host-icon: added"
     ],
     "informational": [
+      "elements.nodel-fader.attributes.compound-align.description: changed",
+      "elements.nodel-fader.attributes.live-interval.description: changed",
+      "elements.nodel-fader.attributes.step.description: changed",
       "elements.nodel-icon.attributes.name.description: changed",
       "elements.nodel-icon.attributes.name.syntax: changed",
       "elements.nodel-icon.attributes.name.valueType: widened",
@@ -59,7 +64,7 @@
   },
   "contractAnnotations": {
     "elements": 51,
-    "attributes": 487,
+    "attributes": 489,
     "audiences": {
       "custom": 33,
       "core": 15,
@@ -76,7 +81,7 @@
       "hidden": 3
     },
     "consumption": {
-      "observed": 468,
+      "observed": 470,
       "initialization": 0,
       "parent": 13,
       "contextual-child": 5,

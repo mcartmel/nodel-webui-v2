@@ -1803,6 +1803,40 @@
   &lt;/nodel-group&gt;
 &lt;/nodel-control-grid&gt;</code></pre>
           </section>
+          <section class="nodel-catalogue-section">
+            <header class="nodel-catalogue-header">
+              <h2 class="nodel-catalogue-subtitle">Mixer and round visuals</h2>
+              <p class="nodel-catalogue-description">
+                Compare the audio-desk cap with the default round thumb. Mixer
+                readouts sit below the track; the round fader can opt into the
+                same placement with <code>readout-position="below"</code>.
+              </p>
+            </header>
+            <div
+              class="nodel-catalogue-examples max-w-4xl"
+              data-catalogue-example="faders-visual-comparison"
+            >
+              <nodel-control-grid columns="2">
+                <nodel-group label="Mixer · Program">
+                  <nodel-fader visual="mixer" label="Program" unit="db" value="-12"></nodel-fader>
+                </nodel-group>
+                <nodel-group label="Round · Volume">
+                  <nodel-fader label="Volume" readout-position="below" value="65"></nodel-fader>
+                </nodel-group>
+              </nodel-control-grid>
+            </div>
+            <pre
+              class="nodel-catalogue-code"
+              data-catalogue-code-for="faders-visual-comparison"
+            ><code>&lt;nodel-control-grid columns="2"&gt;
+  &lt;nodel-group label="Mixer · Program"&gt;
+    &lt;nodel-fader visual="mixer" label="Program" unit="db" value="-12"&gt;&lt;/nodel-fader&gt;
+  &lt;/nodel-group&gt;
+  &lt;nodel-group label="Round · Volume"&gt;
+    &lt;nodel-fader label="Volume" readout-position="below" value="65"&gt;&lt;/nodel-fader&gt;
+  &lt;/nodel-group&gt;
+&lt;/nodel-control-grid&gt;</code></pre>
+          </section>
           <div data-catalogue-reference="nodel-fader"></div>
           <section class="nodel-catalogue-section nodel-catalogue-related">
             <h2 class="nodel-catalogue-subtitle">Related</h2>

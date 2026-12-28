@@ -97,6 +97,8 @@ export const attributeDefaultMetadata: Record<string, AttributeDefaultMetadata> 
   'nodel-select.confirm-text': { defaultDescription: 'Derived from the selected option unless confirm supplies text.' },
   'nodel-select.confirm-tone': { defaultDescription: 'info when confirmation is active.' },
   'nodel-fader.orientation': { defaultValue: 'vertical' },
+  'nodel-fader.visual': { defaultValue: 'default' },
+  'nodel-fader.readout-position': { defaultValue: 'auto' },
   'nodel-fader.compound-align': { defaultValue: 'bottom' },
   'nodel-fader.variant': { defaultValue: 'default' },
   'nodel-fader.tone': { defaultValue: 'solid' },
