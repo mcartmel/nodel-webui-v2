@@ -90,21 +90,55 @@ export function detailBand(scale: number, previous: 'detailed' | 'intermediate' 
   return scale >= .64 ? 'detailed' : scale >= .30 ? 'intermediate' : scale >= .12 ? 'overview' : 'network';
 }
 
+/** A modest title-only boost at lower zoom keeps names readable before they collapse. */
+export function adaptiveTitleFontSize(baseSize: number, scale: number, previousSize = baseSize): number {
+  // Keep the scale boundary stable while zooming back and forth around 50%.
+  const boosted = previousSize > baseSize ? scale <= .53 : scale < .48;
+  return boosted ? Math.min(20, baseSize + 5) : baseSize;
+}
+
 /** Decide independently for each label using its effective CSS-pixel size. */
 export function labelTreatment(kind: 'title' | 'port' | 'status', scale: number,
-  previous: LabelTreatment = 'text', availableWidth = Infinity): LabelTreatment {
-  const fontSize = kind === 'title' ? 15 : kind === 'status' ? 11 : 12;
+  previous: LabelTreatment = 'text', availableWidth = Infinity, fontSize = kind === 'title' ? 15 : 11): LabelTreatment {
   const effective = Math.max(0, scale) * fontSize;
   const minWidth = kind === 'title' ? 18 : kind === 'status' ? 12 : 8;
-  const textEnter = kind === 'title' ? 7 : kind === 'status' ? 8 : 6;
-  const textLeave = textEnter - (kind === 'title' ? .5 : .5);
-  const barEnter = kind === 'title' ? 4.5 : 3.5;
+  const textEnter = kind === 'title' ? 6.5 : kind === 'status' ? 8.5 : 7.2;
+  const textLeave = textEnter - .5;
+  const barEnter = kind === 'title' ? 3.5 : kind === 'status' ? 4.25 : 3.5;
   const barLeave = barEnter - .5;
   if (previous === 'text' && effective >= textLeave && availableWidth >= minWidth) return 'text';
   if (previous === 'bar' && effective >= barLeave) return effective >= textEnter && availableWidth >= minWidth ? 'text' : 'bar';
   if (previous === 'omit' && effective < barEnter) return 'omit';
   if (effective >= textEnter && availableWidth >= minWidth) return 'text';
   return effective >= barEnter ? 'bar' : 'omit';
+}
+
+/** Shared hysteresis state keeps later-mounted labels consistent at the same zoom. */
+export class AdaptiveLabelBands {
+  private readonly treatments = new Map<string, LabelTreatment>();
+  private readonly titleBoosts = new Map<number, boolean>();
+
+  titleFontSize(baseSize: number, scale: number): number {
+    const previousSize = this.titleBoosts.get(baseSize) ? baseSize + 5 : baseSize;
+    const size = adaptiveTitleFontSize(baseSize, scale, previousSize);
+    this.titleBoosts.set(baseSize, size > baseSize);
+    return size;
+  }
+
+  treatment(kind: 'title' | 'port' | 'status', scale: number, availableWidth: number, fontSize: number): LabelTreatment {
+    const key = `${kind}:${fontSize}`;
+    const previous = this.treatments.get(key) ?? 'omit';
+    // A narrow card may draw a bar, but must not move the shared hysteresis band.
+    this.treatments.set(key, labelTreatment(kind, scale, previous, Infinity, fontSize));
+    return labelTreatment(kind, scale, previous, availableWidth, fontSize);
+  }
+
+  update(scale: number): void {
+    this.treatment('port', scale, Infinity, 11);
+    this.treatment('status', scale, Infinity, 11);
+    this.treatment('title', scale, Infinity, this.titleFontSize(14, scale));
+    this.treatment('title', scale, Infinity, this.titleFontSize(15, scale));
+  }
 }
 
 /** Bounded, inexpensive label proxy used for cached canvas bars. */

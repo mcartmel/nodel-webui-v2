@@ -112,8 +112,8 @@ interface ActiveHint {
 
 let tooltipSequence = 0;
 
-/** Attach one set of delegated, root-scoped tooltip listeners; return a full disposer. */
-export function bindCanvasHints(root: HTMLElement): () => void {
+/** Attach delegated tooltip listeners and return a disposer with an explicit dismissal handle. */
+export function bindCanvasHints(root: HTMLElement, options?: { ignore?: string; describe?: boolean; enabled?: () => boolean }) {
   const doc = root.ownerDocument;
   let active: ActiveHint | undefined;
   let dismissed: Element | undefined;
@@ -123,7 +123,8 @@ export function bindCanvasHints(root: HTMLElement): () => void {
     const view = doc.defaultView;
     if (!view || !(target instanceof view.Element)) return undefined;
     const candidate = target.closest('[data-hint]');
-    return candidate && root.contains(candidate) && candidate.getAttribute('data-hint')?.trim() ? candidate : undefined;
+    return candidate && root.contains(candidate) && candidate.getAttribute('data-hint')?.trim() &&
+      !(options?.ignore && candidate.closest(options.ignore)) ? candidate : undefined;
   };
 
   const hide = () => {
@@ -158,7 +159,7 @@ export function bindCanvasHints(root: HTMLElement): () => void {
   };
 
   const show = (target: Element) => {
-    if (disposed || target === dismissed || active?.target === target) return;
+    if (disposed || options?.enabled?.() === false || target === dismissed || active?.target === target) return;
     hide();
     const hint = target.getAttribute('data-hint')?.trim();
     if (!hint) return;
@@ -169,7 +170,7 @@ export function bindCanvasHints(root: HTMLElement): () => void {
     tooltip.setAttribute('role', 'tooltip');
     tooltip.textContent = hint;
     const describedBy = target.getAttribute('aria-describedby');
-    target.setAttribute('aria-describedby', [describedBy, id].filter(Boolean).join(' '));
+    if (options?.describe !== false) target.setAttribute('aria-describedby', [describedBy, id].filter(Boolean).join(' '));
     root.append(tooltip);
     active = { target, tooltip, describedBy };
     position(target, tooltip);
@@ -181,6 +182,7 @@ export function bindCanvasHints(root: HTMLElement): () => void {
     if (target && (!event.relatedTarget || !target.contains(event.relatedTarget as Node))) show(target);
   };
   const onPointerOut = (event: PointerEvent) => {
+    if (event.pointerType === 'touch') return;
     if (!active && dismissed && (event.target === dismissed || dismissed.contains(event.target as Node))) {
       dismissed = undefined;
       return;
@@ -206,15 +208,21 @@ export function bindCanvasHints(root: HTMLElement): () => void {
       hide();
     }
   };
-  const onKeyDown = (event: KeyboardEvent) => {
-    if (event.key !== 'Escape' || !active) return;
+  const dismiss = () => {
+    if (!active) return false;
     dismissed = active.target;
     hide();
+    return true;
+  };
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key !== 'Escape' || !dismiss()) return;
+    event.preventDefault();
+    event.stopPropagation();
   };
   const onPointerDown = (event: PointerEvent) => {
     if (event.pointerType !== 'touch') return;
     const target = hintTarget(event.target);
-    if (target) show(target);
+    if (target) { dismissed = undefined; show(target); }
   };
 
   root.addEventListener('pointerover', onPointerOver);
@@ -224,7 +232,7 @@ export function bindCanvasHints(root: HTMLElement): () => void {
   root.addEventListener('focusout', onFocusOut);
   root.addEventListener('keydown', onKeyDown);
 
-  return () => {
+  const dispose = () => {
     if (disposed) return;
     disposed = true;
     hide();
@@ -235,4 +243,5 @@ export function bindCanvasHints(root: HTMLElement): () => void {
     root.removeEventListener('focusout', onFocusOut);
     root.removeEventListener('keydown', onKeyDown);
   };
+  return Object.assign(dispose, { dismiss, hide: () => { dismissed = undefined; hide(); } });
 }

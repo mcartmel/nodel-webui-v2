@@ -1802,10 +1802,12 @@ test('Arrange by connections treats a physically dragged card as a fixed anchor'
   const pinned = await readCardPosition(page, 'Controller');
   await expect(page.getByRole('button', { name: 'Undo last move' })).toBeEnabled();
   await page.getByRole('button', { name: 'More', exact: true }).click();
-  await page.getByText('Layout backup', { exact: true }).click();
+  await page.locator('[data-layout-files]').click();
+  const backup = page.getByRole('dialog', { name: 'Import / export layout' });
   const download = page.waitForEvent('download');
-  await page.getByRole('button', { name: 'Export layout', exact: true }).click();
+  await backup.getByRole('button', { name: 'Export layout', exact: true }).click();
   const exported = JSON.parse(await readFile((await (await download).path())!, 'utf8')) as { cards: unknown[] };
+  await backup.getByRole('button', { name: 'Close', exact: true }).click();
   expect(exported.cards).toContainEqual({ key: 'simple:controller', ...pinned, pinned: true });
   const afterDrag = await inspectKonvaScene(page, true);
   const savedBeforeCancel = await page.evaluate(() => [...Array(sessionStorage.length).keys()].map(index => sessionStorage.key(index)!).filter(key => key.startsWith('nodel.topology-canvas.layout.v1:')).map(key => [key, sessionStorage.getItem(key)]));
@@ -2018,9 +2020,13 @@ test('Show all discovered overrides only name deferral and does not rerun the pr
     throw new Error(`Unexpected Show-all request ${request.method()} ${url.pathname}`);
   });
   try {
-    await page.goto('/topology-canvas.html?source=local');
+    // Only name deferral is under test; this fixture has no runtime-health samples.
+    await page.goto('/topology-canvas.html?source=local&health=off');
     await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
-    const showAll = page.getByRole('button', { name: 'Show all discovered' });
+    const more = page.getByRole('button', { name: 'More', exact: true });
+    const menu = page.locator('[data-more-popover]');
+    const showAll = menu.getByRole('button', { name: 'Show all discovered', exact: true });
+    await more.click();
     await expect(showAll).toBeVisible();
     await expect(page.getByRole('button', { name: 'Show now' })).toBeHidden();
     const before = await page.evaluate(() => {
@@ -2032,7 +2038,10 @@ test('Show all discovered overrides only name deferral and does not rerun the pr
     });
     expect(before.names.length).toBeLessThan(names.length + 1);
     expect(before.names).toContain('Owner');
-    await showAll.click();
+    await showAll.focus();
+    await page.keyboard.press('Enter');
+    await expect(menu).toBeHidden();
+    await expect(more).toBeFocused();
     await expect.poll(() => page.evaluate(() => {
       type Shape = { find(selector: string): Shape[]; text(): string };
       const stage = (window as Window & { Konva?: { stages?: Shape[] } }).Konva?.stages?.[0];
@@ -2047,7 +2056,7 @@ test('Show all discovered overrides only name deferral and does not rerun the pr
     });
     expect(after.cardCount).toBe(names.length + 1);
     expect(after.names).toEqual(names);
-    await expect(page.getByRole('button', { name: 'Show all discovered' })).toBeHidden();
+    await expect(menu.locator('[data-topology-show-all]')).toHaveAttribute('hidden', '');
     await page.getByRole('button', { name: 'Reset view' }).click();
     expect(localRequests.filter(({ method, pathname }) => method === 'POST' && pathname === '/REST/nodeURLs')).toHaveLength(1);
     expect(remoteGets).toBeLessThan(names.length);

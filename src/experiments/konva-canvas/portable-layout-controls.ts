@@ -22,7 +22,13 @@ export interface PortableLayoutControlHost {
   readonly sourcePage: string;
 }
 
-export interface PortableLayoutControls { dispose(): void }
+export interface PortableLayoutControls { reset(): void; dispose(): void }
+
+interface PortableLayoutDialogContext {
+  isOpen(): boolean;
+  applying(busy: boolean): void;
+  readonly statusMount: HTMLElement;
+}
 
 const element = <K extends keyof HTMLElementTagNameMap>(doc: Document, tag: K, text: string) => {
   const node = doc.createElement(tag);
@@ -58,7 +64,7 @@ function download(raw: string, doc: Document, win: Window, filename: string): vo
 }
 
 /** Accessible import/export panel. File contents are parsed as inert JSON; no field is treated as a URL. */
-export function createPortableLayoutControls(root: HTMLElement, host: PortableLayoutControlHost): PortableLayoutControls {
+export function createPortableLayoutControls(root: HTMLElement, host: PortableLayoutControlHost, dialog?: PortableLayoutDialogContext): PortableLayoutControls {
   const doc = root.ownerDocument;
   const win = doc.defaultView;
   if (!win) throw new Error('Portable layout controls require a window');
@@ -83,6 +89,7 @@ export function createPortableLayoutControls(root: HTMLElement, host: PortableLa
   status.setAttribute('role', 'status');
   status.setAttribute('aria-live', 'polite');
   status.setAttribute('aria-atomic', 'true');
+  status.tabIndex = -1;
   const preview = element(doc, 'div', '');
   preview.hidden = true;
   preview.setAttribute('aria-label', 'Layout merge preview');
@@ -98,12 +105,12 @@ export function createPortableLayoutControls(root: HTMLElement, host: PortableLa
   const areaConflicts = element(doc, 'ul', '');
   areaConflicts.className = 'portable-layout-area-conflicts';
   areaConflicts.setAttribute('aria-label', 'Area conflicts');
-  areaConflicts.tabIndex = 0;
   areaConflicts.hidden = true;
   const beforeApply = element(doc, 'button', savedPrimary ? 'Export saved device layout before applying' : 'Export current layout before applying');
   beforeApply.type = 'button';
   const apply = element(doc, 'button', 'Apply merge');
   apply.type = 'button';
+  apply.disabled = true;
   const cancel = element(doc, 'button', 'Cancel import');
   cancel.type = 'button';
   const actions = element(doc, 'div', '');
@@ -122,19 +129,12 @@ export function createPortableLayoutControls(root: HTMLElement, host: PortableLa
   const areaPrivacy = element(doc, 'p', 'Area labels may contain site information. Review them before sharing. Backups with areas use version 3, which older clients cannot open.');
   section.append(exportButton, viewExport, areaPrivacy, fileLabel, preview, privacy, help);
   root.append(section);
-  const statusMount = root.closest<HTMLElement>('.view-controls') ?? root;
-  statusMount.append(status);
-  const clearImportError = () => {
-    if (status.textContent?.startsWith('Import rejected:')) showError('');
-  };
-  const retryClick = (event: Event) => {
-    if (event.target instanceof Element && event.target.closest('[data-clear-slot] button')?.textContent?.trim() === 'Retry saving device map') clearImportError();
-  };
-  statusMount.addEventListener('click', retryClick);
+  (dialog?.statusMount ?? section).append(status);
 
-  let staged: { layout: RememberedLayout; revision: number; graphRevision?: number } | undefined;
+  let staged: { layout: RememberedLayout; revision: number; durable: boolean; graphRevision?: number } | undefined;
   let disposed = false;
   let applying = false;
+  let exporting = false;
   let fileGeneration = 0;
   let exportGeneration = 0;
   let applyGeneration = 0;
@@ -144,21 +144,26 @@ export function createPortableLayoutControls(root: HTMLElement, host: PortableLa
     areaSummary.hidden = conflictWarning.hidden = areaConflicts.hidden = true;
     areaConflicts.replaceChildren();
   };
-  const isFileReadCurrent = (generation: number) => !disposed && !applying && generation === fileGeneration;
-  const isExportCurrent = (generation: number) => !disposed && !applying && generation === exportGeneration;
+  const usable = () => !disposed && (dialog?.isOpen() ?? true);
+  const isFileReadCurrent = (generation: number) => usable() && !applying && generation === fileGeneration;
+  const isExportCurrent = (generation: number) => usable() && !applying && generation === exportGeneration;
+  const canApply = () => staged?.durable === true && !applying && !exporting;
+  const syncCommands = () => {
+    exportButton.disabled = beforeApply.disabled = viewExport.disabled = applying || exporting;
+    apply.disabled = !canApply();
+  };
   const exportCurrent = async (saved: boolean) => {
-    if (applying) return;
+    if (applying || exporting || !usable()) return;
     if (!saved && host.currentViewAvailable?.() === false) { showError('Finish the current gesture or save before exporting the current view.'); return; }
     const generation = ++exportGeneration;
-    exportButton.disabled = true;
-    beforeApply.disabled = true;
-    viewExport.disabled = true;
+    exporting = true;
+    syncCommands();
     showError('Preparing layout export…');
     try {
       const current: RememberedLayoutExport | undefined = saved && host.exportLayout ? await host.exportLayout() : host.snapshot().layout;
       if (!isExportCurrent(generation)) return;
       if (!current) {
-        showError('No saved device layout for this page. Use Export current view only for this tab’s layout.');
+        showError(`No saved device layout for this page. Use ${savedPrimary ? 'Export current view only' : 'Export layout'} for this tab’s layout.`);
         return;
       }
       const raw = await encodePortableLayoutAsync(current, host.sourcePage);
@@ -175,69 +180,66 @@ export function createPortableLayoutControls(root: HTMLElement, host: PortableLa
       }
     } finally {
       if (isExportCurrent(generation)) {
-        exportButton.disabled = false;
-        beforeApply.disabled = false;
-        viewExport.disabled = false;
+        exporting = false;
+        syncCommands();
       }
     }
   };
-  const dismiss = (message = 'Import cancelled.') => {
+  const dismiss = (message: string, focus?: HTMLElement) => {
     ++fileGeneration;
     ++exportGeneration;
     ++applyGeneration;
     staged = undefined;
+    exporting = false;
     preview.hidden = true;
     clearAreaPreview();
     file.value = '';
-    apply.disabled = false;
-    cancel.disabled = false;
-    if (!applying) {
-      exportButton.disabled = false;
-      beforeApply.disabled = false;
-      viewExport.disabled = false;
-    }
+    syncCommands();
     showError(message);
-    file.focus();
+    focus?.focus();
+  };
+  const reset = () => {
+    if (disposed || applying) return;
+    dismiss('');
+    help.hidden = true;
+    privacy.setAttribute('aria-expanded', 'false');
   };
   exportButton.addEventListener('click', () => { void exportCurrent(savedPrimary); });
   beforeApply.addEventListener('click', () => { void exportCurrent(savedPrimary); });
   viewExport.addEventListener('click', () => { void exportCurrent(!savedPrimary); });
-  cancel.addEventListener('click', () => dismiss());
+  cancel.addEventListener('click', () => { if (usable() && !applying) dismiss('Import cancelled.', file); });
   file.addEventListener('change', () => {
-    if (applying || disposed) return;
+    if (applying || !usable()) return;
     const generation = ++fileGeneration;
     ++exportGeneration;
     staged = undefined;
-    exportButton.disabled = false;
-    beforeApply.disabled = false;
-    viewExport.disabled = false;
+    exporting = false;
+    syncCommands();
     preview.hidden = false;
-    clearImportError();
     summary.textContent = 'Reading selected layout file…';
     sourceWarning.textContent = '';
     storageWarning.textContent = '';
     clearAreaPreview();
-    apply.disabled = true;
     showError('Reading layout file. Nothing has changed.');
     const selected = file.files?.[0];
     if (!selected) {
-      dismiss('No layout file selected.');
+      dismiss('No layout file selected.', file);
       return;
     }
     if (selected.size > PORTABLE_LAYOUT_MAX_BYTES) {
-      dismiss('Import rejected: file exceeds the size limit.');
+      dismiss('Import rejected: file exceeds the size limit.', file);
       return;
     }
     void selected.text().then(raw => {
       if (!isFileReadCurrent(generation)) return;
       const result = decodePortableLayout(raw);
       if (!result.ok) {
-        dismiss(`Import rejected: ${result.error.replaceAll('-', ' ')}.`);
+        dismiss(`Import rejected: ${result.error.replaceAll('-', ' ')}.`, file);
         return;
       }
       const baseline = host.snapshot();
       if (!Number.isSafeInteger(baseline.revision) || baseline.revision < 0) {
-        dismiss('Import preview unavailable: remembered layout revision is not ready.');
+        dismiss('Import preview unavailable: remembered layout revision is not ready.', file);
         return;
       }
       let matching = 0;
@@ -255,7 +257,8 @@ export function createPortableLayoutControls(root: HTMLElement, host: PortableLa
       }
       const routeCount = result.layout.pendingRoutes?.size ?? 0;
       const representationCount = result.layout.pendingRepresentations?.size ?? 0;
-      staged = { layout: result.layout, revision: baseline.revision, ...(baseline.graphRevision === undefined ? {} : { graphRevision: baseline.graphRevision }) };
+      staged = { layout: result.layout, revision: baseline.revision, durable: baseline.durable,
+        ...(baseline.graphRevision === undefined ? {} : { graphRevision: baseline.graphRevision }) };
       const sizes = result.layout.sizes?.size ?? 0;
       summary.textContent = `Version ${result.version ?? 2} backup: ${matching} matching placement${matching === 1 ? '' : 's'}; ${conflicts} changed placement${conflicts === 1 ? '' : 's'}; ${pinsChanged} pin change${pinsChanged === 1 ? '' : 's'}; ${unmatched} unmatched placement${unmatched === 1 ? '' : 's'} will wait for discovery; ${sizes} manual size overrides. Unrelated current layout is retained.`;
       if (routeCount || representationCount) summary.textContent += ` Legacy connection hints are kept for backup only (${routeCount} route hints, ${representationCount} representation hints).`;
@@ -281,46 +284,40 @@ export function createPortableLayoutControls(root: HTMLElement, host: PortableLa
       storageWarning.textContent = baseline.durable
         ? (result.layout.camera ? 'The imported camera will be restored only after Apply.' : 'The current camera will be retained; this file has no camera.')
         : 'Persistent storage is unavailable. Export remains available, but import cannot be applied transactionally.';
-      apply.disabled = !baseline.durable;
+      syncCommands();
       preview.hidden = false;
       showError('Review the merge preview. Nothing has changed yet.');
       summary.focus();
-    }).catch(() => { if (isFileReadCurrent(generation)) dismiss('Import rejected: the file could not be read.'); });
+    }).catch(() => { if (isFileReadCurrent(generation)) dismiss('Import rejected: the file could not be read.', file); });
   });
-  apply.addEventListener('click', () => {
+  async function applyStaged() {
     const current = staged;
-    if (!current || apply.disabled || applying) return;
+    if (!current || !canApply() || !usable()) return;
     ++fileGeneration;
     ++exportGeneration;
     const generation = ++applyGeneration;
     applying = true;
+    dialog?.applying(true);
     file.disabled = true;
-    exportButton.disabled = true;
-    beforeApply.disabled = true;
-    viewExport.disabled = true;
-    apply.disabled = true;
+    syncCommands();
     cancel.disabled = true;
     showError('Applying layout merge…');
-    const saving = current.graphRevision === undefined ? host.apply(current.revision, current.layout) : host.apply(current.revision, current.layout, current.graphRevision);
-    void saving.then(result => {
-      if (disposed || generation !== applyGeneration) return;
-      if (result.status === 'committed') dismiss('Layout merge applied.');
-      else if (result.status === 'conflict') dismiss('Layout changed in another tab. Reload the map and preview this file again; no import was applied.');
-      else if (result.status === 'obsolete') dismiss('Layout changed while the preview was open. Nothing was applied; preview the file again.');
-      else if (result.status === 'failed' && result.warning.section === 'areas' && result.warning.code === 'limit') dismiss('The merged layout exceeds the area limit. Nothing was applied.');
-      else dismiss('Layout merge failed. The previous layout remains intact.');
-    }).catch(() => { if (!disposed && generation === applyGeneration) dismiss('Layout merge failed. The previous layout remains intact.'); })
-      .finally(() => {
-        if (disposed) return;
-        applying = false;
-        file.disabled = false;
-        exportButton.disabled = false;
-        beforeApply.disabled = false;
-        viewExport.disabled = false;
-        apply.disabled = !staged;
-        cancel.disabled = false;
-      });
-  });
+    if (dialog) status.focus();
+    let message = 'Layout merge failed. The previous layout remains intact.';
+    try {
+      const result = await (current.graphRevision === undefined ? host.apply(current.revision, current.layout) : host.apply(current.revision, current.layout, current.graphRevision));
+      if (result.status === 'committed') message = 'Layout merge applied.';
+      else if (result.status === 'conflict') message = 'Layout changed in another tab. Reload the map and preview this file again; no import was applied.';
+      else if (result.status === 'obsolete') message = 'Layout changed while the preview was open. Nothing was applied; preview the file again.';
+      else if (result.status === 'failed' && result.warning.section === 'areas' && result.warning.code === 'limit') message = 'The merged layout exceeds the area limit. Nothing was applied.';
+    } catch { /* Keep the failure message until the operator closes the dialog. */ }
+    if (disposed || generation !== applyGeneration) return;
+    applying = false;
+    dialog?.applying(false);
+    file.disabled = cancel.disabled = false;
+    dismiss(usable() ? message : '', !dialog ? file : undefined);
+  }
+  apply.addEventListener('click', () => { void applyStaged(); });
 
-  return { dispose() { disposed = true; ++fileGeneration; ++exportGeneration; ++applyGeneration; staged = undefined; statusMount.removeEventListener('click', retryClick); section.remove(); status.remove(); } };
+  return { reset, dispose() { disposed = true; ++fileGeneration; ++exportGeneration; ++applyGeneration; staged = undefined; section.remove(); status.remove(); } };
 }

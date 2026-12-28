@@ -1,7 +1,7 @@
 // Isolated host lifecycle probe: `node test/konva-topology-host.browser.mjs`.
 /* eslint-disable no-console, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-return -- browser fixture uses runtime module imports and DOM objects */
 import assert from 'node:assert/strict';
-import { chromium } from '@playwright/test';
+import { chromium, expect } from '@playwright/test';
 import { createServer } from 'vite';
 
 const server = await createServer({ server: { host: '127.0.0.1', port: 0, hmr: false, open: false } });
@@ -169,6 +169,46 @@ try {
   assert.equal(await page.locator('.host-harness-root .canvas-stage').count(), 1, 'resume does not duplicate renderer markup');
   assert.notEqual(await page.locator('.host-harness-root').evaluate(element => getComputedStyle(element).getPropertyValue('--topology-canvas').trim()), '', 'theme token is available on host root');
   assert.ok(await page.locator('.host-harness-root').evaluate(element => getComputedStyle(element).getPropertyValue('--topology-canvas').trim().includes('17 21 27')), 'dark theme token synchronizes to host');
+
+  // A settled host retains its scene and Map key, but not a top-layer shortcut modal.
+  const root = page.locator('.host-harness-root');
+  await expect(root.locator('[data-fixture-summary]')).toContainText('scheduler settled', { timeout: 15_000 });
+  const stage = root.locator('.canvas-stage');
+  await stage.evaluate(element => { element.setAttribute('data-retained-stage', ''); });
+  const key = root.getByRole('button', { name: 'Map key' });
+  const more = root.getByRole('button', { name: 'More', exact: true });
+  const shortcuts = root.getByRole('button', { name: 'Keyboard shortcuts' });
+  const modal = root.locator('[data-keyboard-shortcuts-dialog]');
+  await key.click();
+  await expect(key).toHaveAttribute('aria-expanded', 'true');
+  await more.click();
+  await shortcuts.click();
+  await expect(modal.getByRole('button', { name: 'Close' })).toBeFocused();
+  await page.evaluate(() => {
+    const { mount, root } = window.topologyHarness;
+    root.addEventListener('focusin', () => { root.dataset.suspendedFocus = 'true'; }, { once: true });
+    mount.suspend();
+    const outside = document.createElement('button');
+    outside.id = 'outside-shortcuts-host';
+    document.body.append(outside);
+    outside.focus();
+  });
+  const outside = page.locator('#outside-shortcuts-host');
+  await expect(modal).not.toHaveAttribute('open', '');
+  await expect(outside).toBeFocused();
+  await expect(stage).toHaveAttribute('data-retained-stage', '');
+  await page.evaluate(() => window.topologyHarness.mount.activate());
+  await expect(outside).toBeFocused();
+  await expect(root).not.toHaveAttribute('data-suspended-focus', 'true');
+  await expect(stage).toHaveAttribute('data-retained-stage', '');
+  await expect(key).toHaveAttribute('aria-expanded', 'true');
+  await expect(modal).toBeHidden();
+  await more.click();
+  await shortcuts.click();
+  await expect(modal.getByRole('button', { name: 'Close' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(modal).toBeHidden();
+  await expect(more).toBeFocused();
 
   // Suspend/dispose twice and remount into the same path: exactly one active renderer and no legacy-path copy.
   await page.evaluate(() => {

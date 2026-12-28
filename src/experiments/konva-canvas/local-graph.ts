@@ -5,6 +5,7 @@ import type { RemoteHostEvidence } from './enrichment-transport';
 import type { NodelRemoteBindings } from '../../api/nodel-types';
 import { isUsableNodeName } from '../../utils/node-name';
 import { projectedDeclaredAliasKeys, type DeclaredAliasKeys } from './declared-bindings';
+import type { InspectionKey } from './topology-presentation';
 
 export type LocalReadState = 'read' | 'partial' | 'unread' | 'not-requested';
 export type LocalBindingKind = 'action' | 'event';
@@ -85,7 +86,7 @@ export interface LocalGraphNode {
   /** Independent remote discovery/inspection state; local reads remain authoritative. */
   lookupState?: RemoteLookupState;
   inspectionState?: RemoteInspectionState;
-  displayFailure?: string;
+  inspectionKey?: InspectionKey;
   /** Sanitized URL.host from unambiguous validated advertisements, never a URL. */
   hostEvidence?: string;
 }

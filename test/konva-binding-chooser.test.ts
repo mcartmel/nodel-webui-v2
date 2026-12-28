@@ -5,6 +5,7 @@ import { CardFootprint, createCardFootprint } from '../src/experiments/konva-can
 import { NODE_WIDTH, portPoint, type FixtureEdge, type FixtureNode, type FixturePort } from '../src/experiments/konva-canvas/fixture';
 import { bindCanvasHints } from '../src/experiments/konva-canvas/canvas-controls';
 import type { AddressDiagnostics, OwnerDiagnostics, TopologyDiagnostics, WiringSample } from '../src/experiments/konva-canvas/topology-diagnostics';
+import { addressReasonLabel, addressStateLabel, bindingRuntimeSummary } from '../src/experiments/konva-canvas/topology-presentation';
 
 function card(id: string, ports: FixturePort[]): FixtureNode {
   return { id, name: id, x: 0, y: 0, width: NODE_WIDTH, ports, footprint: createCardFootprint(ports, true, 650) };
@@ -98,6 +99,55 @@ function inspector(fixture = scene(), options: Partial<ChooserActions> = {}) {
 afterEach(() => document.body.replaceChildren());
 
 describe('Konva overflow binding chooser', () => {
+  it('stops exact-detail age ticks while suspended and refreshes immediately on resume', () => {
+    vi.useFakeTimers();
+    let chooser: BindingChooser | undefined;
+    try {
+      const fixture = scene();
+      const sample: WiringSample = { kind: 'event', alias: 'Alias 0', targetKey: 'Publisher', endpoint: 'InnerEvent',
+        state: 'Empty', status: 'transitional', reason: 'Still resolving', fault: false, checkedAt: Date.now() };
+      const readSample = vi.fn(() => sample);
+      const { ui, host, subscriber, edges, button } = inspector(fixture, { sample: readSample });
+      chooser = ui;
+      ui.inspect({ nodeId: subscriber.id, binding: { id: edges[0]!.id, identity: bindingIdentity(edges[0]!) } });
+      const wiring = host.querySelector<HTMLElement>('.canvas-binding-wiring-status')!;
+      expect(wiring.textContent).toContain('Last reported runtime state: Empty. Reason: Still resolving.');
+      expect(wiring.textContent).toContain('Sample checked 0s ago.');
+      vi.advanceTimersByTime(6500);
+      expect(wiring.textContent).toContain('Sample checked 6s ago.');
+      ui.setSuspended(true);
+      expect(ui.open).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+      readSample.mockClear();
+      vi.advanceTimersByTime(10_000);
+      expect(readSample).not.toHaveBeenCalled();
+      expect(wiring.textContent).toContain('Sample checked 6s ago.');
+      ui.setSuspended(false);
+      expect(wiring.textContent).toContain('Sample checked 16s ago.');
+      ui.setSuspended(false);
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(1_000);
+      expect(wiring.textContent).toContain('Sample checked 17s ago.');
+      const stopInterval = vi.spyOn(globalThis, 'clearInterval');
+      try {
+        button('Bindings').click();
+        expect(wiring.closest('[hidden]')).not.toBeNull();
+        expect(stopInterval).toHaveBeenCalledTimes(1);
+      } finally { stopInterval.mockRestore(); }
+    } finally { chooser?.destroy(); vi.useRealTimers(); }
+  });
+
+  it('labels disabled runtime checks as unconfirmed, not as an unconfirmed assignment', () => {
+    const fixture = scene();
+    const { ui, host, subscriber, edges } = inspector(fixture, { healthChecksEnabled: () => false });
+    ui.inspect({ nodeId: subscriber.id, binding: { id: edges[0]!.id, identity: bindingIdentity(edges[0]!) } });
+    const wiring = host.querySelector<HTMLElement>('.canvas-binding-wiring-status')!;
+    expect(wiring.dataset.state).toBe('disabled');
+    expect(wiring.textContent).toContain('Runtime wiring checks are disabled');
+    expect(wiring.textContent).toContain('Current runtime state is unconfirmed');
+    ui.destroy();
+  });
+
   it('shows expandable text-only address evidence and distinguishes host response from readable bindings', () => {
     const fixture = scene();
     const address: AddressDiagnostics = {
@@ -119,7 +169,8 @@ describe('Konva overflow binding chooser', () => {
     expect(collapse.getAttribute('label')).toBe('Address diagnostics');
     collapse.querySelector<HTMLElement>('summary')?.click();
     expect(collapse.querySelector('details')?.open).toBe(true);
-    expect(collapse.textContent).toContain('Bindings readable');
+    expect(collapse.textContent).toContain(addressStateLabel(address.state));
+    expect(collapse.textContent).toContain(addressReasonLabel(address.reason));
     expect(collapse.textContent).toContain('host responded · configuration unreadable');
     expect(collapse.textContent).toContain('host check unsuccessful · not checked');
     expect(collapse.textContent).not.toContain('host did not respond');
@@ -169,12 +220,13 @@ describe('Konva overflow binding chooser', () => {
     control(host, 'Refresh bindings').click();
     expect(refresh).toHaveBeenCalledExactlyOnceWith('Subscriber');
 
-    sample = { kind: 'event', alias: 'Alias 0', targetKey: 'Publisher', endpoint: 'InnerEvent', state: 'MissingEventPoint',
+    sample = { kind: 'event', alias: 'Alias 0', targetKey: 'Publisher', endpoint: 'InnerEvent', state: 'MissingEventPoint', status: 'fault',
       reason: 'Missing event endpoint', fault: true, checkedAt: Date.now() - 5_000 };
     ui.refreshDiagnostics(new Set(['Subscriber']));
     expect(row.getAttribute('data-fault')).toBe('true');
     expect(row.getAttribute('aria-description')).toContain('Missing event endpoint');
     row.click();
+    expect(host.querySelector('.canvas-binding-wiring-status')?.textContent).toContain(bindingRuntimeSummary(sample, '5s ago'));
     expect(host.querySelector('.canvas-binding-wiring-status')?.textContent).toContain('Binding fault: Missing event endpoint.');
     expect(host.querySelector('.canvas-binding-wiring-status')?.textContent).toContain('Sample checked 5s ago.');
     expect(host.querySelector('.canvas-binding-wiring-status')?.textContent).toContain('not action execution or event delivery');
@@ -182,7 +234,7 @@ describe('Konva overflow binding chooser', () => {
     control(host, 'Recheck binding').click();
     expect(refresh).toHaveBeenLastCalledWith('Subscriber');
 
-    sample = { ...sample, state: 'Wired', reason: '', fault: false };
+    sample = { ...sample, state: 'Wired', status: 'wired', reason: '', fault: false };
     const focus = document.activeElement;
     ui.refreshDiagnostics(new Set(['Subscriber']));
     expect(document.activeElement).toBe(focus);

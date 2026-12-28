@@ -11,6 +11,7 @@ import { addressSession } from './address-session';
 import type { RememberedLayout } from './remembered-map-model';
 import type { SessionCardPosition } from './session-layout';
 import { RememberedScanEvidence, RememberedStartupRemoval, startRememberedScanStream } from './remembered-map-evidence';
+import { inspectionKeyForResult } from './topology-presentation';
 
 type LiveRelease = 'show-now' | 'deadline' | 'priority-settled' | 'local-connected';
 export type PreviewRelease = LiveRelease | 'cache-ready';
@@ -144,22 +145,12 @@ export function applyPreviewOwnerResult(graph: LocalGraph, result: Batch['result
   const mutation = applyRemoteEnrichmentResult(graph, result);
   const node = graph.nodes.get(result.owner.id);
   if (!node) return mutation;
-  if (result.outcome === 'partial') { node.displayFailure = 'Bindings partially loaded'; return mutation; }
-  if (result.outcome === 'cutoff') { node.displayFailure = 'Inspection stopped at cutoff'; return mutation; }
-  if (result.outcome !== 'unsuccessful') { delete node.displayFailure; return mutation; }
-  switch (result.reason) {
-    case 'lookup-interrupted':
-      node.inspectionState = 'not-inspected'; node.lookupState = 'pending'; node.displayFailure = 'Not inspected'; break;
-    case 'lookup-invalid-data': case 'lookup-limited':
-      node.lookupState = 'invalid'; node.displayFailure = 'Invalid discovery response'; break;
-    case 'lookup-timeout': case 'lookup-transport': node.lookupState = 'failed'; node.displayFailure = 'Lookup failed'; break;
-    case 'no-route': node.displayFailure = 'No advertised route'; break;
-    case 'prepare-failed': case 'invalid-data': node.displayFailure = 'Invalid response'; break;
-    case 'transport': case 'timeout': node.displayFailure = 'Unreachable'; break;
-    case 'policy-blocked':
-      node.displayFailure = result.issues.includes('identity-conflict') ? 'Identity unresolved' : 'Remote route blocked';
-      break;
-  }
+  if (result.outcome === 'partial' || result.outcome === 'cutoff') { node.inspectionKey = inspectionKeyForResult(result); return mutation; }
+  if (result.outcome !== 'unsuccessful') { delete node.inspectionKey; return mutation; }
+  node.inspectionKey = inspectionKeyForResult(result);
+  if (result.reason === 'lookup-interrupted') { node.inspectionState = 'not-inspected'; node.lookupState = 'pending'; }
+  else if (result.reason === 'lookup-invalid-data' || result.reason === 'lookup-limited') node.lookupState = 'invalid';
+  else if (result.reason === 'lookup-timeout' || result.reason === 'lookup-transport') node.lookupState = 'failed';
   return mutation;
 }
 

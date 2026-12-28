@@ -15,13 +15,13 @@ export interface StartupShellCounts {
   discovered: number;
   shown: number;
   inspected: number;
+  queue?: RemoteEnrichmentCounts;
+  inventory?: RemoteInventoryProgress;
   pending?: number;
   unsuccessful?: number;
   noRoute?: number;
   coverage?: string;
   state?: 'discovering' | 'waiting' | 'running';
-  queue?: RemoteEnrichmentCounts;
-  inventory?: RemoteInventoryProgress;
 }
 
 export interface StartupShellSettlement {
@@ -42,6 +42,7 @@ export interface TopologyStartupShell {
   release(reason?: PreviewReleaseReason): void;
   painted(generation?: number, source?: PreviewPaintSource): boolean;
   update(counts: StartupShellCounts): void;
+  setAdmittedCount(count: number): void;
   settled(result?: StartupShellSettlement): void;
   setControls(options: { showAll?: boolean; arrange?: boolean }): void;
   setArrangePreflight(callback: (signal: AbortSignal) => boolean | LayoutProposal | Promise<boolean | LayoutProposal>,
@@ -97,7 +98,10 @@ function queueDisplay(activity: HTMLElement) {
     write(left, pending ? `${pending} left` : '');
     if (progress) {
       progress.hidden = !total || !pending;
-      if (total) { progress.max = total; progress.value = processed; }
+      if (total) {
+        progress.max = total;
+        progress.value = processed;
+      }
     }
     const status = total ? `${processed} of ${total} ${total === 1 ? 'node' : 'nodes'} processed so far`
       : pending ? 'Checking discovered nodes…' : 'Looking for nodes…';
@@ -131,7 +135,6 @@ export function createTopologyStartupShell(root: Document | HTMLElement, win: Wi
   const scrim = root.querySelector<HTMLElement>('[data-topology-scrim]');
   const status = root.querySelector<HTMLElement>('[data-topology-status]');
   const activity = root.querySelector<HTMLElement>('[data-topology-activity]');
-  const renderQueue = activity && queueDisplay(activity);
   const showNow = root.querySelector<HTMLButtonElement>('[data-topology-show-now]');
   const showAll = root.querySelector<HTMLButtonElement>('[data-topology-show-all]');
   const arrange = root.querySelector<HTMLButtonElement>('[data-topology-arrange]');
@@ -156,6 +159,7 @@ export function createTopologyStartupShell(root: Document | HTMLElement, win: Wi
   const mapStatus = root.querySelector<HTMLElement>('[data-topology-map-status]');
   const countsText = root.querySelector<HTMLElement>('[data-topology-counts]');
   const activityTooltip = root.querySelector<HTMLElement>('[data-topology-activity-tooltip]');
+  const renderQueue = activity && queueDisplay(activity);
   const progressBar = root.querySelector<HTMLElement>('.topology-startup-bar');
   const lifetime = new AbortController();
   const listenerOptions = { signal: lifetime.signal };
@@ -170,6 +174,7 @@ export function createTopologyStartupShell(root: Document | HTMLElement, win: Wi
   let terminalOutcome: PreviewDiscoveryOutcome | 'renderer-unavailable' | undefined;
   let deadlineTimer: number | undefined;
   let lastCounts: StartupShellCounts = { discovered: 0, shown: 0, inspected: 0, state: 'discovering' };
+  let admittedCount: number | undefined;
   let showRequested = standalone && Boolean(win.__topologyShowNowRequested);
   let suspended = options.suspended === true;
   let arrangePreflight: Parameters<TopologyStartupShell['setArrangePreflight']>[0] | undefined;
@@ -240,7 +245,7 @@ export function createTopologyStartupShell(root: Document | HTMLElement, win: Wi
     // Detailed diagnostics are available in the breakdown, not a second
     // native tooltip competing with the accessible summary on its button.
     const countMatch = source.match(/^([\d,]+) discovered · ([\d,]+) shown/);
-    const discovered = countMatch?.[1] ? Number(countMatch[1].replaceAll(',', '')) : lastCounts.discovered;
+    const discovered = admittedCount ?? (countMatch?.[1] ? Number(countMatch[1].replaceAll(',', '')) : lastCounts.discovered);
     // Never include cache-only cards in the scan count. Keep the fallback
     // explicit when the saved map is the only data available.
     const label = !discovered && historical ? historical : `${discovered} ${discovered === 1 ? 'node' : 'nodes'}`;
@@ -270,6 +275,8 @@ export function createTopologyStartupShell(root: Document | HTMLElement, win: Wi
     if (activity) activity.dataset.hover = String(visible);
   };
   let dismissedHover = false;
+  activity?.addEventListener('focus', () => { if (!suspended && !activity.hidden) showActivityTooltip(true); }, listenerOptions);
+  activity?.addEventListener('blur', () => showActivityTooltip(false), listenerOptions);
   doc.addEventListener('keydown', event => {
     if (event.key === 'Escape' && activityTooltip && !activityTooltip.hidden) {
       dismissedHover = doc.activeElement !== activity;
@@ -280,10 +287,9 @@ export function createTopologyStartupShell(root: Document | HTMLElement, win: Wi
     const rect = element.getBoundingClientRect();
     return event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom + extendBelow;
   };
-  activity?.addEventListener('focus', () => { if (!suspended && !activity.hidden) showActivityTooltip(true); }, listenerOptions);
-  activity?.addEventListener('blur', () => showActivityTooltip(false), listenerOptions);
   (root as HTMLElement).addEventListener('pointermove', event => {
     if (!activity || activity.hidden || suspended || event.pointerType === 'touch' || doc.activeElement === activity) return;
+    // Keep it open across the small gap without blocking map gestures.
     const overBadge = inside(activity, event);
     if (!overBadge) dismissedHover = false;
     if (!dismissedHover) showActivityTooltip(overBadge || Boolean(activityTooltip && !activityTooltip.hidden && inside(activityTooltip, event, 8)));
@@ -291,7 +297,7 @@ export function createTopologyStartupShell(root: Document | HTMLElement, win: Wi
   (root as HTMLElement).addEventListener('pointerdown', event => {
     if (!activity || activity.hidden || suspended || event.pointerType !== 'touch') return;
     showActivityTooltip(Boolean(activityTooltip?.hidden && inside(activity, event)));
-  }, { ...listenerOptions, capture: true });
+  }, { ...listenerOptions, capture: true }); // Select mode consumes pointerdown on the canvas.
   (root as HTMLElement).addEventListener('pointerleave', event => {
     dismissedHover = false;
     if (event.pointerType !== 'touch' && doc.activeElement !== activity) showActivityTooltip(false);
@@ -603,6 +609,12 @@ export function createTopologyStartupShell(root: Document | HTMLElement, win: Wi
       }
       if (next.discovered > 0) shell.setControls({ showAll: next.shown < next.discovered, arrange: next.shown > 0 });
     },
+    setAdmittedCount(count) {
+      if (!realMode || suspended || lifetime.signal.aborted) return;
+      // Once refresh has an accepted membership, scene reports cannot replace it.
+      admittedCount = count;
+      updateShortSummary();
+    },
     settled(result = {}) {
       if (!realMode || suspended || lifetime.signal.aborted) return;
       terminal = true;
@@ -707,6 +719,7 @@ export function createTopologyStartupShell(root: Document | HTMLElement, win: Wi
     },
     setGeneration() {
       generation += 1;
+      admittedCount = undefined;
       invalidateLayoutUI();
       return generation;
     },

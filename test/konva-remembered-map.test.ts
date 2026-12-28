@@ -480,8 +480,9 @@ it('reconciles deferred viewport history before a live handoff; clear never resu
   };
   const project = make();
   project.attach(noGraph(), [{ ownerKey: a.key, coverage: 'complete', assignments: [] }], 10);
-  const remaining = project.take(720, () => pin(0));
-  expect(remaining.cards.map(row => row.logicalKey)).toEqual(expect.arrayContaining([b.key, c.key]));
+    const remaining = project.take(720, () => pin(0));
+    expect(remaining.cards.map(row => row.logicalKey)).toEqual(expect.arrayContaining([b.key, c.key]));
+    expect(remaining.cards.find(row => row.logicalKey === b.key)).toMatchObject({ inspectionKey: 'saved-unconfirmed', displayStatus: 'Unconfirmed / last seen', displayQualifier: 'Unconfirmed / last seen' });
   expect(remaining.cards.every(row => row.iconHost === undefined)).toBe(true); // Saved-only history has no current host identity.
   expect(remaining.wires).toHaveLength(1);
   expect(remaining.wires[0]?.edge?.historical).toBe(true);

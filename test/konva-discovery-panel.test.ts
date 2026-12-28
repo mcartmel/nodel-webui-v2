@@ -6,11 +6,14 @@ import { ownerFromName } from '../src/experiments/konva-canvas/enrichment-transp
 import { incompleteHistory } from '../src/experiments/konva-canvas/remembered-map-model';
 import { bindCanvasHints } from '../src/experiments/konva-canvas/canvas-controls';
 import type { AddressDiagnostics, OwnerDiagnostics, TopologyDiagnostics, WiringSample } from '../src/experiments/konva-canvas/topology-diagnostics';
+import { addressReasonLabel, addressStateLabel } from '../src/experiments/konva-canvas/topology-presentation';
+import { splitSceneCount, type SceneCounts } from '../src/experiments/konva-canvas/scene-counts';
 
 const inventory = { state: 'complete', coverage: 'HTTP advertisements only', local: 'known', rows: 3, discardedRows: 0, advertised: 3, omittedAdmissions: 0 } as const;
 const emptyBatch = (): RemoteEnrichmentBatch<LocalGraph> => ({ discoveries: [], results: [], inventory, counts: {
   total: 0, pending: 0, read: 0, partial: 0, unsuccessful: 0, unreachable: 0, unresolved: 0, invalid: 0, lookupFailed: 0, noRoute: 0
 }, paused: false });
+const scene = (nodes: number, history = 0): SceneCounts => ({ nodes: splitSceneCount(nodes, history), connections: splitSceneCount(0, 0) });
 const unsuccessful = (owner: ReturnType<typeof ownerFromName>, reason: 'no-route' | 'transport' = 'no-route') => ({
   owner, lookupState: reason === 'no-route' ? 'no-route' as const : 'found' as const, issues: [], attempts: [], source: 'remote' as const,
   outcome: 'unsuccessful' as const, reason
@@ -33,16 +36,71 @@ function setup() {
   toggle.append(summary);
   const panel = document.createElement('section');
   panel.dataset.discoveryPanel = '';
+  const scope = document.createElement('p'); scope.dataset.inventoryScope = ''; scope.textContent = 'HTTP advertisements only';
+  panel.append(scope);
   root.append(toggle, panel);
   document.body.append(root);
   const graph = buildLocalGraph({ locals: [{ name: 'Local', readState: 'read', actions: [{ alias: 'remote', node: 'Unreachable', endpoint: 'action' }], events: [] }] });
   const failed = ownerFromName('Unreachable');
-  return { root, toggle, panel, graph, failed };
+  return { root, toggle, panel, scope, graph, failed };
 }
 
 afterEach(() => { document.body.replaceChildren(); });
 
 describe('Konva discovery panel', () => {
+  it('renders published scene snapshots as an accessible compact table and retains the scope element', () => {
+    const { root, toggle, panel, scope } = setup();
+    const controller = createDiscoveryPanel(root, () => false);
+    expect(panel.querySelector('[data-inventory-scope]')).toBe(scope);
+    expect(panel.querySelector('[data-map-stats] caption')?.textContent).toBe('On this map');
+    expect(panel.querySelector('[data-map-stats]')?.textContent).toContain('Unavailable');
+    controller.updateScene({ nodes: splitSceneCount(6, 2), connections: splitSceneCount(4, 1) });
+    toggle.click();
+    const table = panel.querySelector<HTMLTableElement>('[data-map-stats]')!;
+    expect([...table.querySelectorAll<HTMLTableRowElement>('tbody tr')].map((row) => [...row.cells].map((cell) => cell.textContent))).toEqual([
+      ['Nodes', '4', '2', '6'], ['Connections', '3', '1', '4']
+    ]);
+    expect(table.querySelectorAll('tbody th[scope="row"]')).toHaveLength(2);
+    controller.updateScene(undefined);
+    expect(table.textContent).toContain('Unavailable');
+    controller.dispose();
+    expect(panel.querySelector('[data-inventory-scope]')).toBe(scope);
+  });
+
+  it('keeps accepted scan admission and local counts stable through scene-only updates and reopens', () => {
+    const { root, toggle, panel } = setup();
+    const graph = buildLocalGraph({ locals: ['One', 'Two', 'Retired'].map(name => ({ name, readState: 'read' as const })) });
+    const controller = createDiscoveryPanel(root, () => false);
+    const members = new Set([ownerFromName('One').key, ownerFromName('Two').key]);
+    controller.update(graph, { ...emptyBatch(), refresh: true }, members);
+    controller.updateScene(scene(1));
+    toggle.click();
+    const total = panel.querySelector('[data-discovery-total]')!;
+    expect(total.textContent).toBe('1 on map · 2 admitted · 2 local');
+    const values = vi.spyOn(graph.nodes, 'values');
+    controller.updateScene(scene(2));
+    expect(total.textContent).toBe('2 on map · 2 admitted · 2 local');
+    controller.updateScene(scene(3, 1));
+    expect(total.textContent).toBe('3 on map · 2 admitted · 2 local');
+    toggle.click();
+    toggle.click();
+    expect(total.textContent).toBe('3 on map · 2 admitted · 2 local');
+    expect(values).not.toHaveBeenCalled();
+    controller.dispose();
+  });
+
+  it('labels full admitted inventory separately from unpublished deferred nodes', () => {
+    const { root, toggle, panel } = setup();
+    const graph = buildLocalGraph({ locals: Array.from({ length: 46 }, (_, index) => ({ name: `Node${index}`, readState: 'read' as const })) });
+    const controller = createDiscoveryPanel(root, () => false);
+    controller.updateScene(scene(2));
+    controller.update(graph, emptyBatch());
+    toggle.click();
+    expect(panel.querySelector('[data-discovery-total]')?.textContent).toContain('2 on map · 46 admitted');
+    expect(panel.querySelector('[data-discovery-total]')?.textContent).not.toContain('46 nodes');
+    controller.dispose();
+  });
+
   it('reports address comparison state alongside discovery status without linking advertised addresses', () => {
     const { root, toggle, panel, failed } = setup();
     const address: AddressDiagnostics = { state: 'conflict', reason: 'configuration-disagreement', checkedAt: 100,
@@ -54,7 +112,8 @@ describe('Konva discovery panel', () => {
     controller.bindDiagnostics(model, () => false);
     toggle.click();
     const row = panel.querySelector('[data-diagnostics-list]')!;
-    expect(row.textContent).toContain('Conflicting configurations');
+    expect(row.textContent).toContain(addressStateLabel(address.state));
+    expect(row.textContent).toContain(addressReasonLabel(address.reason));
     expect(row.textContent).toContain('checked');
     expect(row.querySelector('a')).toBeNull();
     controller.dispose();
@@ -84,7 +143,7 @@ describe('Konva discovery panel', () => {
 
   it('binds topology refresh, background preference and exact runtime fault navigation', () => {
     const { root, toggle, panel, failed } = setup();
-    const sample: WiringSample = { kind: 'action', alias: 'power', targetKey: failed.key, endpoint: 'switch', state: 'MissingActionPoint', reason: 'Missing action point', fault: true, checkedAt: 100 };
+    const sample: WiringSample = { kind: 'action', alias: 'power', targetKey: failed.key, endpoint: 'switch', state: 'MissingActionPoint', status: 'fault', reason: 'Missing action point', fault: true, checkedAt: 100 };
     const owner = { name: failed.name, presence: 'lost' as const, lastConfirmedAt: 20, lastAttempt: 80, lastRead: 100, eligible: 1, samples: [sample] };
     const refresh = vi.fn(); const setBackground = vi.fn(); const subscribe = vi.fn(() => () => undefined);
     const model: TopologyDiagnostics = { owners: new Map([[failed.key, owner]]), background: true, scanning: false, lastInventory: Date.now() - 120_000, lastPass: Date.now() - 180_000, complete: true,
@@ -131,8 +190,8 @@ describe('Konva discovery panel', () => {
 
   it('groups discovery and inspection status under one owner row and keeps exact fault inspection', () => {
     const { root, toggle, panel, graph, failed } = setup();
-    const fault: WiringSample = { kind: 'action', alias: 'start', targetKey: failed.key, endpoint: 'Run', state: 'MissingActionPoint', reason: 'Missing action point', fault: true, checkedAt: 100 };
-    const saved: WiringSample = { ...fault, alias: 'healthy', state: 'Wired', reason: '', fault: false };
+    const fault: WiringSample = { kind: 'action', alias: 'start', targetKey: failed.key, endpoint: 'Run', state: 'MissingActionPoint', status: 'fault', reason: 'Missing action point', fault: true, checkedAt: 100 };
+    const saved: WiringSample = { ...fault, alias: 'healthy', state: 'Wired', status: 'wired', reason: '', fault: false };
     const owners = new Map([
       [failed.key, { name: failed.name, presence: 'lost' as const, lastConfirmedAt: 10, lastAttempt: 90, lastRead: 100, eligible: 2, samples: [fault, saved] }],
       ['saved-only', { name: 'Saved only', lastConfirmedAt: 5, lastAttempt: 90, eligible: 1, samples: [saved] }],
@@ -166,7 +225,7 @@ describe('Konva discovery panel', () => {
   it('paginates every runtime fault beyond the first three controls', () => {
     const { root, toggle, panel, failed } = setup();
     const samples: WiringSample[] = Array.from({ length: 25 }, (_, index) => ({ kind: 'action', alias: `action-${index}`, targetKey: failed.key,
-      endpoint: `Endpoint${index}`, state: 'MissingActionPoint', reason: `Missing ${index}`, fault: true, checkedAt: 100 }));
+      endpoint: `Endpoint${index}`, state: 'MissingActionPoint', status: 'fault', reason: `Missing ${index}`, fault: true, checkedAt: 100 }));
     const owner = { name: failed.name, eligible: samples.length, samples };
     const model: TopologyDiagnostics = { owners: new Map([[failed.key, owner]]), background: true, scanning: false, lastInventory: 90, lastPass: 100, complete: true,
       refresh: vi.fn(), inspect: vi.fn(), setBackground: vi.fn(), subscribe: () => () => undefined };
@@ -195,7 +254,7 @@ describe('Konva discovery panel', () => {
     const current = ownerFromName('Current live node');
     applyRemoteDiscovery(graph, { owner: current, lookupState: 'found' });
     const liveOwner = { name: current.name, lastConfirmedAt: Date.now(), eligible: 0, samples: [] };
-    const fault: WiringSample = { kind: 'event', alias: 'changed', targetKey: failed.key, endpoint: 'Changed', state: 'MissingEventPoint', reason: 'Missing event point', fault: true, checkedAt: Date.now() };
+    const fault: WiringSample = { kind: 'event', alias: 'changed', targetKey: failed.key, endpoint: 'Changed', state: 'MissingEventPoint', status: 'fault', reason: 'Missing event point', fault: true, checkedAt: Date.now() };
     let owners = new Map<string, OwnerDiagnostics>([[current.key, liveOwner], [failed.key, { name: failed.name, eligible: 1, samples: [fault] }]]);
     const listeners: ((changed: ReadonlySet<string>) => void)[] = [];
     const model: TopologyDiagnostics = { get owners() { return owners; }, background: true, scanning: false, lastInventory: Date.now(), lastPass: Date.now(), complete: true,
@@ -233,7 +292,7 @@ describe('Konva discovery panel', () => {
     expect(toggle.getAttribute('data-hint')).toContain('no advertised route 1');
     toggle.click();
     expect(panel.hidden).toBe(false);
-    expect(panel.querySelector('[data-discovery-total]')?.textContent).toContain('2 nodes');
+    expect(panel.querySelector('[data-discovery-total]')?.textContent).toBe('Map unavailable · 2 admitted · 1 local');
     expect(panel.querySelector('[data-discovery-strip]')?.getAttribute('aria-label')).toContain('No advertised route 1');
     expect(panel.querySelector('[data-discovery-legend]')?.textContent).toContain('Pending: 1');
     expect(panel.querySelector('[data-discovery-caveats]')?.textContent).toContain('additional nodes may be missing');
@@ -290,7 +349,7 @@ describe('Konva discovery panel', () => {
     expect(toggle.querySelector('.discovery-toggle-indicator')?.classList.contains('has-issues')).toBe(true);
     expect(toggle.querySelector('.discovery-toggle-indicator')?.textContent).toContain('2');
     toggle.click();
-    expect(panel.querySelector('[data-discovery-total]')?.textContent).toContain('4 nodes');
+    expect(panel.querySelector('[data-discovery-total]')?.textContent).toBe('Map unavailable · 4 admitted · 4 local');
     expect(panel.querySelector('[data-discovery-legend]')?.textContent).toContain('Pending: 1');
     expect(panel.querySelector('[data-discovery-legend]')?.textContent).toContain('Unreachable: 1');
     expect(panel.querySelector('[data-discovery-legend]')?.textContent).toContain('Unresolved: 1');
@@ -385,7 +444,7 @@ describe('Konva discovery panel', () => {
     controller.update(buildLocalGraph({ locals: [] }), { ...emptyBatch(), finish: 'complete' });
     expect(toggle.getAttribute('aria-label')).toContain('0 nodes');
     toggle.click();
-    expect(panel.querySelector('[data-discovery-total]')?.textContent).toContain('0 nodes');
+    expect(panel.querySelector('[data-discovery-total]')?.textContent).toBe('Map unavailable · 0 admitted · 0 local');
     expect(panel.querySelector('[data-discovery-strip]')?.getAttribute('aria-label')).toBe('No nodes');
     expect(panel.querySelector('[data-discovery-empty]')?.textContent).toContain('No remote nodes');
     expect(panel.querySelector('[data-discovery-legend]')?.textContent).toBe('');

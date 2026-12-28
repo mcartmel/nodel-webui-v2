@@ -1,11 +1,14 @@
 // Run with node test/konva-area-sharing.browser.mjs. HTTP is loopback-only;
 // persistence uses Chromium's real IndexedDB implementation.
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { chromium, expect } from '@playwright/test';
 import { createServer } from 'vite';
 
-const server = await createServer({ configFile: 'vite.konva.config.ts', mode: 'konva-preview-test',
+const cacheDir = await mkdtemp(join(tmpdir(), 'konva-area-sharing-vite-'));
+const server = await createServer({ configFile: 'vite.konva.config.ts', mode: 'konva-preview-test', cacheDir,
   server: { host: '127.0.0.1', port: 0, hmr: false, open: false } });
 let browser;
 try {
@@ -63,9 +66,14 @@ try {
     await createArea('Keep this area', 420);
 
     // Export from the visible UI, then reload to verify the durable IDB-backed areas.
-    await page.locator('[data-more-tools]').click();
-    const backup = page.locator('.portable-layout-controls');
-    await expect(backup).toBeVisible();
+    const backup = page.getByRole('dialog', { name: 'Import / export layout' });
+    const openBackup = async () => {
+      await openMore();
+      await page.locator('[data-layout-files]').click();
+      await expect(backup).toBeVisible();
+    };
+    const closeBackup = () => backup.getByRole('button', { name: 'Close', exact: true }).click();
+    await openBackup();
     const downloadPromise = page.waitForEvent('download');
     await backup.getByRole('button', { name: 'Export saved device layout' }).click();
     const download = await downloadPromise;
@@ -94,20 +102,22 @@ try {
       { id: 'shared-added-area', label: 'Imported addition', colour: 'teal', x: 700, y: 140, width: 210, height: 110 }
     ] };
     const importFile = async payload => {
+      await openBackup();
       await backup.locator('input[type="file"]').setInputFiles({ name: 'layout.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(payload)) });
-      await openMore();
       await expect(page.getByRole('region', { name: 'Layout merge preview' })).toBeVisible();
       await page.getByRole('button', { name: 'Apply merge' }).click();
       await expect(page.locator('.portable-layout-status')).toHaveText('Layout merge applied.');
+      await closeBackup();
     };
     await importFile(v3Import);
     await openAreas();
     await expect(editor.locator('.canvas-area-row-name')).toHaveCount(3);
     assert.deepEqual((await editor.locator('.canvas-area-row-name').allTextContents()).sort(), ['Imported addition', 'Imported update', 'Keep this area']);
-    await openMore();
+    await openBackup();
     const mergedExportPromise = page.waitForEvent('download');
     await backup.getByRole('button', { name: 'Export saved device layout' }).click();
     const mergedDownload = await mergedExportPromise;
+    await closeBackup();
     const merged = parseExport(await readFile(await mergedDownload.path(), 'utf8'));
     assert.equal(merged.areas.find(area => area.id === targetId).x, 175, 'same ID was updated, not replaced by label');
     assert.equal(merged.areas.length, 3);
@@ -131,12 +141,28 @@ try {
     await page.locator('[data-area-list]').focus();
     await page.keyboard.press('Enter');
     await expect(page.locator('.canvas-area-editor')).toBeVisible();
-    const narrow = await page.evaluate(() => ({ width: document.documentElement.clientWidth, scrollWidth: document.documentElement.scrollWidth }));
-    assert.ok(narrow.scrollWidth <= narrow.width + 1, `320px viewport has no page-level horizontal overflow (${narrow.scrollWidth}/${narrow.width})`);
+    const narrow = await page.evaluate(() => {
+      const { clientWidth: width, scrollWidth } = document.documentElement;
+      const overflow = [...document.querySelectorAll('main *')].flatMap(element => {
+        const rect = element.getBoundingClientRect();
+        return rect.right > width + 1 ? [`${element.tagName}.${element.getAttribute('class') ?? ''} (${rect.right.toFixed(1)})`] : [];
+      });
+      return { width, scrollWidth, overflow: overflow.slice(0, 12) };
+    });
+    assert.ok(narrow.scrollWidth <= narrow.width + 1, `320px viewport has no page-level horizontal overflow (${narrow.scrollWidth}/${narrow.width}): ${narrow.overflow.join(', ')}`);
+    await editor.getByRole('button', { name: 'Close area editor' }).click();
+    await openBackup();
+    await backup.locator('input[type="file"]').setInputFiles({ name: 'layout.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(v3Import)) });
+    await expect(backup.getByRole('region', { name: 'Layout merge preview' })).toBeVisible();
+    const compact = await backup.evaluate(dialog => ({ width: dialog.clientWidth, scrollWidth: dialog.scrollWidth }));
+    assert.ok(compact.scrollWidth <= compact.width + 1, `320px layout preview fits without horizontal scrolling (${compact.scrollWidth}/${compact.width})`);
+    await page.keyboard.press('Escape');
+    await expect(backup).toBeHidden();
+    await expect(page.locator('[data-more-tools]')).toBeFocused();
 
     assert.ok(restRequests.includes('/REST'), 'local inventory mock was exercised');
     assert.ok(restRequests.some(path => path.endsWith('/REST/remote')), 'remote interface mock was exercised');
     assert.deepEqual(failures, [], failures.join('\n'));
     process.stdout.write('Area sharing passed: real IndexedDB reload, v3 export/import merge by ID, repeat without duplicates, v2 no-delete, 320px keyboard UI, and loopback-only mocked discovery.\n');
   } finally { await page.close(); }
-} finally { await browser?.close(); await server.close(); }
+} finally { await browser?.close(); await server.close(); await rm(cacheDir, { recursive: true, force: true }); }

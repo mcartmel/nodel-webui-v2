@@ -189,7 +189,7 @@ describe('repeated owner reconciliation', () => {
     expect(graph.connections.get(self)?.historical).toBe(true);
     expect(graph.connections.get(active)?.historical).toBeUndefined();
     expect(graph.connections.get(incoming)?.historical).toBeUndefined();
-    expect(node(graph, 'A')).toMatchObject({ bindingsRead: 'partial', inspectionState: 'partial', displayFailure: 'Bindings partially loaded' });
+    expect(node(graph, 'A')).toMatchObject({ bindingsRead: 'partial', inspectionState: 'partial', inspectionKey: 'partial' });
     expect(node(graph, 'Other')).toBeUndefined();
     expect(graph.conflicts).toMatchObject([{ ownerId: owner('A').id, rows: 2 }]);
     expect(graph.incompleteAssignments).toBe(1);
@@ -199,7 +199,7 @@ describe('repeated owner reconciliation', () => {
     const outage = failed('A', 'timeout');
     expect(reconcileOwner(graph, outage)).toMatchObject({ connectionIds: [active], geometryChanged: false });
     expect(reconcileOwner(graph, outage)).toEqual(emptyPatch);
-    expect(node(graph, 'A')).toMatchObject({ bindingsRead: 'unread', localReadFailure: 'unreachable', displayFailure: 'Unreachable' });
+    expect(node(graph, 'A')).toMatchObject({ bindingsRead: 'unread', localReadFailure: 'unreachable', inspectionKey: 'unreachable' });
     expect(graph.connections.get(active)?.historical).toBe(true);
     expect(graph.connections.get(incoming)?.historical).toBeUndefined();
 
@@ -208,7 +208,7 @@ describe('repeated owner reconciliation', () => {
     expect(reconcileOwner(graph, recovery)).toMatchObject({ connectionIds: [active, self], removedConnectionIds: new Set([side]) });
     expect(node(graph, 'A')).toMatchObject({ bindingsRead: 'read', inspectionState: 'read' });
     expect(node(graph, 'A').localReadFailure).toBeUndefined();
-    expect(node(graph, 'A').displayFailure).toBeUndefined();
+    expect(node(graph, 'A').inspectionKey).toBeUndefined();
     expect(graph.connections.get(active)?.historical).toBeUndefined();
     expect(graph.connections.get(self)?.historical).toBeUndefined();
     expect(graph.incompleteAssignments).toBe(0);
@@ -254,7 +254,7 @@ describe('repeated owner reconciliation', () => {
     const missing = read('A', {});
     missing.prepared.nodes.delete(owner('A').id);
     expect(reconcileOwner(graph, missing).removedConnectionIds.size).toBe(0);
-    expect(node(graph, 'A')).toMatchObject({ inspectionState: 'failed', localReadFailure: 'invalid', displayFailure: 'Invalid response' });
+    expect(node(graph, 'A')).toMatchObject({ inspectionState: 'failed', localReadFailure: 'invalid', inspectionKey: 'invalid-response' });
     expectCoherent(graph);
   });
 

@@ -214,20 +214,32 @@ describe('live canvas session integration', () => {
       <section data-topology-info></section><section data-device-map hidden><div data-clear-slot></div></section></main>`;
     const root = document.querySelector('main')!;
     for (let mount = 0; mount < 2; mount++) {
-      const renderer = createCanvasRenderer(root, { localMode: true });
+      const renderer = createCanvasRenderer(root, { localMode: true, hosted: true });
       try {
+        const key = root.querySelector<HTMLButtonElement>('.canvas-map-key-trigger')!;
+        expect(key.getAttribute('aria-expanded')).toBe('false');
+        expect(root.querySelector('[data-topology-info]')!.childElementCount).toBe(0);
         renderer.createRememberedLocalRenderer(startupShell(), new RememberedViewState(), new RememberedScanEvidence(), () => []);
-        expect(root.querySelectorAll('.experiment-header .canvas-saved-map-controls')).toHaveLength(1);
+        expect(root.querySelectorAll('.canvas-bottom-left-warnings .canvas-saved-map-controls')).toHaveLength(1);
         expect(document.querySelector('#unrelated')!.childElementCount).toBe(0);
-        expect(root.querySelector('[data-topology-info]')!.childElementCount).toBe(2);
+        expect(root.querySelector('[data-topology-info]')!.childElementCount).toBe(0);
         expect(root.querySelector('[data-clear-slot]')!.childElementCount).toBe(1);
         expect(root.querySelector('[data-device-map]')!.hasAttribute('hidden')).toBe(false);
+        key.click();
+        renderer.suspend();
+        renderer.resume();
+        expect(key.getAttribute('aria-expanded')).toBe('true');
       } finally { renderer.dispose(); }
-      expect(root.querySelector('.canvas-saved-map-controls, [data-remembered-confirmation]')).toBeNull();
+      expect(root.querySelector('.canvas-bottom-left-stack, .canvas-saved-map-controls, [data-remembered-confirmation]')).toBeNull();
       expect(root.querySelector('[data-topology-info]')!.childElementCount).toBe(0);
       expect(root.querySelector('[data-clear-slot]')!.childElementCount).toBe(0);
       expect(root.querySelector('[data-device-map]')!.hasAttribute('hidden')).toBe(true);
     }
+    const synthetic = createCanvasRenderer(root, { localMode: false });
+    try {
+      expect(root.querySelector('.canvas-map-key, .canvas-bottom-left-stack')).toBeNull();
+      expect(root.querySelector('[data-topology-info]')!.childElementCount).toBe(0);
+    } finally { synthetic.dispose(); }
   });
 
   async function mountBeforeRead(hosted: boolean) {

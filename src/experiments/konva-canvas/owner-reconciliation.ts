@@ -7,6 +7,7 @@ import {
 } from './local-graph';
 import { decodeRememberedAssignment } from './remembered-map-model';
 import type { RemoteEnrichmentResult } from './remote-enrichment';
+import { inspectionKeyForResult, type InspectionKey } from './topology-presentation';
 
 type Result = RemoteEnrichmentResult<LocalGraph>;
 
@@ -102,49 +103,49 @@ function semanticKey(result: Result, includeDeclarations: boolean): string {
 // Same public status/failure vocabulary as applyPreviewOwnerResult. In contrast
 // to startup, a failed local recheck must clear the previous *current* read state.
 function updateStatus(node: LocalGraphNode, result: Result, read?: ReturnType<typeof inspect>): boolean {
-  const old = [node.lookupState, node.hostEvidence, node.inspectionState, node.displayFailure, node.bindingsRead, node.localReadFailure];
+  const old = [node.lookupState, node.hostEvidence, node.inspectionState, node.inspectionKey, node.bindingsRead, node.localReadFailure];
   node.lookupState = result.lookupState;
   if (result.hostEvidence === null) delete node.hostEvidence;
   else if (result.hostEvidence !== undefined) node.hostEvidence = result.hostEvidence;
 
-  let display: string | undefined;
+  let display: InspectionKey | undefined;
   let localFailure: LocalGraphNode['localReadFailure'];
   if (result.outcome === 'cutoff') {
     node.inspectionState = 'cutoff';
-    display = 'Inspection stopped at cutoff';
+    display = inspectionKeyForResult(result);
     localFailure = 'not-inspected';
   } else if (result.outcome === 'unsuccessful') {
     node.inspectionState = 'failed';
+    display = inspectionKeyForResult(result);
     switch (result.reason) {
       case 'lookup-interrupted':
-        node.inspectionState = 'not-inspected'; node.lookupState = 'pending'; display = 'Not inspected'; localFailure = 'not-inspected'; break;
+        node.inspectionState = 'not-inspected'; node.lookupState = 'pending'; localFailure = 'not-inspected'; break;
       case 'lookup-invalid-data': case 'lookup-limited':
-        node.lookupState = 'invalid'; display = 'Invalid discovery response'; break;
+        node.lookupState = 'invalid'; break;
       case 'lookup-timeout': case 'lookup-transport':
-        node.lookupState = 'failed'; display = 'Lookup failed'; break;
-      case 'no-route': display = 'No advertised route'; break;
-      case 'prepare-failed': case 'invalid-data': display = 'Invalid response'; localFailure = 'invalid'; break;
-      case 'transport': case 'timeout': display = 'Unreachable'; localFailure = 'unreachable'; break;
-      case 'policy-blocked':
-        display = result.issues.includes('identity-conflict') ? 'Identity unresolved' : 'Remote route blocked'; break;
+        node.lookupState = 'failed'; break;
+      case 'no-route': break;
+      case 'prepare-failed': case 'invalid-data': localFailure = 'invalid'; break;
+      case 'transport': case 'timeout': localFailure = 'unreachable'; break;
+      case 'policy-blocked': break;
     }
   } else if (!read?.node) {
     node.inspectionState = 'failed';
-    display = 'Invalid response';
+    display = 'invalid-response';
     localFailure = 'invalid';
   } else {
     node.inspectionState = read.partial ? 'partial' : 'read';
-    display = read.partial ? 'Bindings partially loaded' : undefined;
+    display = read.partial ? 'partial' : undefined;
     localFailure = read.node.localReadFailure;
   }
-  if (display === undefined) delete node.displayFailure;
-  else node.displayFailure = display;
+  if (display === undefined) delete node.inspectionKey;
+  else node.inspectionKey = display;
   if (node.origin === 'local' && (result.outcome === 'cutoff' || result.source === 'local')) {
     node.bindingsRead = read?.node ? read.partial ? 'partial' : 'read' : 'unread';
     if (localFailure === undefined) delete node.localReadFailure;
     else node.localReadFailure = localFailure;
   }
-  return [node.lookupState, node.hostEvidence, node.inspectionState, node.displayFailure, node.bindingsRead, node.localReadFailure]
+  return [node.lookupState, node.hostEvidence, node.inspectionState, node.inspectionKey, node.bindingsRead, node.localReadFailure]
     .some((value, i) => value !== old[i]);
 }
 

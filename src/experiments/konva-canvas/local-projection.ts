@@ -4,12 +4,14 @@ import { indexLocalGraphGeometry, localGraphGeometryForPositions, localPortsForN
 import type { RemoteEnrichmentBatch } from './remote-enrichment';
 import { createCardFootprint, isFullyInspected } from './card-footprint';
 import { projectedFootprintPreference } from './footprint-preferences';
+import { hostPresentation as hostStatePresentation, inspectionKeyForLocalFailure, inspectionPresentation, inspectionTooltip, type InspectionKey } from './topology-presentation';
 
 export type LocalStatusKind = NonNullable<FixtureNode['statusKind']>;
 
 export interface ProjectedLocalNode extends Omit<FixtureNode, 'status' | 'displayStatus' | 'statusKind' | 'displayQualifier'> {
   /** Legacy evidence status retained for graph/test consumers, not shown as the subtitle. */
   displayStatus: string;
+  inspectionKey: InspectionKey;
   /** Plain-text qualifier for configured evidence; empty on clean complete reads. */
   displayQualifier: string;
   statusKind: LocalStatusKind;
@@ -60,86 +62,53 @@ export function projectLocalPort(port: LocalGraphPort): FixturePort {
   return { id: safeRendererId('p', port.id), label: port.name, direction, side: direction === 'out' ? 'right' : 'left', localKind: port.kind };
 }
 
-export function projectLocalCardStatus(node: LocalGraphNode): Pick<ProjectedLocalNode, 'displayStatus' | 'displayQualifier' | 'statusKind' | 'hostKind' | 'iconHost' | 'hostDescription' | 'tooltip'> {
+export function projectLocalCardStatus(node: LocalGraphNode): Pick<ProjectedLocalNode, 'displayStatus' | 'inspectionKey' | 'displayQualifier' | 'statusKind' | 'hostKind' | 'iconHost' | 'hostDescription' | 'tooltip'> {
+  const key = inspectionKey(node);
+  // The subtitle reports the cutoff; the tooltip can still explain the missing route.
+  const subtitleKey = node.origin === 'referenced' && node.inspectionState === 'cutoff' ? 'cutoff' : key;
+  const label = inspectionPresentation(subtitleKey).label;
   let status: Pick<ProjectedLocalNode, 'displayStatus' | 'displayQualifier' | 'statusKind'>;
   if (node.origin === 'referenced') {
-    switch (node.inspectionState) {
-      case 'read': status = { displayStatus: '', displayQualifier: '', statusKind: 'referenced' }; break;
-      case 'partial': status = { displayStatus: 'Bindings partially loaded', displayQualifier: 'Bindings partially loaded', statusKind: 'partial' }; break;
-      case 'failed': {
-        const failureText = inspectionDescription(node);
-        status = { displayStatus: failureText, displayQualifier: failureText, statusKind: 'partial' };
-        break;
-      }
-      case 'cutoff': status = { displayStatus: 'Inspection stopped at cutoff', displayQualifier: 'Inspection stopped at cutoff', statusKind: 'referenced' }; break;
-      default: {
-        const description = inspectionDescription(node);
-        status = { displayStatus: description, displayQualifier: description, statusKind: 'referenced' };
-        break;
-      }
-    }
+    status = key === 'read' ? { displayStatus: '', displayQualifier: '', statusKind: 'referenced' }
+      : { displayStatus: label, displayQualifier: label, statusKind: key === 'partial' || node.inspectionState === 'failed' ? 'partial' : 'referenced' };
   } else if (node.bindingsRead === 'unread' || node.bindingsRead === 'not-requested') {
-    const description = inspectionDescription(node);
-    status = { displayStatus: description, displayQualifier: description, statusKind: 'partial' };
+    status = { displayStatus: label, displayQualifier: label, statusKind: 'partial' };
   }
-  else if (node.bindingsRead === 'partial') status = { displayStatus: 'Bindings partially loaded', displayQualifier: 'Bindings partially loaded', statusKind: 'partial' };
+  else if (node.bindingsRead === 'partial') status = { displayStatus: label, displayQualifier: label, statusKind: 'partial' };
   else status = { displayStatus: '', displayQualifier: '', statusKind: 'local' };
-  return { ...status, ...hostPresentation(node), tooltip: cardTooltip(node) };
+  return { ...status, inspectionKey: key, ...hostPresentation(node), tooltip: cardTooltip(node, key) };
+}
+
+function inspectionKey(node: LocalGraphNode): InspectionKey {
+  if (node.origin === 'local') {
+    if (node.bindingsRead === 'partial') return 'partial';
+    if (node.bindingsRead === 'read') return 'read';
+    return inspectionKeyForLocalFailure(node.localReadFailure);
+  }
+  if (node.lookupState === 'no-route') return 'no-route';
+  if (node.inspectionKey) return node.inspectionKey;
+  if (node.lookupState === 'invalid') return 'invalid-discovery';
+  if (node.lookupState === 'failed') return 'lookup-failed';
+  if (node.lookupState === 'blocked') return 'route-blocked';
+  if (node.inspectionState === 'failed') return 'inspection-failed';
+  if (node.inspectionState === 'read') return 'read';
+  if (node.inspectionState === 'partial') return 'partial';
+  if (node.inspectionState === 'cutoff') return 'cutoff';
+  return 'not-inspected';
 }
 
 function hostPresentation(node: LocalGraphNode): Pick<ProjectedLocalNode, 'hostKind' | 'iconHost' | 'hostDescription'> {
   if (node.origin === 'local') {
     const servingHost = typeof window === 'undefined' ? '' : window.location.host;
-    return { hostKind: 'local', ...(servingHost ? { iconHost: servingHost } : {}), hostDescription: 'Hosted on this page’s Nodel server.' };
+    return { hostKind: 'local', ...(servingHost ? { iconHost: servingHost } : {}), hostDescription: `${hostStatePresentation('local').label}.` };
   }
-  if (node.hostEvidence) return { hostKind: 'remote', iconHost: node.hostEvidence, hostDescription: `Advertised host: ${node.hostEvidence}.` };
-  return { hostKind: 'unknown', hostDescription: 'Host location is unknown; no unambiguous distinct host was established.' };
+  if (node.hostEvidence) return { hostKind: 'remote', iconHost: node.hostEvidence, hostDescription: `${hostStatePresentation('remote').label}: ${node.hostEvidence}.` };
+  return { hostKind: 'unknown', hostDescription: `${hostStatePresentation('unknown').label}; no unambiguous distinct host was established.` };
 }
 
-function cardTooltip(node: LocalGraphNode): string {
+function cardTooltip(node: LocalGraphNode, key: InspectionKey): string {
   const host = hostPresentation(node).hostDescription;
-  const complete = node.origin === 'local' ? node.bindingsRead === 'read' : node.inspectionState === 'read';
-  if (!complete) {
-    const outcome = inspectionDescription(node);
-    const detail = outcome === 'Unreachable' ? 'Unreachable from this view; this does not establish that the node is offline.' : `${outcome}.`;
-    return boundTooltip(`${host} ${detail}`);
-  }
-  if (!node.bindingCounts) return boundTooltip(`${host} Inspection succeeded; binding count is unavailable.`);
-  const { set, total } = node.bindingCounts;
-  const unassigned = total - set;
-  const unassignedText = unassigned === 0 ? 'none unassigned' : `${unassigned} unassigned binding${unassigned === 1 ? '' : 's'}`;
-  return boundTooltip(`${host} Inspection succeeded; ${total} configured ${total === 1 ? 'binding' : 'bindings'}, ${unassignedText}.`);
-}
-
-function inspectionDescription(node: LocalGraphNode): string {
-  if (node.origin === 'local') {
-    if (node.bindingsRead === 'partial') return 'Bindings partially loaded';
-    switch (node.localReadFailure) {
-      case 'unreachable': return 'Unreachable';
-      case 'identity-unresolved': return 'Identity unresolved';
-      case 'invalid': return 'Invalid response';
-      default: return 'Not inspected';
-    }
-  }
-  if (node.lookupState === 'invalid') return 'Invalid discovery response';
-  if (node.lookupState === 'failed') return 'Lookup failed';
-  if (node.lookupState === 'blocked') return node.displayFailure === 'Identity unresolved' ? 'Identity unresolved' : 'Remote route blocked';
-  if (node.lookupState === 'no-route') return 'No advertised route';
-  switch (node.inspectionState) {
-    case 'read': return 'Inspection succeeded';
-    case 'partial': return 'Bindings partially loaded';
-    case 'failed': return failureStatus(node);
-    case 'cutoff': return 'Inspection stopped at cutoff';
-    default:
-      return 'Not inspected';
-  }
-}
-
-function failureStatus(node: LocalGraphNode): string {
-  if (node.lookupState === 'blocked' && node.displayFailure?.toLowerCase().includes('identity')) return 'Identity unresolved';
-  if (node.lookupState === 'invalid' && node.displayFailure?.includes('lookup')) return 'Invalid discovery response';
-  if (node.lookupState === 'failed' && node.displayFailure?.toLowerCase().includes('discovery')) return 'Lookup failed';
-  return node.displayFailure ?? 'Remote inspection failed';
+  return boundTooltip(`${host} ${inspectionTooltip(key, node.bindingCounts)}`);
 }
 
 function boundTooltip(text: string): string {
@@ -215,14 +184,14 @@ export function localTopologyProgressSummary(
     if (node.lookupState === 'invalid') { totals.invalid += 1; continue; }
     if (node.lookupState === 'failed') { totals.lookupFailed += 1; continue; }
     if (node.lookupState === 'blocked') {
-      if (node.displayFailure === 'Identity unresolved') totals.unresolved += 1;
+      if (node.inspectionKey === 'identity-unresolved') totals.unresolved += 1;
       else totals.blocked += 1;
       continue;
     }
     if (node.inspectionState === 'read') totals.complete += 1;
     else if (node.inspectionState === 'partial') totals.partial += 1;
     else if (node.inspectionState === 'cutoff' || node.inspectionState === 'not-inspected') totals.notInspected += 1;
-    else if (node.inspectionState === 'failed' && node.displayFailure === 'Invalid response') totals.invalid += 1;
+    else if (node.inspectionState === 'failed' && node.inspectionKey === 'invalid-response') totals.invalid += 1;
     else if (node.inspectionState === 'failed') totals.unreachable += 1;
     else if (changes.finish === 'complete' && changes.counts.pending === 0) totals.notInspected += 1;
   }

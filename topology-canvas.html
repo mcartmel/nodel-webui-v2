@@ -49,25 +49,26 @@
   <body>
     <main class="experiment-shell">
       <header class="experiment-header">
-        <div class="topology-heading">
-          <h1 class="topology-accessible-summary">Topology</h1>
-          <span data-fixture-summary aria-live="off" aria-hidden="true"></span>
-          <button type="button" data-discovery-toggle hidden aria-expanded="false" aria-controls="topology-discovery" aria-label="Discovery details">
-            <span data-topology-short-summary aria-live="off"></span>
-          </button>
-          <section id="topology-discovery" class="nodel-panel" data-discovery-panel aria-label="Discovery details" hidden></section>
-          <span data-topology-accessible-summary class="topology-accessible-summary"></span>
-          <span data-topology-map-status class="topology-accessible-summary" role="status" aria-live="polite" aria-atomic="true"></span>
-          <p data-session-save-warning class="nodel-alert nodel-alert-danger" role="status" hidden></p>
-          <div class="selection-feedback">
-            <p data-selection-status role="status" aria-live="polite" aria-atomic="true"></p>
-            <p data-selection-blocker class="text-xs text-nodel-muted" role="status" hidden></p>
-          </div>
+        <h1 class="topology-accessible-summary">Topology</h1>
+        <span data-fixture-summary aria-live="off" aria-hidden="true"></span>
+        <button type="button" data-discovery-toggle hidden aria-expanded="false" aria-controls="topology-discovery" aria-label="Discovery details">
+          <span data-topology-short-summary aria-live="off"></span>
+        </button>
+        <section id="topology-discovery" class="nodel-panel" data-discovery-panel aria-label="Discovery details" hidden>
+          <p data-inventory-scope hidden tabindex="0" data-hint="Current includes nodes known only from current bindings, so it can exceed the scan total. HTTP advertisements only; nodes advertised over other protocols may not appear.">HTTP advertisements only <span class="sr-only">Current includes nodes known only from current bindings, so it can exceed the scan total. Nodes advertised over other protocols may not appear.</span></p>
+        </section>
+        <span data-topology-accessible-summary class="topology-accessible-summary"></span>
+        <span data-topology-map-status class="topology-accessible-summary" role="status" aria-live="polite" aria-atomic="true"></span>
+        <p data-session-save-warning class="nodel-alert nodel-alert-danger" role="status" hidden></p>
+        <div class="selection-feedback">
+          <p data-selection-status role="status" aria-live="polite" aria-atomic="true"></p>
+          <p data-selection-blocker class="text-xs text-nodel-muted" role="status" hidden></p>
+          <p id="topology-selection-hint" data-selection-hint class="selection-hint topology-accessible-summary" aria-live="off">Pan: drag the canvas to pan or a card to move the selection.</p>
         </div>
         <div class="view-controls" aria-label="Canvas view controls">
           <div class="selection-controls" role="group" aria-label="Canvas tool">
-            <button type="button" data-canvas-tool="pan" aria-label="Pan tool" aria-pressed="true">Pan</button>
-            <button type="button" data-canvas-tool="select" aria-label="Select tool" aria-pressed="false">Select</button>
+            <button type="button" data-canvas-tool="pan" aria-label="Pan tool" aria-describedby="topology-selection-hint" aria-pressed="true">Pan</button>
+            <button type="button" data-canvas-tool="select" aria-label="Select tool" aria-describedby="topology-selection-hint" aria-pressed="false">Select</button>
             <button type="button" data-remove-saved-selection hidden disabled aria-label="Remove from saved map (0)">Remove from saved map</button>
             <button type="button" data-area-tool hidden aria-label="Draw area" aria-pressed="false">Area</button>
             <button type="button" data-canvas-undo disabled aria-label="Undo last move" aria-keyshortcuts="Control+Z Meta+Z">Undo</button>
@@ -122,20 +123,34 @@
             <div data-compact-tools></div>
             <button type="button" class="nodel-menu-item" data-area-list hidden>Areas…</button>
             <button type="button" class="nodel-menu-item" data-topology-show-all hidden>Show all discovered</button>
+            <div data-layout-actions>
+              <button type="button" class="nodel-menu-item" data-layout-files aria-haspopup="dialog" hidden>Import / export layout…</button>
+            </div>
+            <button type="button" class="nodel-menu-item" data-keyboard-shortcuts>Keyboard shortcuts</button>
             <section data-device-map hidden>
-              <h2>Saved map</h2>
-              <div data-backup-slot></div>
               <div data-clear-slot></div>
             </section>
-            <h2>Map information</h2>
-            <p data-inventory-scope hidden tabindex="0" data-hint="Includes local nodes and configured references. Nodes advertised only over other protocols may not appear.">HTTP advertisements only</p>
-            <div data-topology-info></div>
-            <p data-selection-hint>Pan: drag the canvas or a card to move it.</p>
-            <p>Press P for bindings, [ or ] to browse ports and Space to trace.</p>
-            <p>In Select, Delete removes the selected cards from this browser’s saved map only; it never deletes Nodel nodes or changes bindings.</p>
           </section>
         </div>
       </header>
+      <dialog class="canvas-shortcuts-dialog" data-keyboard-shortcuts-dialog aria-labelledby="topology-shortcuts-title" aria-describedby="topology-shortcuts-description">
+        <h2 id="topology-shortcuts-title">Keyboard shortcuts</h2>
+        <p id="topology-shortcuts-description">Shortcuts work while the map canvas has focus.</p>
+        <dl>
+          <div><dt><kbd>Space</kbd> tap</dt><dd>Trace the focused port in both Pan and Select on a discovered map.</dd></div>
+          <div><dt>Hold <kbd>Space</kbd> + drag</dt><dd>In Select, drag on empty canvas to pan. In Pan, just drag on empty canvas; no key is needed.</dd></div>
+          <div><dt><kbd>Shift</kbd> + <kbd>Space</kbd></dt><dd>In Select, add or remove the focused card from the selection.</dd></div>
+          <div><dt><kbd>Shift</kbd> + click</dt><dd>In Select, toggle a card in the current selection.</dd></div>
+          <div><dt><kbd>Shift</kbd> + box drag</dt><dd>In Select, add cards inside the box to the current selection.</dd></div>
+          <div><dt><kbd>Arrow keys</kbd></dt><dd>Move keyboard focus between cards in Select, or in Pan on a discovered map.</dd></div>
+          <div><dt><kbd>P</kbd></dt><dd>Open bindings for the focused card.</dd></div>
+          <div><dt><kbd>[</kbd> / <kbd>]</kbd></dt><dd>Move to the previous or next visible port.</dd></div>
+          <div><dt><kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>Z</kbd></dt><dd>Undo the last move, resize, arrangement, or area edit.</dd></div>
+          <div><dt><kbd>Escape</kbd></dt><dd>Cancel an active canvas gesture or clear the current selection.</dd></div>
+          <div><dt><kbd>Delete</kbd></dt><dd>In Select, remove the focused selection from this browser’s saved map only. Never deletes Nodel nodes or changes bindings.</dd></div>
+        </dl>
+        <form method="dialog"><button type="submit" class="nodel-button nodel-button-primary" data-shortcuts-close autofocus>Close</button></form>
+      </dialog>
       <dialog data-topology-arrange-dialog aria-labelledby="topology-arrange-title" aria-describedby="topology-arrange-description">
         <form method="dialog" data-topology-arrange-form>
           <h2 id="topology-arrange-title" class="text-lg font-semibold text-nodel-fg">Arrange cards?</h2>

@@ -11,6 +11,7 @@ import type { LocalGraph } from './local-graph';
 import type { TopologyRefresh } from './topology-refresh';
 import { subscribeBindingInvalidations } from '../../data/binding-invalidation';
 import { createDiscoveryPanel } from './discovery-panel';
+import { sceneCountsEvent, type SceneCounts } from './scene-counts';
 
 export type TopologySource = 'local' | 'synthetic';
 
@@ -56,7 +57,7 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
   let attached = false;
   let creatingView = false;
   let pendingFailure = false;
-  let unbindToolbar: (() => void) | undefined;
+  let toolbarBinding: ReturnType<typeof toolbarModule.bindCanvasToolbar> | undefined;
   let unbindBackup: (() => void) | undefined;
   let discovery: (() => void) | undefined;
   let refresh: TopologyRefresh | undefined;
@@ -73,6 +74,13 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
   const inView = (key: string) => canvas?.ownerInView(key) ?? false;
   const details = localMode && discoveryToggle
     ? createDiscoveryPanel(root, key => active() && !!canvas?.locateDiscoveryNode(key)) : undefined;
+  const onSceneCounts = (event: Event) => {
+    const detail = (event as CustomEvent<SceneCounts | undefined>).detail;
+    if (!detail) { details?.updateScene(undefined); return; }
+    if (typeof detail.nodes?.total === 'number' && typeof detail.connections?.total === 'number') details?.updateScene(detail);
+  };
+  root.addEventListener(sceneCountsEvent, onSceneCounts);
+
   function observeStartupBindingChanges() {
     // A renderer remount is not a page reload. Retain the revocation for this document.
     const doc = root.ownerDocument;
@@ -87,17 +95,18 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
   function releaseResources() {
     refresh?.dispose();
     bindingChanges?.stop?.();
+    root.removeEventListener(sceneCountsEvent, onSceneCounts);
     destinations = undefined;
     details?.dispose();
     if (discoveryToggle) discoveryToggle.hidden = true;
     initialRead?.cancel();
     preview?.cancel();
     unbindBackup?.();
-    unbindToolbar?.();
+    toolbarBinding?.dispose();
     canvas?.dispose();
     state?.dispose();
     ownerEvidence.clear();
-    initialRead = state = preview = canvas = view = unbindBackup = unbindToolbar = undefined;
+    initialRead = state = preview = canvas = view = unbindBackup = toolbarBinding = undefined;
   }
 
   function fail() {
@@ -244,9 +253,8 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
                     });
                   }
                 }
-                const label = root.querySelector('[data-topology-short-summary]');
-                if (label && batch.inventory.state !== 'failed' && batch.inventory.local !== 'unknown') {
-                  label.textContent = `${members.size} ${members.size === 1 ? 'node' : 'nodes'}`;
+                if (batch.inventory.state !== 'failed' && batch.inventory.local !== 'unknown') {
+                  shell.setAdmittedCount(members.size);
                 }
               }
             });
@@ -308,12 +316,13 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
       if (refresh) details?.bindDiagnostics(refresh, (key, sample) => !!canvas?.inspectFault(key, sample));
       discovery();
     }
-    if (toolbar && !unbindToolbar) unbindToolbar = toolbar.bindCanvasToolbar(root);
+    if (toolbar && !toolbarBinding) toolbarBinding = toolbar.bindCanvasToolbar(root);
     // Toolbar binding can change the toolbar's intrinsic layout. Let that
     // synchronous DOM setup finish before the renderer measures its first
     // drawable viewport and chooses the initial camera fit.
     if (!canvas && renderers && toolbar && (!localMode || preview)) {
-      canvas = renderers.createCanvasRenderer(root, { localMode, hosted });
+      canvas = renderers.createCanvasRenderer(root, { localMode, hosted,
+        healthChecksEnabled: rolling && url.searchParams.get('health') !== 'off' });
       if (refresh) canvas.bindDiagnostics(refresh);
       if (destinations) canvas.setNodeDestinations(destinations);
       if (!localMode) {
@@ -371,6 +380,7 @@ export function createPreviewSession(root: HTMLElement, shell: TopologyStartupSh
       details?.close();
       refresh?.suspend();
       canvas?.suspend();
+      toolbarBinding?.suspend();
       preview?.freeze();
       shell.suspend();
       unbindBackup?.();

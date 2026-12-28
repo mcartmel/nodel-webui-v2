@@ -10,9 +10,10 @@ import {
   localCardId, localWireId, localTopologyProgressSummary, projectLocalCard, projectLocalCardStatus, projectLocalPort, projectLocalWire,
   type LocalGraphProjection, type ProjectedLocalEdge, type ProjectedLocalNode, type TopologySchedulerLifecycle
 } from './local-projection';
-import type { RemoteEnrichmentBatch, RemoteEnrichmentFailure, RemoteEnrichmentResult, RemoteDiscovery } from './remote-enrichment';
+import type { RemoteEnrichmentBatch, RemoteEnrichmentResult, RemoteDiscovery } from './remote-enrichment';
+import { inspectionKeyForResult, inspectionPresentation } from './topology-presentation';
 
-export type LocalCardPatch = Pick<ProjectedLocalNode, 'id' | 'name' | 'displayStatus' | 'displayQualifier' | 'statusKind' | 'hostKind' | 'iconHost' | 'origin' | 'hostDescription' | 'tooltip'> & { localPathName?: ProjectedLocalNode['localPathName']; ports?: ProjectedLocalNode['ports']; lastSeenAt?: number | undefined };
+export type LocalCardPatch = Pick<ProjectedLocalNode, 'id' | 'name' | 'displayStatus' | 'inspectionKey' | 'displayQualifier' | 'statusKind' | 'hostKind' | 'iconHost' | 'origin' | 'hostDescription' | 'tooltip'> & { localPathName?: ProjectedLocalNode['localPathName']; ports?: ProjectedLocalNode['ports']; lastSeenAt?: number | undefined };
 
 export interface LocalEnrichmentProjectionOptions {
   /** IDs mounted in the initial scene; omitted means the whole initial projection. */
@@ -71,20 +72,6 @@ export function applyUnmountedRefresh(graph: LocalGraph, batch: RemoteEnrichment
   }
 }
 
-const failures: Record<RemoteEnrichmentFailure, [card: string, count: string]> = {
-  'lookup-timeout': ['Lookup failed', 'lookup failed'],
-  'lookup-transport': ['Lookup failed', 'lookup failed'],
-  'lookup-invalid-data': ['Invalid discovery response', 'invalid discovery response'],
-  'lookup-limited': ['Invalid discovery response', 'invalid discovery response'],
-  'lookup-interrupted': ['Not inspected', 'not inspected'],
-  'no-route': ['No advertised route', 'no advertised route'],
-  'policy-blocked': ['Remote route blocked', 'route blocked'],
-  timeout: ['Unreachable', 'unreachable'],
-  transport: ['Unreachable', 'unreachable'],
-  'invalid-data': ['Invalid response', 'invalid response'],
-  'prepare-failed': ['Invalid response', 'invalid response']
-};
-
 /** Index Stage A once; thereafter consume only one owner's model delta at a time. */
 export class LocalEnrichmentProjection {
   private readonly portIds: Map<string, string>;
@@ -93,7 +80,6 @@ export class LocalEnrichmentProjection {
   private readonly knownConnections: Set<string>;
   private readonly waitingConnections = new Map<string, Set<string>>();
   private readonly waitingOwners = new Map<string, Set<string>>();
-  private readonly displayOverrides = new Map<string, string>();
   private readonly displayedNodeIds = new Set<string>();
   private readonly deferredNodeIds = new Set<string>();
   private readonly revealQueue = new Set<string>();
@@ -354,11 +340,11 @@ export class LocalEnrichmentProjection {
   private cardStatus(node: LocalGraphNode): ReturnType<typeof projectLocalCardStatus> & Pick<FixtureNode, 'lastSeenAt'> {
     const { iconHost, ...status } = projectLocalCardStatus(node);
     const lastSeenAt = lastKnownAt(node);
-    if (lastSeenAt !== undefined) return { ...status, lastSeenAt, displayStatus: 'Unconfirmed / last seen',
-      displayQualifier: 'Unconfirmed / last seen', hostKind: 'unknown', hostDescription: 'Last-known node; current host is unconfirmed.',
+    if (lastSeenAt !== undefined) return { ...status, inspectionKey: 'saved-unconfirmed', lastSeenAt,
+      displayStatus: inspectionPresentation('saved-unconfirmed').label, displayQualifier: inspectionPresentation('saved-unconfirmed').label,
+      hostKind: 'unknown', hostDescription: 'Last-known node; current host is unconfirmed.',
       tooltip: 'Last-known node; current host and bindings are unconfirmed.' };
-    return { ...status, displayStatus: this.displayOverrides.get(node.id) ?? status.displayStatus,
-      ...(iconHost === undefined ? {} : { iconHost }) };
+    return { ...status, ...(iconHost === undefined ? {} : { iconHost }) };
   }
 
   private projectCard(node: LocalGraphNode): ProjectedLocalNode {
@@ -460,14 +446,12 @@ export class LocalEnrichmentProjection {
 
   applyRefreshLocalInventory(snapshot: LocalSnapshot, scene: RefreshLocalScene): Set<string> {
     const { changed, historicalWires } = mergeRefreshLocalInventory(this.graph, snapshot, Date.now());
-    for (const node of changed) this.displayOverrides.delete(node.id);
     return this.publishResult({ nodeIds: changed.map(({ id }) => id),
       portIds: [], connectionIds: historicalWires, geometryChanged: false }, scene, undefined, undefined, scene);
   }
 
   retireRemoteOwners(keys: ReadonlySet<string>, scene: RefreshLocalScene): void {
     const { missing, historicalWires } = retireRemoteOwners(this.graph, keys, Date.now());
-    for (const node of missing) this.displayOverrides.delete(node.id);
     this.publishResult({ nodeIds: missing.filter(({ id }) => scene.nodes.has(localCardId(id))).map(({ id }) => id), portIds: [],
       connectionIds: historicalWires.filter(id => this.knownConnections.has(id)), geometryChanged: false },
       scene, undefined, undefined, scene);
@@ -480,20 +464,14 @@ export class LocalEnrichmentProjection {
     if (result.outcome === 'unsuccessful') {
       const failedNode = graph.nodes.get(ownerId)!;
       failedNode.inspectionState = result.reason === 'lookup-interrupted' ? 'not-inspected' : 'failed';
-      const failure = result.reason === 'policy-blocked' && result.issues.includes('identity-conflict')
-        ? 'Identity unresolved' : failures[result.reason][0];
-      failedNode.displayFailure = failure;
-      this.displayOverrides.set(ownerId, failure);
+      failedNode.inspectionKey = inspectionKeyForResult(result);
       failedNode.lookupState = result.reason === 'lookup-interrupted' ? 'pending'
         : result.reason === 'lookup-invalid-data' || result.reason === 'lookup-limited' ? 'invalid'
         : result.reason === 'lookup-timeout' || result.reason === 'lookup-transport' ? 'failed' : result.lookupState;
     } else {
-      this.displayOverrides.delete(ownerId);
       const owner = graph.nodes.get(ownerId)!;
-      delete owner.displayFailure;
-      if (result.outcome === 'cutoff') owner.displayFailure = 'Inspection stopped at cutoff';
-      else if (result.outcome === 'partial') owner.displayFailure = 'Bindings partially loaded';
-      if (result.outcome === 'partial') this.displayOverrides.set(ownerId, 'Bindings partially loaded');
+      if (result.outcome === 'cutoff' || result.outcome === 'partial') owner.inspectionKey = inspectionKeyForResult(result);
+      else delete owner.inspectionKey;
     }
     return this.publishResult(delta, scene, ownerId);
   }
@@ -503,7 +481,6 @@ export class LocalEnrichmentProjection {
     const mutation = reconcileOwner(this.graph, result);
     const delta = noteRefreshedOwner(this.graph, result, Date.now()) && !mutation.nodeIds.includes(result.owner.id)
       ? { ...mutation, nodeIds: [...mutation.nodeIds, result.owner.id] } : mutation;
-    this.displayOverrides.delete(result.owner.id);
     for (const id of delta.removedConnectionIds) {
       this.forgetWaitingConnection(id);
       if (this.knownConnections.delete(id)) scene.removeWire(localWireId(id));
@@ -592,9 +569,17 @@ export class LocalEnrichmentProjection {
   }
 
   summary(changes: RemoteEnrichmentBatch<LocalGraph>, lifecycle?: TopologySchedulerLifecycle): string {
-    const counts = this.counts();
-    const shown = `${counts.discovered} discovered · ${counts.shown} shown · ${counts.inspected} inspected`;
-    const deferred = counts.deferred ? ` · ${counts.deferred} deferred` : '';
-    return `${shown}${deferred} · ${localTopologyProgressSummary(this.graph, changes, lifecycle)}`;
+    return this.progressSummary(changes, lifecycle)();
+  }
+
+  progressSummary(changes: RemoteEnrichmentBatch<LocalGraph>, lifecycle?: TopologySchedulerLifecycle): () => string {
+    const { discovered, inspected } = this.counts();
+    const discovery = localTopologyProgressSummary(this.graph, changes, lifecycle);
+    // Placement can change over several frames without changing the scan.
+    return () => {
+      const shown = `${discovered} discovered · ${this.displayedNodeIds.size} shown · ${inspected} inspected`;
+      const deferred = this.deferredNodeIds.size ? ` · ${this.deferredNodeIds.size} deferred` : '';
+      return `${shown}${deferred} · ${discovery}`;
+    };
   }
 }

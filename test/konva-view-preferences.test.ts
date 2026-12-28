@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { approximateLabelBarWidth, cardEdgeColor, cardStrokeWidth, detailBand, gridDotOpacity, insetCardStroke, labelTreatment, overflowControlsVisible, overviewStripHeight, readViewPreferences, saveViewPreferences, selectedWireIds } from '../src/experiments/konva-canvas/view-preferences';
+import { AdaptiveLabelBands, adaptiveTitleFontSize, approximateLabelBarWidth, cardEdgeColor, cardStrokeWidth, detailBand, gridDotOpacity, insetCardStroke, labelTreatment, overflowControlsVisible, overviewStripHeight, readViewPreferences, saveViewPreferences, selectedWireIds } from '../src/experiments/konva-canvas/view-preferences';
 
 describe('adaptive detail overflow controls', () => {
   it('persists device display preferences without retaining obsolete routing choices', () => {
@@ -64,18 +64,45 @@ describe('adaptive detail overflow controls', () => {
     expect(overviewStripHeight(64, 20) / 20).toBeCloseTo(.716);
     expect(overviewStripHeight(80, 100)).toBe(0);
   });
-  it('uses independent effective-pixel label bands with hysteresis and bounded bar widths', () => {
+  it('uses progressive effective-pixel label bands, title boost hysteresis, and bounded bar widths', () => {
+    expect(labelTreatment('status', .75, 'omit')).toBe('bar');
+    expect(labelTreatment('status', .78, 'omit')).toBe('text');
+    expect(labelTreatment('status', .7, 'text')).toBe('bar');
     expect(labelTreatment('port', .7)).toBe('text');
-    expect(labelTreatment('port', .5)).toBe('text');
-    expect(labelTreatment('port', .47, 'text')).toBe('text');
-    expect(labelTreatment('port', .4, 'text')).toBe('bar');
-    expect(labelTreatment('port', .5, 'bar')).toBe('text');
-    expect(labelTreatment('port', .2, 'bar')).toBe('omit');
-    expect(labelTreatment('title', .35)).toBe('bar');
-    expect(labelTreatment('title', .2, 'bar')).toBe('omit');
+    expect(labelTreatment('port', .65, 'omit')).toBe('bar');
+    expect(labelTreatment('port', .6, 'text')).toBe('bar');
+    expect(labelTreatment('port', .5, 'bar')).toBe('bar');
+    expect(labelTreatment('port', .24, 'bar')).toBe('omit');
+    expect(adaptiveTitleFontSize(14, .47)).toBe(19);
+    expect(adaptiveTitleFontSize(15, .47)).toBe(20);
+    expect(adaptiveTitleFontSize(15, .52, 20)).toBe(20);
+    expect(adaptiveTitleFontSize(15, .54, 20)).toBe(15);
+    expect(adaptiveTitleFontSize(15, .49, 15)).toBe(15);
+    expect(labelTreatment('title', .35, 'bar', 100, 20)).toBe('text');
+    expect(labelTreatment('title', .24, 'text', 100, 20)).toBe('bar');
+    expect(labelTreatment('title', .24, 'bar', 100, 20)).toBe('bar');
+    expect(labelTreatment('title', .1, 'bar', 100, 20)).toBe('omit');
     expect(labelTreatment('port', .8, 'text', 4)).toBe('bar');
     expect(approximateLabelBarWidth('WWWW', 30, 11)).toBeLessThanOrEqual(30);
     expect(approximateLabelBarWidth('short', 30, 11)).toBeGreaterThan(0);
+  });
+
+  it('shares hysteresis bands with delayed labels and across Full mode at fixed zoom', () => {
+    const bands = new AdaptiveLabelBands();
+    bands.update(.24);
+    bands.update(.63);
+    expect(bands.treatment('port', .63, 100, 11)).toBe('bar'); // mounted row
+    expect(bands.treatment('port', .63, 100, 11)).toBe('bar'); // delayed/rebound row
+    expect(bands.treatment('status', .63, 100, 11)).toBe('bar');
+
+    bands.update(.63); // full mode continues advancing adaptive bands
+    expect(bands.treatment('port', .63, 100, 11)).toBe('bar');
+    expect(bands.treatment('status', .63, 100, 11)).toBe('bar');
+    expect(bands.treatment('title', .63, 100, bands.titleFontSize(15, .63))).toBe('text');
+
+    bands.update(.7);
+    expect(bands.treatment('port', .7, 100, 11)).toBe('text');
+    expect(bands.treatment('status', .7, 100, 11)).toBe('bar');
   });
 
   it('suppresses tiny overflow affordances at 23% while Full preserves them', () => {

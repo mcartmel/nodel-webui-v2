@@ -21,7 +21,7 @@ function shellFor(query = '?source=local', navigationStartedAt = 1_000, bootTime
     <p data-topology-layout-status></p>
     <p data-topology-layout-saving role="status" aria-live="polite"></p>
     <dialog data-topology-arrange-dialog><h2 id="topology-arrange-title">Arrange cards?</h2><form data-topology-arrange-form><div data-arrange-review><select data-arrange-review-policy><option value="automatic">Automatic</option><option value="balanced">Balanced</option></select></div><p data-topology-arrange-status></p><button type="submit" value="cancel" data-topology-arrange-cancel>Cancel</button><button type="submit" value="confirm" data-topology-arrange-confirm>Confirm</button><button type="submit" value="temporary" data-topology-arrange-temporary hidden>Apply without saving</button></form></dialog>
-    <div data-topology-activity role="img" tabindex="0" hidden><span class="topology-activity-dot"></span><span data-queue-badge hidden></span><span class="topology-activity-tooltip" data-topology-activity-tooltip hidden><span data-queue-left></span><progress data-queue-progress hidden></progress><span data-queue-summary></span><span data-queue-results hidden><span data-queue-read></span><span data-queue-partial></span><span data-queue-failed></span></span><span data-queue-route hidden></span><span data-queue-map></span><span data-queue-note hidden></span></span><span data-topology-counts></span></div>
+    <div data-topology-activity role="img" tabindex="0" hidden><span class="topology-activity-dot"></span><span class="topology-activity-tooltip" data-topology-activity-tooltip hidden></span><span data-topology-counts></span></div>
   `;
   const shell = createTopologyStartupShell(doc, window, navigationStartedAt, waitMs);
   const dialog = doc.querySelector<HTMLDialogElement>('[data-topology-arrange-dialog]')!;
@@ -119,6 +119,19 @@ describe('topology startup shell', () => {
     expect(html).not.toContain('performance.timeOrigin + performance.now()');
   });
 
+  it('authors layout files as a single unavailable action until the local session binds it', async () => {
+    const html = await readFile(resolve(process.cwd(), 'topology-canvas.html'), 'utf8');
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const menu = doc.querySelector('[data-more-popover]')!;
+    const action = menu.querySelector<HTMLButtonElement>('[data-layout-actions] [data-layout-files]')!;
+    expect(action.hidden).toBe(true);
+    expect(action.getAttribute('aria-haspopup')).toBe('dialog');
+    expect(action.closest('[data-device-map]')).toBeNull();
+    expect(action.parentElement!.nextElementSibling?.hasAttribute('data-keyboard-shortcuts')).toBe(true);
+    expect(menu.lastElementChild!.querySelector('[data-clear-slot]')).not.toBeNull();
+    expect(doc.querySelector('input[type=file], dialog[data-topology-layout-backup-root]')).toBeNull();
+  });
+
   it('retains scrim until current generation paints; stale paint cannot dismiss it', () => {
     const { doc, shell } = shellFor();
     shell.release('show-now');
@@ -138,6 +151,7 @@ describe('topology startup shell', () => {
     const bar = doc.querySelector<HTMLProgressElement>('[data-queue-progress]')!;
     expect(badge.textContent).toBe('Discovering…');
     expect(bar.hidden).toBe(true);
+    doc.querySelector<HTMLElement>('[data-fixture-summary]')!.textContent = '12 discovered · 5 shown · 4 inspected · 3 complete · 1 partial · 7 queued · 2 no-route · coverage limited · scheduler running';
     const queue = { total: 13, pending: 7, read: 3, partial: 1, unsuccessful: 2, noRoute: 2, unreachable: 0, unresolved: 0, invalid: 0, lookupFailed: 0 };
     shell.update({ discovered: 12, shown: 5, inspected: 4, queue });
     const activity = doc.querySelector<HTMLElement>('[data-topology-activity]')!;
@@ -156,11 +170,17 @@ describe('topology startup shell', () => {
     expect(tooltip.querySelector('[data-queue-failed]')!.textContent).toBe('2');
     expect(tooltip.textContent).toContain('12 discovered · 5 shown');
     expect(tooltip.textContent).not.toContain('scheduler running');
-    expect(doc.querySelector('[data-topology-accessible-summary]')!.textContent).toContain('12 discovered');
+    expect(doc.querySelector('[data-topology-accessible-summary]')!.textContent).toContain('3 complete · 1 partial');
     expect(doc.querySelector('[data-inventory-scope]')!.textContent).toContain('HTTP advertisements only');
     vi.spyOn(activity, 'getBoundingClientRect').mockReturnValue({ left: 10, top: 10, right: 30, bottom: 30 } as DOMRect);
     doc.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 15, clientY: 15 }));
     expect(tooltip.hidden).toBe(false); // Hover over the compact indicator reveals the count tooltip.
+    doc.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    doc.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 16, clientY: 15 }));
+    expect(tooltip.hidden).toBe(true);
+    doc.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 80, clientY: 80 }));
+    doc.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 16, clientY: 15 }));
+    expect(tooltip.hidden).toBe(false);
     doc.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 80, clientY: 80 }));
     expect(tooltip.hidden).toBe(true);
     activity.focus();
@@ -172,6 +192,7 @@ describe('topology startup shell', () => {
     doc.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     expect(tooltip.hidden).toBe(true);
     activity.blur();
+    // In Select mode, the canvas handles pointerdown before it bubbles.
     const diagram = doc.querySelector('#diagram')!;
     diagram.addEventListener('pointerdown', event => event.stopPropagation(), { once: true });
     for (const type of ['pointerdown', 'pointerleave']) {

@@ -13,6 +13,8 @@ import type * as Writer from '../src/experiments/konva-canvas/remembered-map-wri
 import type * as ViewState from '../src/experiments/konva-canvas/remembered-view-state';
 import type * as FootprintPreferences from '../src/experiments/konva-canvas/footprint-preferences';
 import type * as PortableCodec from '../src/experiments/konva-canvas/portable-layout-codec';
+import type * as Refresh from '../src/experiments/konva-canvas/topology-refresh';
+import type * as TopologyHost from '../src/experiments/konva-canvas/topology-host';
 import type { RememberedRouteGeometry } from '../src/experiments/konva-canvas/remembered-route-geometry';
 
 let vite: ViteDevServer;
@@ -39,6 +41,8 @@ declare global {
     layoutDialogAudit: string[];
     layoutFocusAudit: string[];
     heldLayoutTransaction?: { started: boolean; finished: string; release(): void };
+    layoutRefreshApplications: number[];
+    layoutHost?: TopologyHost.TopologyMount;
   }
 }
 
@@ -171,8 +175,20 @@ async function openMoreTools(page: Page) {
 }
 
 async function openPortableLayoutControls(page: Page) {
+  const dialog = page.getByRole('dialog', { name: 'Import / export layout', exact: true });
+  if (await dialog.isVisible()) return dialog;
   await openMoreTools(page);
-  await expect(page.locator('[data-more-popover] .portable-layout-controls')).toBeVisible();
+  await page.locator('[data-layout-files]').click();
+  await expect(dialog).toBeVisible();
+  await expect(page.locator('[data-more-popover]')).toBeHidden();
+  return dialog;
+}
+
+async function closePortableLayoutControls(page: Page) {
+  const dialog = page.getByRole('dialog', { name: 'Import / export layout', exact: true });
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator('[data-more-tools]')).toBeFocused();
 }
 
 function bindingList(page: Page, node: string) {
@@ -295,6 +311,7 @@ test('portable v2 preserves exact, missing and retargeted hints without matching
   await expect(page.locator('[data-direct-style][value="soft"]')).toBeChecked();
   expect((await scene(page)).cards).toHaveLength(0);
   expect(await read()).toMatchObject({ accepted: [], sizes: 600 });
+  await closePortableLayoutControls(page);
   release();
   await expect(page.locator('[data-fixture-summary]')).toContainText('2 live wires');
   await awaitDirectWires(page, 2);
@@ -320,11 +337,13 @@ test('portable v2 preserves exact, missing and retargeted hints without matching
   const revised = { ...event, geometry: { ...event.geometry, cornerRadius: 4 } };
   await awaitDirectWires(page, 2);
   const ink = await rememberedHitPaths(page);
+  await openPortableLayoutControls(page);
   await page.getByLabel('Import layout file').setInputFiles({ name: 'revised.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({
     ...reexport, routes: [revised]
   })) });
   await page.getByRole('button', { name: 'Apply merge' }).click();
   await expect(page.getByText('Layout merge applied.', { exact: true })).toBeVisible();
+  await closePortableLayoutControls(page);
   expect(await read()).toMatchObject({ accepted: [], pending: expect.arrayContaining(kept) });
   await awaitDirectWires(page, 2);
   expect(await rememberedHitPaths(page)).toEqual(ink);
@@ -372,14 +391,214 @@ test('portable import quota failure leaves renderer, durable preferences and glo
   await expect(page.getByRole('region', { name: 'Layout merge preview' })).toContainText('The legacy wire style in this file is ignored.');
   await page.getByRole('button', { name: 'Apply merge' }).click();
   await expect(page.getByRole('region', { name: 'Layout merge preview' })).toBeHidden();
-  const status = page.locator('.view-controls').getByRole('status').filter({ hasText: 'Layout merge failed.' });
+  const status = page.locator('[data-topology-layout-backup-root]').getByRole('status');
   await expect(status).toHaveText('Layout merge failed. The previous layout remains intact.');
-  await page.locator('[data-more-tools]').click();
   await expect(page.locator('[data-more-popover]')).toBeHidden();
   await expect(status).toBeVisible();
+  await closePortableLayoutControls(page);
   await expect(page.locator('[data-direct-style][value="soft"]')).toBeChecked();
   expect(await disk()).toEqual(before);
   expect(await scene(page)).toEqual(published);
+});
+
+function portableFile(x: number) {
+  return { name: 'layout.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({
+    format: 'nodel-topology-layout', version: 2, cards: [{ key: OWNER, x, y: 150, pinned: true }],
+    sizes: [{ key: OWNER, mode: 'custom', rows: 4 }]
+  })) };
+}
+
+test('layout dialog keeps Apply open through real IndexedDB completion and publishes the imported size', async ({ page }) => {
+  (await wireFixture(page, {})).unlock();
+  await page.goto(`${origin}${TOPOLOGY}?source=local&health=off`);
+  await awaitDirectWires(page, 1);
+  const before = await cardFootprint(page, 'Owner');
+  const dialog = await openPortableLayoutControls(page);
+  await dialog.getByLabel('Import layout file').setInputFiles(portableFile(70));
+  const apply = dialog.getByRole('button', { name: 'Apply merge' });
+  await expect(apply).toBeEnabled();
+  await expect(dialog.getByRole('region', { name: 'Layout merge preview' })).toContainText('1 manual size overrides');
+  await page.screenshot({ path: test.info().outputPath('import-preview.png') });
+  const gate = await holdLayoutTransaction(page, true, false, 'sizes');
+  try {
+    await apply.click();
+    await expect.poll(gate.finished).toBe('complete');
+    await expect(dialog.getByRole('button', { name: 'Close' })).toBeDisabled();
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeVisible();
+    expect(await cardFootprint(page, 'Owner')).toEqual(before);
+  } finally { await gate.release(); }
+  await expect(dialog.getByRole('status')).toHaveText('Layout merge applied.');
+  await closePortableLayoutControls(page);
+  await expect.poll(() => cardFootprint(page, 'Owner')).toMatchObject({ x: 70, y: 150, height: 214 });
+});
+
+test('layout dialog rejects a stale preview after another tab commits', async ({ page, context }) => {
+  (await wireFixture(page, {})).unlock();
+  const writer = await context.newPage();
+  await navigate(writer);
+  await page.goto(`${origin}${TOPOLOGY}?source=local&health=off&refresh=off`);
+  await awaitDirectWires(page, 1);
+  const before = await cardFootprint(page, 'Owner');
+  const dialog = await openPortableLayoutControls(page);
+  await dialog.getByLabel('Import layout file').setInputFiles(portableFile(70));
+  const apply = dialog.getByRole('button', { name: 'Apply merge' });
+  await expect(apply).toBeEnabled();
+  expect(await writer.evaluate(async ({ path, key }) => {
+    const store = window.rememberedFixture.store(path), { revision } = await store.read();
+    return (await store.commit(revision!, { positions: new Map([[key, { x: 470, y: 90, pinned: true }]]) })).status;
+  }, { path: TOPOLOGY, key: OWNER })).toBe('committed');
+  await apply.click();
+  await expect(dialog.getByRole('status')).toHaveText(/Layout changed .* (no import was applied|Nothing was applied)/u);
+  expect(await cardFootprint(page, 'Owner')).toEqual(before);
+  expect(await writer.evaluate(async ({ path, key }) => (await window.rememberedFixture.store(path).read()).layout?.cards.get(key),
+    { path: TOPOLOGY, key: OWNER })).toEqual({ x: 470, y: 90, pinned: true });
+});
+
+test('layout dialog suspension discards a native picker and drops reads from the retired input', async ({ page }) => {
+  (await wireFixture(page, {})).unlock();
+  await page.goto(`${origin}${TOPOLOGY}?source=local&health=off&refresh=off`);
+  await awaitDirectWires(page, 1);
+  const visible = (shown: boolean) => page.evaluate(shown => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: !shown });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: shown ? 'visible' : 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, shown);
+  let dialog = await openPortableLayoutControls(page);
+  const chooser = page.waitForEvent('filechooser');
+  await dialog.getByLabel('Import layout file').click();
+  const oldPicker = await chooser;
+  await visible(false);
+  await expect(page.locator('dialog[data-topology-layout-backup-root]')).toHaveCount(0);
+  await visible(true);
+  dialog = await openPortableLayoutControls(page);
+  // Some browser versions refuse to target a detached input, others deliver
+  // a change event to the retired element. Neither can stage a current import.
+  await oldPicker.setFiles(portableFile(70)).catch(() => {});
+  await expect(dialog.getByLabel('Import layout file')).toHaveValue('');
+  await expect(dialog.getByRole('region', { name: 'Layout merge preview' })).toBeHidden();
+
+  const releaseRead = 'release-layout-test-read';
+  await page.evaluate(release => {
+    const text = File.prototype.text;
+    File.prototype.text = function () {
+      File.prototype.text = text;
+      return new Promise<string>(resolve => {
+        window.addEventListener(release, () => { void text.call(this).then(resolve); }, { once: true });
+      });
+    };
+  }, releaseRead);
+  await dialog.getByLabel('Import layout file').setInputFiles(portableFile(70));
+  await expect(dialog.getByRole('status')).toContainText('Reading layout file');
+  await visible(false);
+  await expect(page.locator('dialog[data-topology-layout-backup-root]')).toHaveCount(0);
+  await visible(true);
+  dialog = await openPortableLayoutControls(page);
+  await dialog.getByLabel('Import layout file').setInputFiles(portableFile(90));
+  await expect(dialog.getByRole('button', { name: 'Apply merge' })).toBeEnabled();
+  await page.evaluate(release => window.dispatchEvent(new Event(release)), releaseRead);
+  await dialog.getByRole('button', { name: 'Apply merge' }).click();
+  await expect(dialog.getByRole('status')).toHaveText('Layout merge applied.');
+  await closePortableLayoutControls(page);
+  await expect.poll(() => cardFootprint(page, 'Owner')).toMatchObject({ x: 90, y: 150 });
+});
+
+test('closing the layout dialog publishes each deferred refresh patch only once', async ({ page }) => {
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  let ownerRead = 0;
+  await page.route(/\/(?:REST(?:\/|$)|nodes\/)/u, async route => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/REST') return route.fulfill({ json: { nodes: { Owner: {}, 'New Peer': {} } } });
+    if (pathname === '/REST/nodeURLs') return route.fulfill({ json: [] });
+    if (pathname === '/nodes/Owner/REST/remote') {
+      const next = ++ownerRead > 1;
+      if (next) await hold;
+      return route.fulfill({ json: { actions: { [next ? 'Refreshed' : 'Original']: { node: 'New Peer', action: 'Start' } } } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  await page.goto(`${origin}${TOPOLOGY}?source=local&health=off`);
+  await awaitDirectWires(page, 1);
+  // Wrap only the publication acknowledgement: exercise the real scheduler,
+  // renderer and modal while observing if any deferred callback is duplicated.
+  await page.evaluate(async path => {
+    const { TopologyRefresh } = await import(path) as typeof Refresh;
+    const refresh = TopologyRefresh.prototype.refresh;
+    const applications = window.layoutRefreshApplications = [] as number[];
+    TopologyRefresh.prototype.refresh = function (key) {
+      TopologyRefresh.prototype.refresh = refresh;
+      type Publish = (batch: { finish?: boolean }, current: () => boolean, applied: () => void) => void;
+      const output = Reflect.get(this, 'output') as { publish: Publish };
+      const publish = output.publish;
+      output.publish = (batch, current, applied) => {
+        const id = applications.push(0) - 1;
+        publish(batch, current, () => { applications[id] = (applications[id] ?? 0) + 1; applied(); });
+      };
+      return refresh.call(this, key);
+    };
+  }, '/src/experiments/konva-canvas/topology-refresh.ts');
+  try {
+    await page.locator('[data-discovery-toggle]').click();
+    await page.locator('[data-refresh-topology]').click();
+    await expect.poll(() => ownerRead).toBe(2);
+    await openPortableLayoutControls(page);
+    release();
+    const applications = () => page.evaluate(() => window.layoutRefreshApplications);
+    const aliases = () => page.evaluate(() => {
+      const stage = (window as unknown as { Konva: { stages: NativeShape[] } }).Konva.stages[0]!;
+      return stage.find('.topology-wire').map(wire => wire.getAttr('bindingAlias'));
+    });
+    await expect.poll(applications).toContain(0);
+    expect(await aliases()).toEqual(['Original']);
+    await closePortableLayoutControls(page);
+    // The renderer can keep last-known edges; the newly accepted edge must
+    // appear only after the deferred patch is allowed to publish.
+    await expect.poll(aliases).toContain('Refreshed');
+    await expect.poll(async () => (await applications()).at(-1)).toBe(1);
+    // Closing a second dialog must not acknowledge a previously drained entry.
+    await openPortableLayoutControls(page);
+    await closePortableLayoutControls(page);
+    expect(Math.max(...await applications())).toBe(1);
+  } finally { release(); }
+});
+
+test('hosted layout dialog closes and discards an active read before a real remount', async ({ page }) => {
+  (await wireFixture(page, {})).unlock();
+  await page.route('**/topology-canvas.html?*', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, body: (await response.text()).replace(/<script type="module" src="[^"]*\/preview-entry\.ts"><\/script>/u, '') });
+  });
+  await page.goto(`${origin}${TOPOLOGY}?source=local&health=off&refresh=off`);
+  await page.evaluate(async path => {
+    const { mountTopology } = await import(path) as typeof TopologyHost;
+    window.layoutHost = mountTopology(document.querySelector('main')!);
+  }, '/src/experiments/konva-canvas/topology-host.ts');
+  await awaitDirectWires(page, 1);
+  let dialog = await openPortableLayoutControls(page);
+  await page.evaluate(() => {
+    const text = File.prototype.text;
+    File.prototype.text = function () {
+      File.prototype.text = text;
+      return new Promise(resolve => {
+        window.addEventListener('finish-hosted-read', () => { void text.call(this).then(resolve); }, { once: true });
+      });
+    };
+  });
+  await dialog.getByLabel('Import layout file').setInputFiles(portableFile(70));
+  await expect(dialog.getByRole('status')).toContainText('Reading layout file');
+  await page.evaluate(() => window.layoutHost?.dispose());
+  await expect(page.locator('dialog[data-topology-layout-backup-root]')).toHaveCount(0);
+  await page.evaluate(async path => {
+    const { mountTopology } = await import(path) as typeof TopologyHost;
+    window.layoutHost = mountTopology(document.querySelector('main')!);
+  }, '/src/experiments/konva-canvas/topology-host.ts');
+  await awaitDirectWires(page, 1);
+  dialog = await openPortableLayoutControls(page);
+  await page.evaluate(() => { window.dispatchEvent(new Event('finish-hosted-read')); });
+  await expect(dialog.getByLabel('Import layout file')).toHaveValue('');
+  await expect(dialog.getByRole('region', { name: 'Layout merge preview' })).toBeHidden();
+  await closePortableLayoutControls(page);
 });
 
 async function seedLegacyPin(page: Page, logicalKey: string, x: number, y: number) {
@@ -486,6 +705,7 @@ test('offline Arrange preserves a dormant imported hint beside its stored counte
   await awaitDirectWires(page, 1);
   const imported = { ...seeded.hint, geometry: { ...seeded.hint.geometry, cornerRadius: 4 } };
   const before = await exportPageLayout(page, 'Export layout');
+  await openPortableLayoutControls(page);
   await page.getByLabel('Import layout file').setInputFiles({ name: 'offline-update.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({
     ...before,
     cards: before.cards.map(card => card.key === NEW ? { ...card, x: 90, y: 110 } : card),
@@ -493,6 +713,7 @@ test('offline Arrange preserves a dormant imported hint beside its stored counte
   })) });
   await page.getByRole('button', { name: 'Apply merge' }).click();
   await expect(page.getByText('Layout merge applied.', { exact: true })).toBeVisible();
+  await closePortableLayoutControls(page);
   const reader = await context.newPage(); await navigate(reader);
   expect(await routeDisk(reader)).toMatchObject({ routes: [[seeded.id, seeded.route]], pending: [[seeded.fingerprint, imported]] });
   const initialPositions = (await routeDisk(reader)).positions;
@@ -591,7 +812,7 @@ for (const recovery of ['reload', 'retry', 'position-only reload'] as const) tes
   expect(backup.cards).toEqual(expect.arrayContaining([{ key: OWNER, ...movedPosition }, { key: NEW, ...peerPosition }]));
 });
 
-async function wireFixture(page: Page, options: { failInventory?: boolean; empty?: boolean; failedOwner?: boolean; mode?: 'retarget' | 'original'; holdOwner?: boolean }) {
+async function wireFixture(page: Page, options: { failInventory?: boolean; empty?: boolean; failedOwner?: boolean; mode?: 'retarget' | 'original'; holdOwner?: boolean; reportWiring?: boolean }) {
   let unlock!: () => void;
   const hold = new Promise<void>(resolve => { unlock = resolve; });
   const requests: string[] = [];
@@ -609,7 +830,10 @@ async function wireFixture(page: Page, options: { failInventory?: boolean; empty
       const original = options.mode === 'original';
       await route.fulfill({ json: original ? { actions: { Power: { node: 'Old Peer', action: 'On' } }, events: { Observe: { node: 'Old Peer', event: 'Ready' } } }
         : { actions: { Power: { node: 'New Peer', action: 'Start' } }, events: {} } });
-    } else if (pathname === '/nodes/NewPeer/REST/remote') await route.fulfill({ json: { actions: {}, events: {} } });
+    } else if (options.reportWiring && pathname === '/nodes/Owner/REST/remoteActions') {
+      await route.fulfill({ json: { Power: { name: 'Power', node: 'Old Peer', action: 'On', bindingState: 'Wired', bindingStateSeqNum: 1 } } });
+    } else if (options.reportWiring && pathname === '/nodes/Owner/REST/remoteEvents') await route.fulfill({ json: {} });
+    else if (pathname === '/nodes/NewPeer/REST/remote') await route.fulfill({ json: { actions: {}, events: {} } });
     else if (pathname === '/nodes/Stranger/REST/remote') await route.fulfill({ status: 503, json: {} });
     else await route.fulfill({ status: 404, json: {} });
   });
@@ -917,9 +1141,10 @@ test('keyboard card focus and Escape immediately update selected-only wire hit o
   expect(await listening()).toBe(0);
 });
 
-test('a traced historical wire is repainted without dashes when the same binding becomes current', async ({ page }) => {
+test('a traced historical wire promotes from long dashes to current dots and then solid Wired ink', async ({ page }) => {
   await seedTopology(page);
-  const fixture = await wireFixture(page, { mode: 'original' });
+  await page.addInitScript(() => localStorage.setItem(`nodel.topology.background:${location.pathname}`, 'off'));
+  const fixture = await wireFixture(page, { mode: 'original', reportWiring: true });
   try {
     await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on`);
     await expect(page.locator('[data-fixture-summary]')).toContainText('2 last-known wires');
@@ -929,17 +1154,46 @@ test('a traced historical wire is repainted without dashes when the same binding
       const stage = (window as unknown as { Konva: { stages: NativeShape[] } }).Konva.stages[0]!;
       const canvas = (stage.find('.trace-ink')[0] as TraceLayer).getNativeCanvasElement();
       const ctx = canvas.getContext('2d')!;
-      const setDash = ctx.setLineDash.bind(ctx), clear = ctx.clearRect.bind(ctx);
-      ctx.clearRect = (...args) => { canvas.dataset.dashed = 'false'; clear(...args); };
-      ctx.setLineDash = segments => { const dash = [...segments]; if (dash.length) canvas.dataset.dashed = 'true'; setDash(dash); };
+      const clear = ctx.clearRect.bind(ctx), stroke = ctx.stroke.bind(ctx);
+      ctx.clearRect = (...args) => { canvas.dataset.strokes = ''; clear(...args); };
+      ctx.stroke = (path?: Path2D) => {
+        canvas.dataset.strokes += `${ctx.lineCap}:${ctx.getLineDash().join(',')}:${ctx.lineDashOffset};`;
+        if (path) stroke(path);
+        else stroke();
+      };
       canvas.dataset.tracedWire = id;
     }, wire.id);
     await selectNative(page, '.topology-wire', wire.id);
     const canvas = page.locator('canvas[data-traced-wire]');
-    await expect(canvas).toHaveAttribute('data-dashed', 'true');
+    const readStrokes = async () => (await canvas.getAttribute('data-strokes'))?.split(';').filter(Boolean) ?? [];
+    const expectPattern = async (cap: string) => {
+      await expect.poll(readStrokes).toEqual([expect.stringMatching(`^${cap}:`), expect.stringMatching(`^${cap}:`)]);
+      const strokes = await readStrokes();
+      expect(strokes[1]).toBe(strokes[0]); // Halo and core share pattern and phase.
+      return strokes[0]!.split(':')[1]!.split(',').map(Number);
+    };
+    const historicalDash = await expectPattern('butt');
+    expect(historicalDash).toHaveLength(2);
+    expect(await hasTraceInk(page)).toBe(true);
+    const positions = (state: Awaited<ReturnType<typeof scene>>) => state.cards.map(({ id, x, y }) => ({ id, x, y }));
+    const savedPositions = positions(await scene(page));
     fixture.unlock();
     await expect.poll(async () => (await scene(page)).wires.find(({ id }) => id === wire.id)?.historical).toBe(false);
-    await expect(canvas).toHaveAttribute('data-dashed', 'false');
+    const dots = await expectPattern('round');
+    expect(dots).toHaveLength(2);
+    expect(dots[0]).toBeLessThan(historicalDash[0]!);
+    expect(dots[0]).toBeLessThan(dots[1]!);
+    expect(await hasTraceInk(page)).toBe(true);
+    expect(fixture.requests).not.toContain('GET /nodes/Owner/REST/remoteActions');
+    const current = await scene(page);
+    expect(positions(current)).toEqual(expect.arrayContaining(savedPositions));
+    await page.getByRole('button', { name: 'Recheck binding', exact: true }).click();
+    await expect(page.locator('.canvas-binding-wiring-status')).toContainText('Wired');
+    await expect.poll(readStrokes).toEqual(expect.arrayContaining(['round::0']));
+    expect((await readStrokes()).every(stroke => stroke.split(':')[1] === '')).toBe(true);
+    expect(await hasTraceInk(page)).toBe(true);
+    expect(await scene(page)).toEqual(current);
+    expect(fixture.requests).toContain('GET /nodes/Owner/REST/remoteActions');
   } finally { fixture.unlock(); }
 });
 
@@ -1842,7 +2096,9 @@ test('physical group drop saves one journal and IDB transaction and updates affe
   expect(await writes()).toEqual(settled);
   await page.evaluate(() => document.querySelector<HTMLButtonElement>('[data-topology-arrange]')!.click());
   await expect(page.locator('[data-topology-arrange-dialog]')).toBeHidden();
-  await openMoreTools(page);
+  // Preserve pointer capture: a second trusted mouse click ends the drag.
+  await page.locator('[data-more-tools]').evaluate((button: HTMLButtonElement) => button.click());
+  await expect(page.locator('[data-more-popover]')).toBeVisible();
   await page.evaluate(() => [...document.querySelectorAll('button')].find(button => button.textContent === 'Clear device map')?.click());
   await expect(page.locator('[data-remembered-confirmation]')).toBeHidden();
   // The trusted release goes farther than the last pointermove. It must not
@@ -2674,9 +2930,11 @@ for (const mutation of ['arrange', 'import', 'clear', 'forget'] as const) {
         const codec = await import(modulePath) as typeof PortableCodec;
         return codec.encodePortableLayout({ cards: new Map([[card.key, { x: card.x + 5, y: card.y, pinned: true }]]) }, path);
       }, { path: TOPOLOGY, card: exported.cards.find(card => card.key === 'simple:alpha')! });
+      await openPortableLayoutControls(page);
       await page.getByLabel('Import layout file').setInputFiles({ name: 'undo.json', mimeType: 'application/json', buffer: Buffer.from(full) });
       await page.getByRole('button', { name: 'Apply merge' }).click();
       await expect(page.getByRole('status').filter({ hasText: 'Layout merge applied' })).toBeVisible();
+      await closePortableLayoutControls(page);
     } else if (mutation === 'clear') {
       await openMoreTools(page);
       await page.getByRole('button', { name: 'Clear device map' }).click();
@@ -3064,12 +3322,12 @@ interface DownloadedLayout {
 const savedDevice = 'Export saved device layout';
 const currentView = 'Export current view only';
 async function exportPageLayout(page: Page, name = savedDevice): Promise<DownloadedLayout> {
-  const button = page.getByRole('button', { name, exact: true });
-  if (!(await button.isVisible())) await openPortableLayoutControls(page);
+  const dialog = await openPortableLayoutControls(page);
   const downloaded = page.waitForEvent('download');
-  await button.click();
+  await dialog.getByRole('button', { name, exact: true }).click();
   const result = await downloaded;
   expect(result.suggestedFilename()).toBe('topology-layout.json');
+  await closePortableLayoutControls(page);
   return JSON.parse(await readFile(await result.path(), 'utf8')) as DownloadedLayout;
 }
 
@@ -3240,7 +3498,6 @@ test('resize onto an overflow rail and Undo preserve dormant route data through 
   const initialInk = await rememberedHitPaths(page);
   const before = await exportPageLayout(page, 'Export layout');
   expect(before.routes).toHaveLength(1);
-  await openPortableLayoutControls(page);
   const owner = await physicalCardPoint(page, 'Owner');
   await page.mouse.click(owner.x, owner.y);
   const panel = bindingList(page, 'Owner');
@@ -3324,6 +3581,8 @@ test('mounted Custom refits around imported blocker and Undo reverses dependent 
     format: 'nodel-topology-layout', version: 2, cards: [{ key: blocker, x: 0, y: 242, pinned: true }]
   })) });
   await page.getByRole('button', { name: 'Apply merge' }).click();
+  await expect(page.locator('.portable-layout-status')).toHaveText('Layout merge applied.');
+  await closePortableLayoutControls(page);
   await expect.poll(() => cardFootprint(page, 'Owner')).toMatchObject({ x: 0, y: 0, height: 214 });
   const p = await physicalCardPoint(page, 'New Peer');
   await page.mouse.move(p.x, p.y); await page.mouse.down(); await page.mouse.move(p.x + 330, p.y, { steps: 6 }); await page.mouse.up();
@@ -3475,6 +3734,7 @@ test('custom size v2 roundtrip into a fresh profile before discovery: pin, block
       await recipient.getByRole('button', { name: 'Apply merge' }).click();
       await expect(recipient.getByText('Layout merge applied.', { exact: true })).toBeVisible();
       expect((await scene(recipient)).cards).toHaveLength(0);
+      await closePortableLayoutControls(recipient);
       unlock();
       await awaitDirectWires(recipient, 1);
       await expect.poll(() => cardFootprint(recipient, 'Owner')).toMatchObject({ x: 0, y: 0, height: 214, right: 1 });
@@ -3514,7 +3774,7 @@ test('rollback exports durable positions offline on demand without reading obser
     cards: [{ key: NEW, x: 760, y: 78, pinned: true }, { key: OLD, x: 395, y: 78, pinned: true }, { key: OWNER, x: 30, y: 78, pinned: true }],
     camera: { cx: 490, cy: 280, scale: 0.85 } });
   expect(await page.evaluate(() => window.rollbackIdbAudit)).toEqual(['open:existing', 'tx:readonly', 'section:layout', 'section:routes', 'section:pendingRoutes',
-    'section:sizes', 'section:representations', 'section:pendingRepresentations']);
+    'section:sizes', 'section:representations', 'section:pendingRepresentations', 'section:areas']);
   expect((await scene(page)).cards).toHaveLength(0);
   expect([...failed.requests].sort()).toEqual(['GET /REST', 'POST /REST/nodeURLs']);
   await navigate(page);
@@ -3649,7 +3909,7 @@ test('rollback offers v1 separately when an existing database has no layout in t
   await expect(page.getByText(/No saved device layout for this page/)).toBeVisible();
   expect(await exportPageLayout(page, currentView)).toMatchObject({ cards: [{ key: 'simple:thispage', x: 825, y: 900, pinned: true }] });
   expect(await page.evaluate(() => window.rollbackIdbAudit)).toEqual(['open:existing', 'tx:readonly', 'section:layout', 'section:routes', 'section:pendingRoutes',
-    'section:sizes', 'section:representations', 'section:pendingRepresentations']);
+    'section:sizes', 'section:representations', 'section:pendingRepresentations', 'section:areas']);
   await navigate(page);
   expect(await page.evaluate(async (path) => (await window.rememberedFixture.store(path).read()).revision, TOPOLOGY)).toBe(0);
 });
@@ -3841,12 +4101,8 @@ for (const recovery of ['Retry', 'Apply without saving']) test(`P5 large Arrange
     expect(newDisk.camera).toEqual(oldDisk.camera);
   } else {
     expect(newDisk).toEqual(oldDisk);
-    await openPortableLayoutControls(page);
-    const download = page.waitForEvent('download');
-    await page.getByRole('button', { name: 'Export layout', exact: true }).click();
-    const exported = JSON.parse(await readFile((await (await download).path())!, 'utf8')) as { cards: unknown[] };
+    const exported = await exportPageLayout(page, 'Export layout');
     expect(exported.cards).toHaveLength(count);
-    await openPortableLayoutControls(page);
   }
   if (saved) await page.evaluate(() => {
     const put = IDBObjectStore.prototype.put;
@@ -3970,7 +4226,11 @@ test('P6 preview policy, Escape, keyboard Undo and a newer move share one slot',
   await expect(dialog).toBeHidden();
   await expect(arrange).toBeFocused();
   expect(await scene(page)).toEqual(before);
-  await expect(page.getByLabel('Choose Arrange policy')).toHaveValue('automatic');
+  // Policy now lives inside the review, not in a separate toolbar picker.
+  await arrange.click();
+  await expect(dialog.getByLabel('Layout policy')).toHaveValue('automatic');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
   const originalOwner = await physicalCardPoint(page, 'Owner');
   await page.mouse.move(originalOwner.x, originalOwner.y); await page.mouse.down();
   await page.mouse.move(originalOwner.x + 20, originalOwner.y + 10, { steps: 4 }); await page.mouse.up();

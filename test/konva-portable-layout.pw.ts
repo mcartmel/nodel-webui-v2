@@ -1,10 +1,13 @@
 import { createServer as createHttpServer, type Server } from 'node:http';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { expect, test, type Download, type Page } from '@playwright/test';
 import { createServer, type ViteDevServer } from 'vite';
 import type * as BackupBinding from '../src/experiments/konva-canvas/layout-backup-binding';
+import type { LayoutArea } from '../src/experiments/konva-canvas/layout-area';
 import type { RememberedLayout } from '../src/experiments/konva-canvas/remembered-map-model';
-import type { PortableLayoutControls } from '../src/experiments/konva-canvas/portable-layout-controls';
+import type * as CanvasToolbar from '../src/experiments/konva-canvas/canvas-toolbar';
 
 interface PortableLayoutHarness {
   mergeCalls?: { revision: number; size: number };
@@ -13,7 +16,10 @@ interface PortableLayoutHarness {
   failExport: boolean;
   delayNextExport: boolean;
   resolveExport?: (layout: RememberedLayout) => void;
-  controls?: PortableLayoutControls;
+  delayApply?: boolean;
+  finishApply?: () => void;
+  finishFile?: () => void;
+  bind?: () => void;
   unbind?: () => void;
 }
 
@@ -27,14 +33,17 @@ declare global {
 let vite: ViteDevServer;
 let http: Server;
 let origin: string;
+let cacheDir: string;
 
 test.beforeAll(async () => {
+  cacheDir = await mkdtemp(join(tmpdir(), 'konva-portable-layout-vite-'));
   vite = await createServer({
     configFile: 'vite.konva.config.ts',
     mode: 'konva-preview-test',
+    cacheDir,
     logLevel: 'error',
     server: { middlewareMode: true, hmr: false },
-    optimizeDeps: { noDiscovery: true, include: ['konva'] }
+    optimizeDeps: { entries: ['topology-canvas.html'] }
   });
   http = createHttpServer(vite.middlewares);
   await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', resolve));
@@ -44,23 +53,26 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-  await Promise.all([vite.close(), new Promise<void>((resolve) => http.close(() => resolve()))]);
+  try { await Promise.all([vite?.close(), http && new Promise<void>((resolve) => http.close(() => resolve()))]); }
+  finally { if (cacheDir) await rm(cacheDir, { recursive: true, force: true }); }
 });
 
-async function installFixture(page: Page): Promise<void> {
+async function installFixture(page: Page, areas: LayoutArea[] = []): Promise<void> {
   await page.route('**/topology-canvas.html*', (route) => route.fulfill({
     status: 200,
     contentType: 'text/html',
-    body: '<!doctype html><html><body><main><div class="view-controls"><button type="button" data-more-tools aria-expanded="false">More</button><section data-more-popover hidden><section data-device-map hidden><div data-backup-slot></div><div data-clear-slot></div></section></section></div></main></body></html>'
+    body: `<!doctype html><html lang="en" data-theme="light"><head>
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <link rel="stylesheet" href="/src/styles.css">
+      <link rel="stylesheet" href="/src/experiments/konva-canvas/style.css">
+      </head><body><main class="experiment-shell"><div class="experiment-header"><div class="view-controls">
+      <button type="button" data-more-tools aria-expanded="false">More</button>
+      <section class="view-popover" data-more-popover hidden><div data-layout-actions>
+      <button type="button" class="nodel-menu-item" data-layout-files aria-haspopup="dialog" hidden>Import / export layout…</button>
+      </div><section data-device-map hidden><div data-clear-slot></div></section></section></div></div></main></body></html>`
   }));
   await page.goto(`${origin}/topology-canvas.html?source=synthetic`);
   await page.evaluate(() => {
-    const more = document.querySelector<HTMLButtonElement>('[data-more-tools]')!;
-    const popover = document.querySelector<HTMLElement>('[data-more-popover]')!;
-    more.addEventListener('click', () => {
-      popover.hidden = !popover.hidden;
-      more.setAttribute('aria-expanded', String(!popover.hidden));
-    });
     const nativeFetch = window.fetch.bind(window);
     window.portableDiscoveryCalls = 0;
     window.fetch = (...args: Parameters<typeof window.fetch>) => {
@@ -80,17 +92,22 @@ async function installFixture(page: Page): Promise<void> {
       delayNextExport: false
     };
   });
-  await page.evaluate(async (modulePath) => {
+  await page.evaluate(async ({ modulePath, areas }) => {
     const { bindLayoutBackup } = await import(modulePath) as typeof BackupBinding;
+    const toolbarPath = '/src/experiments/konva-canvas/canvas-toolbar.ts';
+    const { bindCanvasToolbar } = await import(toolbarPath) as typeof CanvasToolbar;
+    const root = document.querySelector('main')!;
+    bindCanvasToolbar(root);
     const recovered: RememberedLayout = { cards: new Map([['simple:recovered', { x: 31, y: 42, pinned: true }]]) };
     const host = {
       sourcePage: '/topology-canvas.html',
       snapshot: () => ({ revision: 4, durable: true, layout: { cards: new Map([
         ['simple:alpha', { x: 5, y: 6, pinned: false }],
         ['simple:unrelated', { x: 20, y: 30, pinned: true }]
-      ]) } }),
+      ]), ...(areas.length ? { areas: new Map(areas.map(area => [area.id, area])) } : {}) } }),
       apply: async (revision: number, imported: RememberedLayout) => {
         window.portableLayoutHarness.mergeCalls = { revision, size: imported.cards.size };
+        if (window.portableLayoutHarness.delayApply) await new Promise<void>(resolve => { window.portableLayoutHarness.finishApply = resolve; });
         if (imported.camera) window.portableLayoutHarness.cameraApplied = imported.camera.scale;
         return { status: 'committed' as const, revision: revision + 1 };
       },
@@ -104,24 +121,31 @@ async function installFixture(page: Page): Promise<void> {
         return recovered;
       }
     };
-    window.portableLayoutHarness.unbind = bindLayoutBackup(host);
-  }, '/src/experiments/konva-canvas/layout-backup-binding.ts');
+    const state = window.portableLayoutHarness;
+    state.bind = () => { state.unbind = bindLayoutBackup(host, root); };
+    state.bind();
+  }, { modulePath: '/src/experiments/konva-canvas/layout-backup-binding.ts', areas });
 }
 
 async function readDownload(download: Download): Promise<Record<string, unknown>> {
   return JSON.parse(await readFile(await download.path(), 'utf8')) as Record<string, unknown>;
 }
 
-async function openMoreTools(page: Page) {
-  const more = page.locator('[data-more-tools]');
-  if (await more.getAttribute('aria-expanded') !== 'true') await more.click();
-  await expect(page.locator('[data-more-popover]')).toBeVisible();
+async function openLayoutFiles(page: Page) {
+  await page.locator('[data-more-tools]').click();
+  const action = page.locator('[data-layout-files]');
+  await expect(action.locator('svg')).toHaveAttribute('aria-hidden', 'true');
+  await action.click();
+  await expect(page.locator('[data-more-popover]')).toBeHidden();
+  const dialog = page.getByRole('dialog', { name: 'Import / export layout' });
+  await expect(dialog.getByRole('heading')).toBeFocused();
+  return dialog;
 }
 
 test('portable backup binding has accessible preview, hidden styling, safe merge, and explicit fallback export', async ({ page }) => {
   await installFixture(page);
   const root = page.locator('[data-topology-layout-backup-root]');
-  await openMoreTools(page);
+  await openLayoutFiles(page);
   await expect(root.locator('.portable-layout-controls')).toHaveAttribute('aria-label', 'Portable layout backup');
 
   const exportButton = page.getByRole('button', { name: 'Export saved device layout', exact: true });
@@ -172,34 +196,58 @@ test('portable backup binding has accessible preview, hidden styling, safe merge
   await expect(root).toHaveCount(0);
 });
 
-test('Cancel during delayed export-before-apply suppresses stale download but permits a fresh export', async ({ page }) => {
+test('delayed export-before-apply blocks Apply, downloads unless cancelled, and allows a fresh export', async ({ page }) => {
   await installFixture(page);
-  await openMoreTools(page);
+  await openLayoutFiles(page);
   const fileInput = page.getByLabel('Import layout file');
   const payload = await page.evaluate(() => window.portableLayoutHarness.payload);
-  await fileInput.setInputFiles({ name: 'layout.json', mimeType: 'application/json', buffer: Buffer.from(payload) });
-  await expect(page.getByRole('button', { name: 'Apply merge' })).toBeEnabled();
-
-  await page.evaluate(() => { window.portableLayoutHarness.delayNextExport = true; });
-  const beforeApply = page.locator('.portable-layout-controls button').filter({ hasText: 'Export saved device layout before applying' });
-  await beforeApply.click();
-  await expect(beforeApply).toBeDisabled();
+  const file = { name: 'layout.json', mimeType: 'application/json', buffer: Buffer.from(payload) };
+  const apply = page.getByRole('button', { name: 'Apply merge' });
+  const cancel = page.getByRole('button', { name: 'Cancel import' });
+  const beforeApply = page.getByRole('button', { name: 'Export saved device layout before applying', exact: true });
   const exportButton = page.getByRole('button', { name: 'Export saved device layout', exact: true });
-  await expect(exportButton).toBeDisabled();
-  await page.getByRole('button', { name: 'Cancel import' }).click();
+  const startDelayedExport = async () => {
+    await fileInput.setInputFiles(file);
+    await expect(apply).toBeEnabled();
+    await page.evaluate(() => { window.portableLayoutHarness.delayNextExport = true; });
+    await beforeApply.click();
+    await expect(beforeApply).toBeDisabled();
+    await expect(exportButton).toBeDisabled();
+    await expect(apply).toBeDisabled();
+    await expect(cancel).toBeEnabled();
+  };
+  const releaseDelayedExport = (key: string) => page.evaluate(key => {
+    const state = window.portableLayoutHarness;
+    const resolve = state.resolveExport;
+    if (!resolve) throw new Error('No delayed export to release');
+    delete state.resolveExport;
+    resolve({ cards: new Map([[key, { x: 99, y: 99, pinned: true }]]) });
+  }, key);
+
+  await startDelayedExport();
+  await apply.evaluate((button: HTMLButtonElement) => {
+    // Exercise the handler guard independently of the native disabled state.
+    button.disabled = false;
+    button.click();
+    button.disabled = true;
+  });
+  expect(await page.evaluate(() => window.portableLayoutHarness.mergeCalls)).toBeUndefined();
+  const requestedDownload = page.waitForEvent('download');
+  await releaseDelayedExport('simple:requested');
+  expect((await readDownload(await requestedDownload)).cards).toEqual([{ key: 'simple:requested', x: 99, y: 99, pinned: true }]);
+  await expect(apply).toBeEnabled();
+  await apply.click();
+  await expect(page.getByRole('status')).toHaveText('Layout merge applied.');
+
+  await startDelayedExport();
+  await cancel.click();
   await expect(exportButton).toBeEnabled();
-  await expect(beforeApply).toBeEnabled();
+  await expect(page.getByRole('region', { name: 'Layout merge preview' })).toBeHidden();
 
   let staleDownloads = 0;
   const countDownload = () => { staleDownloads += 1; };
   page.on('download', countDownload);
-  const delayedResolved = await page.evaluate(() => {
-    const resolve = window.portableLayoutHarness.resolveExport;
-    if (!resolve) return false;
-    resolve({ cards: new Map([['simple:stale', { x: 99, y: 99, pinned: true }]]) });
-    return true;
-  });
-  expect(delayedResolved).toBe(true);
+  await releaseDelayedExport('simple:stale');
   await expect(page.getByRole('status')).toContainText('Import cancelled');
   await page.waitForTimeout(50);
   expect(staleDownloads).toBe(0);
@@ -223,7 +271,7 @@ test('large v2 file preview remains cancellable on 4× throttled Chromium', asyn
   const routes = Array.from({ length: 10_000 }, (_, i) => ({ fingerprint: `sha256:${i.toString(16).padStart(64, '0')}`,
     ownerKey: cards[i % cards.length]!.key, targetKey: cards[(i + 1) % cards.length]!.key, geometry }));
   const buffer = Buffer.from(JSON.stringify({ format: 'nodel-topology-layout', version: 2, cards, routes }));
-  await openMoreTools(page);
+  await openLayoutFiles(page);
   const start = performance.now();
   await page.getByLabel('Import layout file').setInputFiles({ name: 'large-layout.json', mimeType: 'application/json', buffer });
   const preview = page.getByRole('region', { name: 'Layout merge preview' });
@@ -234,3 +282,121 @@ test('large v2 file preview remains cancellable on 4× throttled Chromium', asyn
   expect(await page.evaluate(() => window.portableLayoutHarness.mergeCalls)).toBeUndefined();
   test.info().annotations.push({ type: '4× CPU', description: `${buffer.byteLength} bytes; ${elapsed} ms file selection to merge preview` });
 });
+
+test('Escape and Close cannot interrupt Apply; status stays inside until dismissal', async ({ page }) => {
+  await installFixture(page);
+  await page.evaluate(() => { window.portableLayoutHarness.delayApply = true; });
+  const dialog = await openLayoutFiles(page);
+  const raw = await page.evaluate(() => window.portableLayoutHarness.payload);
+  await dialog.getByLabel('Import layout file').setInputFiles({ name: 'layout.json', mimeType: 'application/json', buffer: Buffer.from(raw) });
+  await dialog.getByRole('button', { name: 'Apply merge' }).click();
+  const status = dialog.getByRole('status');
+  const close = dialog.getByRole('button', { name: 'Close' });
+  await expect(status).toBeFocused();
+  await expect(status).toHaveText('Applying layout merge…');
+  await expect(close).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Cancel import' })).toBeDisabled();
+  await page.evaluate(() => window.portableLayoutHarness.finishApply?.());
+  await expect(status).toHaveText('Layout merge applied.');
+  await close.click();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator('[data-more-tools]')).toBeFocused();
+});
+
+test('closing during a file read and remounting discards the old input and late result', async ({ page }) => {
+  await installFixture(page);
+  const dialog = await openLayoutFiles(page);
+  const file = dialog.getByLabel('Import layout file');
+  const preview = dialog.getByRole('region', { name: 'Layout merge preview' });
+  const raw = await page.evaluate(() => {
+    const text = File.prototype.text;
+    File.prototype.text = function () {
+      File.prototype.text = text;
+      return new Promise(resolve => { window.portableLayoutHarness.finishFile = () => { void text.call(this).then(resolve); }; });
+    };
+    return window.portableLayoutHarness.payload;
+  });
+  const payload = { name: 'layout.json', mimeType: 'application/json', buffer: Buffer.from(raw) };
+  await file.setInputFiles(payload);
+  await expect(preview).toContainText('Reading selected');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(page.locator('[data-more-tools]')).toBeFocused();
+  await page.evaluate(() => { window.portableLayoutHarness.unbind?.(); window.portableLayoutHarness.bind?.(); });
+  await openLayoutFiles(page);
+  await page.evaluate(() => window.portableLayoutHarness.finishFile?.());
+  await expect(preview).toBeHidden();
+  await expect(file).toHaveValue('');
+  await expect(dialog.getByRole('status')).toHaveText('');
+  await file.setInputFiles(payload);
+  await expect(preview).toContainText('unmatched placement');
+  await dialog.getByRole('button', { name: 'Close' }).click();
+  await openLayoutFiles(page);
+  await expect(preview).toBeHidden();
+  await expect(file).toHaveValue('');
+  expect(await page.evaluate(() => window.portableLayoutHarness.mergeCalls)).toBeUndefined();
+});
+
+for (const viewport of [{ width: 320, height: 480 }, { width: 390, height: 640 }]) {
+  test.describe(`layout files on ${viewport.width}×${viewport.height} touch`, () => {
+    test.use({ viewport, isMobile: true, hasTouch: true });
+
+    test('expanded help does not push file feedback or Close below the fold', async ({ page }) => {
+      const areas: LayoutArea[] = Array.from({ length: 16 }, (_, i) => ({
+        id: `fixture-area-${i}`, label: `Existing area ${i}`, colour: 'teal', x: i * 200, y: 0, width: 160, height: 80
+      }));
+      await installFixture(page, areas);
+      const dialog = await openLayoutFiles(page);
+      const about = dialog.getByRole('button', { name: 'About backup contents' });
+      await about.tap();
+      await expect(about).toHaveAttribute('aria-expanded', 'true');
+      const file = dialog.getByLabel('Import layout file');
+      const status = dialog.getByRole('status');
+      const close = dialog.getByRole('button', { name: 'Close', exact: true });
+      const expectFooterVisible = async () => {
+        await expect(status).toBeInViewport({ ratio: 1 });
+        await expect(close).toBeInViewport({ ratio: 1 });
+      };
+      const chooseFile = async (raw: string) => {
+        const chooser = page.waitForEvent('filechooser');
+        await file.tap();
+        await (await chooser).setFiles({ name: 'layout.json', mimeType: 'application/json', buffer: Buffer.from(raw) });
+      };
+      await chooseFile('{');
+      await expect(status).toHaveText(/Import rejected: malformed/u);
+      await expect(file).toBeFocused();
+      await expect(file).toBeInViewport({ ratio: 1 });
+      await expectFooterVisible();
+
+      const raw = await page.evaluate(() => window.portableLayoutHarness.payload);
+      // Enough area conflicts to exercise a long preview, not only a long help paragraph.
+      await chooseFile(JSON.stringify({ ...JSON.parse(raw) as object, version: 3,
+        areas: areas.map(area => ({ ...area, label: `Updated ${area.label}` })) }));
+      const preview = dialog.getByRole('region', { name: 'Layout merge preview' });
+      const summary = preview.getByText(/^Version 3 backup:/u);
+      await expect(status).toHaveText('Review the merge preview. Nothing has changed yet.');
+      await expect(summary).toBeFocused();
+      await expect(summary).toBeInViewport({ ratio: 1 });
+      await expect(about).toHaveAttribute('aria-expanded', 'true');
+      await expectFooterVisible();
+
+      const scrollers = await dialog.evaluate(root => [root, ...root.querySelectorAll('*')].filter(element =>
+        /^(auto|scroll)$/u.test(getComputedStyle(element).overflowY) && element.scrollHeight > element.clientHeight).length);
+      expect(scrollers).toBe(1);
+      await expect(preview.getByRole('list', { name: 'Area conflicts' }).getByRole('listitem')).toHaveCount(16);
+      for (const button of [preview.getByRole('button', { name: /before applying$/u }), preview.getByRole('button', { name: 'Apply merge' }),
+        preview.getByRole('button', { name: 'Cancel import' }), about, close]) {
+        await page.keyboard.press('Tab');
+        await expect(button).toBeFocused();
+        await expect(button).toBeInViewport({ ratio: 1 });
+        await expectFooterVisible();
+      }
+      await page.keyboard.press('Enter');
+      await expect(dialog).toBeHidden();
+      await expect(page.locator('[data-more-tools]')).toBeFocused();
+      expect(await page.evaluate(() => window.portableDiscoveryCalls)).toBe(0);
+    });
+  });
+}

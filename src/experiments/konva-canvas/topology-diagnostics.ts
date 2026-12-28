@@ -1,5 +1,7 @@
 import type { LocalBindingKind } from './local-graph';
 import type { AddressDecision } from './binding-address-comparison';
+import type { BindingHealthState } from './binding-health';
+import { presencePresentation } from './topology-presentation';
 
 /** Display-only, session-local evidence. Never use these strings as request or link authority. */
 export interface AddressDiagnostics {
@@ -17,7 +19,7 @@ export interface AddressDiagnostics {
 
 export type PresenceAlert = 'missing' | 'lost' | 'unresolved';
 export const presenceLabels: Readonly<Record<PresenceAlert, string>> = {
-  missing: 'Not seen on last check', lost: 'No longer discovered', unresolved: 'Not discovered'
+  missing: presencePresentation('missing').label, lost: presencePresentation('lost').label, unresolved: presencePresentation('unresolved').label
 };
 export interface WiringSample {
   kind: LocalBindingKind;
@@ -25,6 +27,7 @@ export interface WiringSample {
   targetKey: string;
   endpoint: string;
   state: string;
+  status: BindingHealthState;
   reason: string;
   fault: boolean;
   checkedAt: number;

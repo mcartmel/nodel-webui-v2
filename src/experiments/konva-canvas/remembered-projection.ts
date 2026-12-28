@@ -13,6 +13,7 @@ import type { RememberedAssignment, RememberedCard } from './remembered-map-mode
 import type { RememberedViewState } from './remembered-view-state';
 import type { RemoteDiscovery, RemoteEnrichmentBatch, RemoteEnrichmentResult } from './remote-enrichment';
 import type { SessionCardPosition } from './session-layout';
+import { inspectionPresentation } from './topology-presentation';
 
 export const graphIdForKey = (key: string) => ownerFromName('', key).id;
 export const rememberedCardId = (key: string) => localCardId(graphIdForKey(key));
@@ -65,7 +66,7 @@ function markLastKnown(graph: LocalGraph, node: LocalGraphNode, at: number, hist
   delete node.inspectionState;
   delete node.lookupState;
   delete node.hostEvidence;
-  delete node.displayFailure;
+  delete node.inspectionKey;
   for (const id of localGraphOwnerIndex(graph).connections.get(node.id) ?? []) {
     const wire = graph.connections.get(id)!;
     if (wire.historical) continue;
@@ -646,7 +647,8 @@ export class RememberedProjection {
       if (!live) {
         card.lastSeenAt = Math.max(display.card.lastSeenAt, historicalAt ?? 0);
         card.footprint = createCardFootprint(ports, true, height, this.state.footprintPreference(key));
-        card.displayStatus = card.displayQualifier = 'Unconfirmed / last seen';
+        card.inspectionKey = 'saved-unconfirmed';
+        card.displayStatus = card.displayQualifier = inspectionPresentation(card.inspectionKey).label;
         card.hostDescription = 'Saved map; current host and bindings are unconfirmed.';
         card.tooltip = `Unconfirmed. Last seen ${new Date(Math.min(8.64e15, card.lastSeenAt)).toISOString()}.`;
       }

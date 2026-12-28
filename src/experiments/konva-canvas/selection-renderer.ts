@@ -73,7 +73,7 @@ export function renderSelectionToolbar(elements: SelectionToolbarElements, snaps
   if (elements.pan.getAttribute('aria-pressed') !== pan) elements.pan.setAttribute('aria-pressed', pan);
   if (elements.select.getAttribute('aria-pressed') !== select) elements.select.setAttribute('aria-pressed', select);
   const hint = snapshot.tool === 'select'
-    ? 'Drag to box-select. Shift adds or toggles. Space + drag pans.'
+    ? 'Drag to box-select. Shift adds or toggles. To pan, hold Space and start dragging on empty canvas.'
     : 'Pan: drag the canvas to pan or a card to move the selection.';
   if (elements.hint.textContent !== hint) elements.hint.textContent = hint;
   const status = selectionStatus(snapshot);
@@ -126,6 +126,7 @@ export function renderRemovalReview(container: HTMLElement, names: readonly stri
   const doc = container.ownerDocument;
   container.replaceChildren();
   container.className = 'remembered-removal-review grid gap-3 text-sm text-nodel-fg';
+
   const heading = doc.createElement('h2');
   heading.className = 'm-0 text-lg font-semibold leading-tight';
   heading.textContent = title;

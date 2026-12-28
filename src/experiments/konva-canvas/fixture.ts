@@ -1,5 +1,6 @@
 import type { CardFootprint, OverflowDirection, PortAttachment, TakeoffRole } from './card-footprint';
 import type { RememberedAssignment } from './remembered-map-model';
+import type { InspectionKey } from './topology-presentation';
 
 export type PortSide = 'left' | 'right';
 export type PortDirection = 'in' | 'out';
@@ -27,6 +28,8 @@ export interface FixtureNode {
   status?: 'online' | 'standby';
   /** Real-data presentation; intentionally separate from synthetic health. */
   displayStatus?: string;
+  /** Typed lookup into the shared presentation table; never persisted. */
+  inspectionKey?: InspectionKey;
   /** Compact real-card subtitle; no clean-state counts or redundant locality text. */
   displayQualifier?: string;
   statusKind?: 'local' | 'partial' | 'referenced';

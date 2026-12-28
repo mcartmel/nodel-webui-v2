@@ -3,13 +3,15 @@ import type { RemoteEnrichmentBatch, RemoteEnrichmentResult, RemoteInventoryProg
 import { glyph, iconButton } from './canvas-controls';
 import type { RememberedHistoryWarning } from './remembered-map-model';
 import { presenceLabels, type OwnerDiagnostics, type TopologyDiagnostics, type WiringSample } from './topology-diagnostics';
+import { addressReasonLabel, addressStateLabel, bindingRuntimeFault, discoveryOutcomeLabels } from './topology-presentation';
 import { localGraphNodeId } from './local-graph';
+import type { SceneCounts } from './scene-counts';
 import './discovery-panel.css';
 
 const pageSize = 12;
 
 type Counts = {
-  total: number;
+  admitted: number;
   local: number;
   read: number;
   partial: number;
@@ -22,21 +24,35 @@ type Counts = {
 };
 
 type AffectedResult = { readonly key: string; readonly name: string; readonly reason: string };
-const emptyCounts = (): Counts => ({ total: 0, local: 0, read: 0, partial: 0, unreachable: 0, noRoute: 0, invalid: 0, unresolved: 0, lookupFailed: 0, pending: 0 });
+const emptyCounts = (): Counts => ({ admitted: 0, local: 0, read: 0, partial: 0, unreachable: 0, noRoute: 0, invalid: 0, unresolved: 0, lookupFailed: 0, pending: 0 });
 const formatter = new Intl.NumberFormat();
 const number = (value: number) => formatter.format(value);
+function resultCategory(result: RemoteEnrichmentResult<LocalGraph>): keyof Pick<Counts, 'read' | 'partial' | 'unreachable' | 'noRoute' | 'invalid' | 'unresolved' | 'lookupFailed' | 'pending'> {
+  if (result.outcome === 'read') return 'read';
+  if (result.outcome === 'partial') return 'partial';
+  if (result.outcome === 'cutoff') return 'pending';
+  if (result.outcome !== 'unsuccessful') return 'unresolved';
+  switch (result.reason) {
+    case 'timeout': case 'transport': return 'unreachable';
+    case 'no-route': return 'noRoute';
+    case 'policy-blocked': return 'unresolved';
+    case 'invalid-data': case 'prepare-failed': case 'lookup-invalid-data': case 'lookup-limited': return 'invalid';
+    case 'lookup-timeout': case 'lookup-transport': case 'lookup-interrupted': return 'lookupFailed';
+    default: return 'unresolved';
+  }
+}
 function resultSummary(result: RemoteEnrichmentResult<LocalGraph>): AffectedResult | undefined {
   if (result.outcome === 'read') return undefined;
   let reason: string;
-  if (result.outcome === 'partial') reason = 'Some bindings could not be read';
-  else if (result.outcome === 'cutoff') reason = 'Inspection stopped at the discovery limit';
+  if (result.outcome === 'partial') reason = discoveryOutcomeLabels.partial;
+  else if (result.outcome === 'cutoff') reason = discoveryOutcomeLabels.cutoff;
   else if (result.outcome === 'unsuccessful') switch (result.reason) {
-    case 'timeout': case 'transport': reason = 'Unreachable during this scan'; break;
-    case 'no-route': reason = 'No advertised route'; break;
-    case 'policy-blocked': reason = 'Remote route blocked by safety policy'; break;
-    case 'invalid-data': case 'prepare-failed': case 'lookup-invalid-data': case 'lookup-limited': reason = 'Remote data was invalid'; break;
-    case 'lookup-timeout': case 'lookup-transport': case 'lookup-interrupted': reason = 'Discovery lookup failed'; break;
-    default: reason = 'Remote inspection was unsuccessful';
+    case 'timeout': case 'transport': reason = discoveryOutcomeLabels.unreachable; break;
+    case 'no-route': reason = discoveryOutcomeLabels['no-route']; break;
+    case 'policy-blocked': reason = discoveryOutcomeLabels['route-blocked']; break;
+    case 'invalid-data': case 'prepare-failed': case 'lookup-invalid-data': case 'lookup-limited': reason = discoveryOutcomeLabels.invalid; break;
+    case 'lookup-timeout': case 'lookup-transport': case 'lookup-interrupted': reason = discoveryOutcomeLabels['lookup-failed']; break;
+    default: reason = discoveryOutcomeLabels.failed;
   }
   else return undefined;
   return { key: result.owner.key, name: result.owner.name, reason };
@@ -62,8 +78,10 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
   if (!toggleElement || !panelElement) throw new Error('Discovery panel requires its toggle and panel elements');
   const toggle = toggleElement;
   const panel = panelElement;
+  const inventoryScope = panel.querySelector<HTMLElement>('[data-inventory-scope]');
 
   let counts = emptyCounts();
+  let sceneCounts: SceneCounts | undefined;
   let batchCounts: RemoteEnrichmentBatch<LocalGraph>['counts'] = { total: 0, pending: 0, read: 0, partial: 0, unsuccessful: 0, unreachable: 0, unresolved: 0, invalid: 0, lookupFailed: 0, noRoute: 0 };
   let latestInventory: RemoteInventoryProgress | undefined;
   let graph: LocalGraph | undefined;
@@ -77,6 +95,7 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
   let ageTimer: ReturnType<typeof setInterval> | undefined;
   let unsubscribeDiagnostics: (() => void) | undefined;
   const results = new Map<string, AffectedResult>();
+  const outcomes = new Map<string, keyof Pick<Counts, 'read' | 'partial' | 'unreachable' | 'noRoute' | 'invalid' | 'unresolved' | 'lookupFailed' | 'pending'>>();
   const localResultKeys = new Set<string>();
   const historyWarnings = new Map<string, RememberedHistoryWarning>();
   const priorChildren = [...panel.childNodes];
@@ -113,6 +132,31 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
   const totals = doc.createElement('p');
   totals.className = 'discovery-total';
   totals.setAttribute('data-discovery-total', '');
+  const mapStats = doc.createElement('table');
+  mapStats.className = 'discovery-map-stats';
+  mapStats.dataset.mapStats = '';
+  const mapCaption = doc.createElement('caption'); mapCaption.textContent = 'On this map';
+  if (inventoryScope) {
+    if (!inventoryScope.id) inventoryScope.id = `discovery-inventory-scope-${Math.random().toString(36).slice(2)}`;
+    mapStats.setAttribute('aria-describedby', inventoryScope.id);
+  }
+  const mapHead = doc.createElement('thead');
+  const mapHeader = doc.createElement('tr');
+  for (const label of ['', 'Current', 'Last known', 'Total']) {
+    const th = doc.createElement('th'); th.scope = 'col'; th.textContent = label; mapHeader.append(th);
+  }
+  mapHead.append(mapHeader);
+  const mapBody = doc.createElement('tbody');
+  const mapRows = new Map<keyof SceneCounts, { row: HTMLTableRowElement; cells: HTMLTableCellElement[]; unavailable: HTMLTableCellElement }>();
+  for (const [key, label] of [['nodes', 'Nodes'], ['connections', 'Connections']] as const) {
+    const tr = doc.createElement('tr');
+    const heading = doc.createElement('th'); heading.scope = 'row'; heading.textContent = label; tr.append(heading);
+    const cells: HTMLTableCellElement[] = [];
+    for (let index = 0; index < 3; index += 1) { const td = doc.createElement('td'); cells.push(td); tr.append(td); }
+    const unavailable = doc.createElement('td'); unavailable.colSpan = 3; unavailable.textContent = 'Unavailable';
+    mapRows.set(key, { row: tr, cells, unavailable }); mapBody.append(tr);
+  }
+  mapStats.append(mapCaption, mapHead, mapBody);
   const strip = doc.createElement('div');
   strip.className = 'discovery-strip';
   strip.setAttribute('role', 'img');
@@ -177,12 +221,14 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
   panel.setAttribute('role', 'dialog');
   panel.setAttribute('aria-modal', 'false');
   panel.classList.add('discovery-panel');
-  panel.replaceChildren(header, totals, strip, legend, caveats, diagnosticsSection, listTitle, list, empty, pagination, feedback);
+  panel.replaceChildren(...(inventoryScope ? [inventoryScope] : []), header, mapStats, totals, strip, legend, caveats, diagnosticsSection, listTitle, list, empty, pagination, feedback);
   panel.hidden = true;
 
-  let membership: ReadonlyMap<string, unknown> | undefined;
-  const buildCounts = (current: LocalGraph): Counts => {
+  type ScanMembership = ReadonlyMap<string, unknown> | ReadonlySet<string>;
+  let membership: ScanMembership | undefined;
+  const buildCounts = (current: LocalGraph, membership: ScanMembership | undefined): Counts => {
     const nextCounts = emptyCounts();
+    nextCounts.admitted = membership?.size ?? current.nodes.size;
     let referenced = 0;
     let scheduledLocal = 0;
     for (const node of current.nodes.values()) {
@@ -190,21 +236,44 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
       if (node.origin === 'local') nextCounts.local += 1;
       else if (node.origin === 'referenced') referenced += 1;
       if (node.origin === 'local' && (node.bindingsRead === 'unread' || localResultKeys.has(node.key))) scheduledLocal += 1;
+      if (membership) {
+        const category = outcomes.get(node.key) ?? (node.inspectionState === 'read' ? 'read'
+          : node.inspectionState === 'partial' ? 'partial' : node.inspectionState === 'failed' ? 'unreachable'
+            : node.lookupState === 'no-route' ? 'noRoute' : node.lookupState === 'invalid' ? 'invalid'
+              : node.lookupState === 'failed' ? 'lookupFailed' : node.lookupState === 'blocked' ? 'unresolved'
+                : node.inspectionState === 'cutoff' || node.lookupState === 'pending' || node.inspectionState === 'not-inspected' ? 'pending' : undefined);
+        if (category) nextCounts[category] += 1;
+      }
     }
-    nextCounts.total = membership?.size ?? current.nodes.size;
-    nextCounts.read = batchCounts.read;
-    nextCounts.partial = batchCounts.partial;
-    nextCounts.unreachable = batchCounts.unreachable;
-    nextCounts.noRoute = batchCounts.noRoute;
-    nextCounts.invalid = batchCounts.invalid;
-    nextCounts.unresolved = batchCounts.unresolved;
-    nextCounts.lookupFailed = batchCounts.lookupFailed;
     const expectedOwners = referenced + scheduledLocal;
-    nextCounts.pending = batchCounts.pending + Math.max(0, expectedOwners - batchCounts.total);
+    if (!membership) {
+      nextCounts.read = batchCounts.read;
+      nextCounts.partial = batchCounts.partial;
+      nextCounts.unreachable = batchCounts.unreachable;
+      nextCounts.noRoute = batchCounts.noRoute;
+      nextCounts.invalid = batchCounts.invalid;
+      nextCounts.unresolved = batchCounts.unresolved;
+      nextCounts.lookupFailed = batchCounts.lookupFailed;
+      nextCounts.pending = batchCounts.pending + Math.max(0, expectedOwners - batchCounts.total);
+    } else {
+      const completed = nextCounts.read + nextCounts.partial + nextCounts.unreachable + nextCounts.noRoute + nextCounts.invalid + nextCounts.unresolved + nextCounts.lookupFailed;
+      nextCounts.pending = Math.max(nextCounts.pending, Math.max(0, expectedOwners - completed));
+    }
     return nextCounts;
   };
 
   const issueCount = () => batchCounts.partial + batchCounts.unsuccessful;
+  const issueLabel = (total: number) => `${number(total)} ${total === 1 ? 'issue' : 'issues'}`;
+  function renderScanSummary() {
+    const unavailable = !counts.admitted && latestInventory?.state === 'failed' && latestInventory.local === 'unknown';
+    const totalLabel = unavailable ? 'Inventory unavailable' : `${number(counts.admitted)} ${counts.admitted === 1 ? 'node' : 'nodes'}`;
+    const hint = toggle.dataset.hint ?? 'Discovery details';
+    const map = sceneCounts ? `${number(sceneCounts.nodes.total)} on map` : 'Map unavailable';
+    const issues = issueCount();
+    toggle.setAttribute('aria-label', unavailable ? `Discovery details: ${totalLabel}`
+      : `Discovery details: ${map}, ${totalLabel}${issues ? `, ${issueLabel(issues)}` : ''}${hint === totalLabel ? '' : `. ${hint}`}`);
+    if (open) totals.textContent = unavailable ? totalLabel : `${map} · ${number(counts.admitted)} admitted · ${number(counts.local)} local`;
+  }
   const historyWarningText = (warning: RememberedHistoryWarning) => ({
     'card-not-cacheable': 'Some nodes could not be saved on this device. They may be missing next time.',
     'assignment-not-cacheable': 'Some bindings could not be saved on this device. They may be missing next time.',
@@ -226,6 +295,7 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
       ageTimer = undefined;
       if (restoreFocus) toggle.focus({ preventScroll: true });
     }
+    root.dispatchEvent(new CustomEvent('canvas-discovery-panel-toggle', { detail: { open: value } }));
   };
 
   const age = (timestamp: number | undefined) => {
@@ -242,22 +312,7 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
   const addressText = (owner: OwnerDiagnostics) => {
     const address = owner.address;
     if (!address) return '';
-    const labels: Record<typeof address.state, string> = {
-      selected: 'Bindings readable', conflict: 'Conflicting configurations', incomplete: 'Address comparison incomplete',
-      pending: 'Checking addresses', 'no-readable-configuration': 'Inspection unavailable'
-    };
-    const reasons: Record<typeof address.reason, string> = {
-      'only-complete': 'one complete binding read', agreement: 'advertised configurations agree',
-      'no-route': 'no advertised route', partial: 'only partial bindings were readable', 'read-failed': 'no complete binding read',
-      'unsafe-route': 'unsafe advertised route', 'mixed-content': 'blocked mixed-content route', 'address-limit': 'address limit reached',
-      'retained-limit': 'retained address evidence limit reached', 'discovery-limited': 'discovery comparison incomplete',
-      unattempted: 'comparison not finished', 'comparison-limit': 'comparison limit reached',
-      'identity-conflict': 'advertised identity conflict', 'configuration-disagreement': 'binding configurations disagree',
-      'unresolved-disagreement': 'previous configuration disagreement is unresolved', 'inventory-pending': 'inventory is still pending',
-      'lookup-required': 'address lookup required'
-    };
-    const label = labels[address.state];
-    return `${label} · ${reasons[address.reason]}${address.selected ? ` · selected ${address.selected}` : ''}${address.checkedAt !== undefined ? ` · checked ${age(address.checkedAt)}` : ''}`;
+    return `${addressStateLabel(address.state)} · ${addressReasonLabel(address.reason)}${address.selected ? ` · selected ${address.selected}` : ''}${address.checkedAt !== undefined ? ` · checked ${age(address.checkedAt)}` : ''}`;
   };
   function renderDiagnostics() {
     const active = doc.activeElement instanceof doc.defaultView!.HTMLElement ? doc.activeElement : undefined;
@@ -272,7 +327,7 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
     refresh.setAttribute('aria-busy', String(model.scanning));
     const eligible = [...model.owners.values()].reduce((sum, owner) => sum + owner.eligible, 0);
     const checked = [...model.owners.values()].reduce((sum, owner) => sum + owner.samples.length, 0);
-    const faultCount = [...model.owners.values()].reduce((sum, owner) => sum + owner.samples.filter((sample) => sample.fault).length, 0);
+    const faultCount = [...model.owners.values()].reduce((sum, owner) => sum + owner.samples.filter(bindingRuntimeFault).length, 0);
     const lostCount = [...model.owners.values()].filter((owner) => owner.presence === 'lost').length;
     diagnosticsSummary.textContent = [model.scanning ? 'Refreshing' : model.complete ? 'Pass complete' : 'Pass incomplete', `Inventory ${age(model.lastInventory)}`, `Full pass ${age(model.lastPass)}`, `Binding checks ${number(checked)}/${number(eligible)}`, `Lost nodes ${number(lostCount)}`, `Binding faults ${number(faultCount)}`].join(' · ');
     const rows: { id: string; key: string; owner: OwnerDiagnostics; sample?: WiringSample; text: string }[] = [];
@@ -282,7 +337,7 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
       if (!results.has(key) && (owner.presence || owner.unavailable || owner.checking || owner.address || savedOnly)) {
         rows.push({ id: `presence:${key}`, key, owner, text: [presenceText(owner, savedOnly), addressText(owner)].filter(Boolean).join(' · ') });
       }
-      for (const sample of owner.samples) if (sample.fault) rows.push({ id: `fault:${key}:${sampleIdentity(sample)}`, key, owner, sample, text: `${sample.kind} ${sample.alias}: ${sample.reason || sample.state}` });
+      for (const sample of owner.samples) if (bindingRuntimeFault(sample)) rows.push({ id: `fault:${key}:${sampleIdentity(sample)}`, key, owner, sample, text: `${sample.kind} ${sample.alias}: ${sample.reason || sample.state}` });
     }
     rows.sort((a, b) => a.owner.name.localeCompare(b.owner.name) || a.key.localeCompare(b.key) || Number(!!a.sample) - Number(!!b.sample) || (a.sample?.alias ?? '').localeCompare(b.sample?.alias ?? ''));
     const pages = Math.max(1, Math.ceil(rows.length / pageSize));
@@ -347,11 +402,9 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
   }
 
   function render() {
-    const current = graph;
-    counts = current ? buildCounts(current) : emptyCounts();
     const issueTotal = issueCount();
     const limited = historyWarnings.size > 0 || (latestInventory && (latestInventory.state === 'failed' || latestInventory.state === 'limited' || latestInventory.local === 'limited' || (settled && latestInventory.local === 'unknown')));
-    indicator.textContent = issueTotal ? `${number(issueTotal)} ${issueTotal === 1 ? 'issue' : 'issues'}` : limited ? 'Limited scan' : !settled ? 'Checking…' : '';
+    indicator.textContent = issueTotal ? issueLabel(issueTotal) : limited ? 'Limited scan' : !settled ? 'Checking…' : '';
     indicator.classList.toggle('has-issues', issueTotal > 0 || !!limited);
     const categories = [
       ['Inspected', counts.read, 'read'], ['Partial', counts.partial, 'partial'],
@@ -361,16 +414,16 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
     ] as const;
     const present = categories.filter(([, count]) => count > 0);
     const description = present.map(([label, count]) => `${label.toLowerCase()} ${number(count)}`).join(' · ');
-    const unavailable = !counts.total && latestInventory?.state === 'failed' && latestInventory.local === 'unknown';
-    const totalLabel = unavailable ? 'Inventory unavailable' : `${number(counts.total)} ${counts.total === 1 ? 'node' : 'nodes'}`;
+    const unavailable = !counts.admitted && latestInventory?.state === 'failed' && latestInventory.local === 'unknown';
+    const totalLabel = unavailable ? 'Inventory unavailable' : `${number(counts.admitted)} ${counts.admitted === 1 ? 'node' : 'nodes'}`;
     const limitation = historyWarnings.size ? 'Saved history incomplete' : unavailable ? totalLabel : 'Inventory incomplete';
     const hint = [description, limited && limitation].filter(Boolean).join(' · ') || 'Discovery details';
     toggle.dataset.hint = hint;
-    toggle.setAttribute('aria-label', `Discovery details: ${totalLabel}${hint === totalLabel ? '' : `. ${hint}`}`);
+    toggle.setAttribute('aria-label', `${totalLabel}; ${hint}`);
+    renderScanSummary();
     if (!open) return;
-    totals.textContent = unavailable ? totalLabel : `${totalLabel} · ${number(counts.local)} local`;
     empty.textContent = unavailable ? 'The scan could not confirm which nodes are present.'
-      : !counts.total ? 'No remote nodes to inspect.' : settled ? 'No individual inspection issues.' : 'No issues reported so far.';
+      : !counts.admitted ? 'No remote nodes to inspect.' : settled ? 'No individual inspection issues.' : 'No issues reported so far.';
     strip.replaceChildren();
     for (const [, count, kind] of present) {
       const segment = doc.createElement('span');
@@ -433,7 +486,7 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
       li.querySelector<HTMLElement>('[data-node-name]')!.textContent = owner.name;
       const diagnostic = diagnostics?.owners.get(owner.key);
       const detail = diagnostic ? [diagnostic.address ? addressText(diagnostic) : owner.reason, presenceText(diagnostic), `last confirmed ${age(diagnostic.lastConfirmedAt)}`,
-        `last attempt ${age(diagnostic.lastAttempt)}`, diagnostic.samples.filter((sample) => sample.fault).length ? `${number(diagnostic.samples.filter((sample) => sample.fault).length)} binding faults` : '',
+        `last attempt ${age(diagnostic.lastAttempt)}`, diagnostic.samples.filter(bindingRuntimeFault).length ? `${number(diagnostic.samples.filter(bindingRuntimeFault).length)} binding faults` : '',
         diagnostic.unavailable ? 'inspection unavailable' : '', diagnostic.checking ? 'checking' : '']
         .filter(Boolean).join(' · ') : owner.reason;
       const reason = li.querySelector<HTMLElement>('[data-node-reason]')!;
@@ -466,6 +519,24 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
     renderDiagnostics();
   }
 
+  function renderSceneCounts() {
+    for (const [key, row] of mapRows) {
+      const values = sceneCounts?.[key];
+      if (!values) {
+        row.cells.forEach((cell) => cell.remove());
+        if (row.unavailable.parentElement !== row.row) row.row.append(row.unavailable);
+        continue;
+      }
+      row.unavailable.remove();
+      row.cells.forEach((cell, index) => {
+        if (cell.parentElement !== row.row) row.row.append(cell);
+        const value = index === 0 ? values.current : index === 1 ? values.lastKnown : values.total;
+        const text = number(value);
+        if (cell.textContent !== text) cell.textContent = text;
+      });
+    }
+  }
+
   const onToggle = () => setOpen(!open, false);
   const onClose = () => setOpen(false, true);
   const onKeyDown = (event: KeyboardEvent) => {
@@ -475,7 +546,8 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
     setOpen(false, true);
   };
   const onOutside = (event: Event) => {
-    if (open && event.target instanceof Node && !panel.contains(event.target) && !toggle.contains(event.target)) setOpen(false, false);
+    if (open && event.target instanceof Node && !panel.contains(event.target) && !toggle.contains(event.target) &&
+      !(event.target instanceof doc.defaultView!.Element && event.target.closest('.canvas-map-key-trigger, .canvas-map-key-panel'))) setOpen(false, false);
   };
   const onClick = (event: Event) => {
     const target = event.target;
@@ -489,7 +561,7 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
       const owner = diagnostics?.owners.get(ownerKey ?? '');
       const identity = inspect.dataset.inspectIdentity;
       const sample = identity ? owner?.samples.find((item) => item.fault && sampleIdentity(item) === identity) : undefined;
-      if (ownerKey && sample?.fault) {
+      if (ownerKey && sample && bindingRuntimeFault(sample)) {
         feedback.textContent = inspectFault?.(ownerKey, sample) ? '' : 'Binding is no longer available';
         if (!feedback.textContent) setOpen(false, false);
       }
@@ -512,6 +584,7 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
   root.addEventListener('keydown', onKeyDown);
   doc.addEventListener('pointerdown', onOutside, true);
   toggle.setAttribute('aria-expanded', 'false');
+  renderSceneCounts();
   render();
 
   return {
@@ -522,22 +595,30 @@ export function createDiscoveryPanel(root: HTMLElement, locate: (key: string) =>
       unsubscribeDiagnostics = model.subscribe(() => render());
       render();
     },
-    update(nextGraph: LocalGraph, batch: RemoteEnrichmentBatch<LocalGraph>, currentKeys?: ReadonlyMap<string, unknown>) {
+    update(nextGraph: LocalGraph, batch: RemoteEnrichmentBatch<LocalGraph>, currentKeys?: ScanMembership) {
       if (disposed) return;
       graph = nextGraph;
       membership = currentKeys;
       latestInventory = batch.inventory;
       batchCounts = batch.counts;
-      if (batch.refresh) results.clear();
+      if (batch.refresh) { results.clear(); outcomes.clear(); }
       for (const result of batch.results) {
         if (result.outcome !== 'cutoff' && result.source === 'local') localResultKeys.add(result.owner.key);
         if (batch.refresh && !(currentKeys?.has(result.owner.key) ?? nextGraph.nodes.has(result.owner.id))) continue;
+        outcomes.set(result.owner.key, resultCategory(result));
         if (result.outcome === 'read') { results.delete(result.owner.key); continue; }
         const summary = resultSummary(result);
         if (summary) results.set(result.owner.key, summary);
       }
       if (batch.finish === 'complete') settled = true;
+      counts = buildCounts(nextGraph, membership);
       render();
+    },
+    updateScene(next: SceneCounts | undefined) {
+      if (disposed) return;
+      sceneCounts = next;
+      renderScanSummary();
+      renderSceneCounts();
     },
     updateHistoryWarnings(warnings: readonly RememberedHistoryWarning[]) {
       if (disposed) return;

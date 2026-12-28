@@ -65,6 +65,9 @@ try {
       const toggle = page.locator('[data-discovery-toggle]');
       const discovery = page.locator('[data-discovery-panel]');
       const refreshTopology = discovery.locator('[data-refresh-topology]');
+      const nodeCounts = discovery.locator('[data-map-stats] tbody tr').nth(0).locator('td');
+      const wireCounts = discovery.locator('[data-map-stats] tbody tr').nth(1).locator('td');
+      const scanCounts = discovery.locator('[data-discovery-total]');
       const fullRefresh = async () => {
         await expect(refreshTopology).toBeEnabled();
         await refreshTopology.click();
@@ -167,6 +170,7 @@ try {
       // topology remains available and still re-reads the current owner.
       await toggle.click();
       await expect(discovery).toBeVisible();
+      await expect(wireCounts).toHaveText(['0', '0', '0']);
       const background = discovery.locator('[data-background-checks]');
       await expect(background).toBeVisible();
       if (await background.isChecked()) await background.uncheck();
@@ -209,15 +213,26 @@ try {
       membership = 'missing';
       await fullRefresh();
       await expect.poll(powerStatus).toEqual([true]);
+      await expect(nodeCounts).toHaveText(['2', '1', '3']);
+      await expect(wireCounts).toHaveText(['0', '1', '1']);
+      await expect(scanCounts).toHaveText('3 on map · 2 admitted · 2 local');
+      await expect(toggle.locator('[data-topology-short-summary]')).toHaveText('2 nodes');
+      await toggle.click();
+      await toggle.click();
+      await expect(scanCounts).toHaveText('3 on map · 2 admitted · 2 local');
       await cardPoint('Owner');
       membership = 'local';
       await fullRefresh();
       await expect.poll(powerStatus).toEqual([false]);
+      await expect(nodeCounts).toHaveText(['3', '0', '3']);
+      await expect(wireCounts).toHaveText(['1', '0', '1']);
+      await expect(scanCounts).toHaveText('3 on map · 3 admitted · 3 local');
       const beforeRemote = ownerReads.length;
       membership = 'remote';
       await fullRefresh();
       await expect.poll(() => remoteReads).toBe(1);
       await expect.poll(powerStatus).toEqual([]);
+      await expect(wireCounts).toHaveText(['0', '0', '0']);
       assert.equal(ownerReads.length, beforeRemote, 'previous local route was not used after the direct move');
       await cardPoint('Owner');
 

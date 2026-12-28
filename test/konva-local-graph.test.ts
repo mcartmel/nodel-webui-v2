@@ -749,23 +749,37 @@ describe('local topology graph, layout, and renderer projection', () => {
       { alias: 'No route', node: 'No Route Peer', endpoint: 'Run' },
       { alias: 'Lookup failure', node: 'Lookup Peer', endpoint: 'Run' },
       { alias: 'Invalid reply', node: 'Invalid Peer', endpoint: 'Run' },
-      { alias: 'Binding failure', node: 'Read Peer', endpoint: 'Run' }
+      { alias: 'Binding failure', node: 'Read Peer', endpoint: 'Run' },
+      { alias: 'Bare failure', node: 'Bare Failure Peer', endpoint: 'Run' }
     ] }] });
-    const set = (name: string, lookup: 'no-route' | 'failed' | 'invalid' | 'found', inspection: 'failed' | 'not-inspected', displayFailure?: string) => {
+    const set = (name: string, lookup: 'no-route' | 'failed' | 'invalid' | 'found', inspection: 'failed' | 'not-inspected' | 'cutoff', inspectionKey?: 'lookup-failed' | 'invalid-discovery' | 'inspection-failed' | 'cutoff') => {
       const node = [...graph.nodes.values()].find((candidate) => candidate.name === name)!;
       setRemoteOwnerState(graph, node.id, { lookup, inspection });
-      if (displayFailure) node.displayFailure = displayFailure;
+      if (inspectionKey) node.inspectionKey = inspectionKey;
     };
-    set('No Route Peer', 'no-route', 'failed');
-    set('Lookup Peer', 'failed', 'failed', 'Discovery failed');
-    set('Invalid Peer', 'invalid', 'not-inspected', 'Invalid discovery response');
-    set('Read Peer', 'found', 'failed', 'Remote binding read failed');
+    set('No Route Peer', 'no-route', 'cutoff', 'cutoff');
+    set('Lookup Peer', 'failed', 'failed', 'lookup-failed');
+    set('Invalid Peer', 'invalid', 'not-inspected', 'invalid-discovery');
+    set('Read Peer', 'found', 'failed', 'inspection-failed');
+    set('Bare Failure Peer', 'found', 'failed');
 
-    const statuses = new Map(projectLocalGraph(graph).nodes.map(({ name, displayStatus }) => [name, displayStatus]));
-    expect(statuses.get('No Route Peer')).toBe('No advertised route');
+    const projected = projectLocalGraph(graph).nodes;
+    const statuses = new Map(projected.map(({ name, displayStatus }) => [name, displayStatus]));
+    expect(statuses.get('No Route Peer')).toBe('Inspection stopped at cutoff');
     expect(statuses.get('Lookup Peer')).toBe('Lookup failed');
     expect(statuses.get('Invalid Peer')).toBe('Invalid discovery response');
-    expect(statuses.get('Read Peer')).toBe('Remote binding read failed');
+    expect(statuses.get('Read Peer')).toBe('Remote inspection failed');
+    expect(statuses.get('Bare Failure Peer')).toBe('Remote inspection failed');
+    const noRoute = projected.find(({ name }) => name === 'No Route Peer')!;
+    expect(noRoute).toMatchObject({ inspectionKey: 'no-route', displayQualifier: 'Inspection stopped at cutoff', statusKind: 'referenced' });
+    expect(noRoute.tooltip).toContain('No advertised route.');
+    expect(noRoute.tooltip).toContain('Host location is unknown; no unambiguous distinct host was established.');
+    expect(noRoute.tooltip).not.toContain('Inspection stopped at cutoff.');
+    expect(projected.find(({ name }) => name === 'Bare Failure Peer')?.tooltip).toContain('Remote inspection failed.');
+    const unreachable = [...graph.nodes.values()].find(({ name }) => name === 'Read Peer')!;
+    unreachable.inspectionKey = 'unreachable';
+    expect(projectLocalGraph(graph).nodes.find(({ name }) => name === 'Read Peer')?.tooltip)
+      .toContain('Unreachable from this view; this does not establish that the node is offline.');
   });
 
   it('adds isolated advertisements once without fabricating bindings or a route', () => {
@@ -858,8 +872,8 @@ describe('local topology graph, layout, and renderer projection', () => {
     state('No Route', 'no-route', 'failed');
     state('Lookup Failed', 'failed', 'failed');
     state('Invalid Lookup', 'invalid', 'failed');
-    state('Unreachable Read', 'found', 'failed').displayFailure = 'Unreachable';
-    state('Invalid Read', 'found', 'failed').displayFailure = 'Invalid response';
+    state('Unreachable Read', 'found', 'failed').inspectionKey = 'unreachable';
+    state('Invalid Read', 'found', 'failed').inspectionKey = 'invalid-response';
 
     const nodes = projectLocalGraph(graph);
     const cards = new Map(nodes.nodes.map((card) => [card.name, card]));

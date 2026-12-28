@@ -21,7 +21,8 @@ const doubles = vi.hoisted(() => {
   return {
     canvas, localView, createCanvasRenderer: vi.fn(() => canvas), rendererLoading: vi.fn(), rendererGate: undefined as Promise<void> | undefined,
     coordinatorLoading: vi.fn(), coordinatorGate: undefined as Promise<void> | undefined,
-    unbindToolbar: vi.fn(), bindCanvasToolbar: vi.fn(() => () => { doubles.unbindToolbar(); }),
+    suspendToolbar: vi.fn(), unbindToolbar: vi.fn(),
+    bindCanvasToolbar: vi.fn(() => ({ suspend: doubles.suspendToolbar, dispose: doubles.unbindToolbar })),
     unbindBackup: vi.fn(), bindLayoutBackup: vi.fn((_controller: PortableLayoutControlHost, _root: ParentNode) => () => { doubles.unbindBackup(); })
   };
 });
@@ -100,15 +101,21 @@ describe('phase 5 topology lifecycle ownership', () => {
 
     page.hidden = false;
     await vi.waitFor(() => expect(doubles.canvas.mountSynthetic).toHaveBeenCalledTimes(1));
-    expect(doubles.createCanvasRenderer).toHaveBeenCalledWith(root, { localMode: false, hosted: true });
+    expect(doubles.createCanvasRenderer).toHaveBeenCalledWith(root, { localMode: false, hosted: true, healthChecksEnabled: true });
     expect(doubles.bindCanvasToolbar).toHaveBeenCalledWith(root);
+    const bindings = doubles.bindCanvasToolbar.mock.calls.length;
+    const suspensions = doubles.suspendToolbar.mock.calls.length;
+    const disposals = doubles.unbindToolbar.mock.calls.length;
     page.hidden = true;
     await flushVisibility();
     expect(doubles.canvas.suspend).toHaveBeenCalledTimes(1);
+    expect(doubles.suspendToolbar).toHaveBeenCalledTimes(suspensions + 1);
+    expect(doubles.unbindToolbar).toHaveBeenCalledTimes(disposals);
     page.hidden = false;
     await flushVisibility();
     expect(doubles.canvas.resume).toHaveBeenCalledTimes(1);
     expect(doubles.canvas.mountSynthetic).toHaveBeenCalledTimes(1);
+    expect(doubles.bindCanvasToolbar).toHaveBeenCalledTimes(bindings);
   });
 
   it('does not start connectivity probes for a never-visible standalone host mount', async () => {
@@ -299,7 +306,7 @@ describe('phase 5 topology lifecycle ownership', () => {
     const { root } = markup();
     await import('../src/experiments/konva-canvas/preview-entry');
     await vi.waitFor(() => expect(doubles.canvas.mountSynthetic).toHaveBeenCalledTimes(1));
-    expect(doubles.createCanvasRenderer).toHaveBeenCalledWith(root, { localMode: false, hosted: false });
+    expect(doubles.createCanvasRenderer).toHaveBeenCalledWith(root, { localMode: false, hosted: false, healthChecksEnabled: true });
     expect(window.topologyStartupShell?.isRealMode).toBe(false);
     expect(document.title).toBe('Topology');
     expect(fetcher).not.toHaveBeenCalled();

@@ -141,7 +141,7 @@ export class OwnerHealth {
       const { kind, alias, endpoint } = scope;
       const { state } = evidence.sample;
       const fault = status === 'fault';
-      samples.push({ kind, alias, targetKey, endpoint, state, fault, reason: reason(state, fault), checkedAt: evidence.observedAt });
+      samples.push({ kind, alias, targetKey, endpoint, state, status, fault, reason: reason(state, fault), checkedAt: evidence.observedAt });
     }
     // An expiry and later recovery shouldn't reorder unrelated diagnostic rows.
     samples.sort((a, b) => a.kind.localeCompare(b.kind) || a.alias.localeCompare(b.alias));

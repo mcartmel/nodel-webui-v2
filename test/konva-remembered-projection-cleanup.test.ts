@@ -265,8 +265,8 @@ it('lets a clean new advertisement republish a forgotten card even when address 
 });
 
 it.each([
-  ['found', 'Not inspected'], ['blocked', 'Remote route blocked'], ['invalid', 'Invalid discovery response'], ['no-route', 'No advertised route']
-] as const)('preserves a queued %s advertisement without saving stale cards or wires', (lookupState, displayStatus) => {
+  ['found', 'not-inspected'], ['blocked', 'route-blocked'], ['invalid', 'invalid-discovery'], ['no-route', 'no-route']
+] as const)('preserves a queued %s advertisement without saving stale cards or wires', (lookupState, inspectionKey) => {
   const state = new RememberedViewState();
   const stage = vi.spyOn(state, 'stage');
   const project = new RememberedProjection(state, () => true);
@@ -299,7 +299,7 @@ it.each([
   project.observeHistory(stale);
   const live = project.take(720, place, 8, 32, true, cut);
   const card = live.cards.find(row => row.logicalKey === a.key);
-  expect(card).toMatchObject({ displayStatus, ports: [], hostKind: 'unknown' });
+  expect(card).toMatchObject({ inspectionKey, ports: [], hostKind: 'unknown' });
   expect(card?.lastSeenAt).toBeUndefined();
   expect(live.wires).toEqual([]);
   expect(stage).toHaveBeenCalledExactlyOnceWith({ cards: new Map([[a.key, { ...a, lastSeenAt: 40 }]]), assignments: new Map() });

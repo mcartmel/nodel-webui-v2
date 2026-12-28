@@ -191,7 +191,8 @@ test('adaptive label ink crosses text, bar and omission bands without changing t
   await page.goto('/topology-canvas.html?source=synthetic');
   await page.waitForFunction(() => (window.Konva?.stages[0]?.find('.topology-card').length ?? 0) > 0);
   await page.getByRole('button', { name: 'View', exact: true }).click();
-  await page.locator('[data-node-detail-choice]').check();
+  const simplify = page.locator('[data-node-detail-choice]');
+  await simplify.check();
   await page.keyboard.press('Escape');
   const setScale = async (target: number) => {
     const inButton = page.getByRole('button', { name: 'Zoom in' });
@@ -205,28 +206,51 @@ test('adaptive label ink crosses text, bar and omission bands without changing t
     }
     throw new Error(`Could not reach zoom ${target}`);
   };
-  const sample = async () => page.evaluate(() => {
-    const stage = window.Konva!.stages[0]!;
-    stage.draw();
-    const card = stage.find('.topology-card')[0]! as Group;
-    const title = card.findOne<KonvaText>('.topology-node-title, .topology-node-title-link');
-    if (!title) throw new Error('Card title is not mounted');
-    const row = card.findOne('.topology-port-label') as unknown as { isVisible(): boolean } | undefined;
-    const rowVisible: boolean = row ? Boolean(row.isVisible()) : false;
-    const titleVisible: boolean = Boolean(title.isVisible());
-    const titleName: string = String(title.text());
-    const cardWidth: number = Number(card.width());
-    const labels = stage.find('.topology-port-label') as unknown as KonvaText[];
-    const barsFit: boolean = labels.every(label => Number(label.getAttr('adaptiveBarWidth')) <= label.width());
-    return { titleVisible, rowVisible, titleName, cardWidth, barsFit };
-  });
+  const sample = async () => {
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    return page.evaluate(() => {
+      const stage = window.Konva!.stages[0]!;
+      stage.draw();
+      const card = stage.find('.topology-card')[0]! as Group;
+      const title = card.findOne<KonvaText>('.topology-node-title, .topology-node-title-link');
+      if (!title) throw new Error('Card title is not mounted');
+      const row = card.findOne('.topology-port-label') as unknown as { isVisible(): boolean } | undefined;
+      const status = card.findOne('.topology-card-status') as unknown as { isVisible(): boolean } | undefined;
+      const rowVisible: boolean = row ? Boolean(row.isVisible()) : false;
+      const titleVisible: boolean = Boolean(title.isVisible());
+      const statusVisible: boolean = status ? Boolean(status.isVisible()) : false;
+      const titleName: string = String(title.text());
+      const titleFontSize: number = Number(title.fontSize());
+      const cardWidth: number = Number(card.width());
+      const labels = stage.find('.topology-port-label') as unknown as KonvaText[];
+      const barsFit: boolean = labels.every(label => Number(label.getAttr('adaptiveBarWidth')) <= label.width());
+      return { titleVisible, rowVisible, statusVisible, titleName, titleFontSize, cardWidth, barsFit };
+    });
+  };
+  await setScale(1);
+  expect((await sample()).titleFontSize).toBe(14);
+  await setScale(.42);
+  expect((await sample()).titleFontSize).toBe(19);
+  await setScale(.24);
+  expect((await sample()).titleFontSize).toBe(19);
+  await setScale(.42);
+  expect((await sample()).titleFontSize).toBe(19);
+  await setScale(1);
+  expect((await sample()).titleFontSize).toBe(14);
   await setScale(.8);
   const large = await sample();
   expect(large.titleVisible).toBe(true);
+  expect(large.titleFontSize).toBe(14);
+  await setScale(.55);
+  const workingZoom = await sample();
+  expect(workingZoom.titleVisible).toBe(true);
+  expect(workingZoom.rowVisible).toBe(false);
+  expect(workingZoom.statusVisible).toBe(false);
   await setScale(.5);
   const halfScale = await sample();
   expect(halfScale.titleVisible).toBe(true);
-  expect(halfScale.rowVisible).toBe(true);
+  expect(halfScale.rowVisible).toBe(false);
+  expect(halfScale.statusVisible).toBe(false);
   const linkCursorPoint = await page.evaluate(() => {
     const stage = window.Konva!.stages[0]!;
     const rect = stage.container().getBoundingClientRect();
@@ -242,11 +266,25 @@ test('adaptive label ink crosses text, bar and omission bands without changing t
   await page.mouse.wheel(0, 120);
   await expect.poll(() => page.evaluate(() => window.Konva!.stages[0]!.scaleX())).toBeLessThan(.48);
   expect(await page.evaluate(() => window.Konva!.stages[0]!.container().style.cursor)).not.toBe('pointer');
+  await setScale(.42);
+  const readable = await sample();
+  expect(readable.titleVisible).toBe(true);
+  expect(readable.titleFontSize).toBe(19);
+  expect(readable.rowVisible).toBe(false);
+  expect(readable.statusVisible).toBe(false);
+  await setScale(.7);
+  const ports = await sample();
+  expect(ports.titleVisible).toBe(true);
+  expect(ports.rowVisible).toBe(true);
+  expect(ports.statusVisible).toBe(false);
   await setScale(.35);
   const medium = await sample();
-  expect(medium.titleVisible).toBe(false);
+  expect(medium.titleVisible).toBe(true);
+  expect(medium.rowVisible).toBe(false);
+  expect(medium.statusVisible).toBe(false);
   expect(medium.titleName.length).toBeGreaterThan(0);
   expect(medium.barsFit).toBe(true);
+  await setScale(.24);
   const hoverPoint = await page.evaluate(() => {
     const stage = window.Konva!.stages[0]!;
     const rect = stage.container().getBoundingClientRect();
@@ -257,16 +295,26 @@ test('adaptive label ink crosses text, bar and omission bands without changing t
     return { x: rect.left + point.x, y: rect.top + point.y, name: title.text() };
   });
   await page.mouse.move(hoverPoint.x, hoverPoint.y);
-  await expect(page.locator('.canvas-stage')).toHaveAttribute('title', `Name: ${hoverPoint.name}.`);
+  await expect(page.locator('.canvas-stage')).toHaveAttribute('title', `Name: ${hoverPoint.name}`);
   await setScale(.1);
   const tiny = await sample();
   expect(tiny.titleVisible).toBe(false);
+  expect(tiny.rowVisible).toBe(false);
+  expect(tiny.statusVisible).toBe(false);
   expect(tiny.cardWidth).toBe(medium.cardWidth);
   await page.getByRole('button', { name: 'View', exact: true }).click();
-  await page.locator('[data-node-detail-choice]').uncheck();
+  await simplify.uncheck();
   const full = await sample();
   expect(full.titleVisible).toBe(true);
   expect(full.rowVisible).toBe(true);
+  expect(full.statusVisible).toBe(true);
+  expect(full.titleFontSize).toBe(14);
+  await simplify.check();
+  const restored = await sample();
+  expect(restored.titleVisible).toBe(false);
+  expect(restored.rowVisible).toBe(false);
+  expect(restored.statusVisible).toBe(false);
+  expect(restored.titleFontSize).toBe(19);
 });
 
 test('base wire ink survives tracing, zooming, and Escape without a base redraw', async ({ page }) => {

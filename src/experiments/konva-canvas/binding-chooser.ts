@@ -2,6 +2,7 @@ import type { FixtureEdge, FixtureNode, FixturePort, PortSide } from './fixture'
 import { MAX_PHYSICAL_PORT_ROWS, type CustomFootprintRequest, type FootprintMode, type OverflowDirection, type TakeoffRole } from './card-footprint';
 import { glyph, iconButton, type CanvasIcon } from './canvas-controls';
 import { presenceLabels, type TopologyDiagnostics, type WiringSample } from './topology-diagnostics';
+import { addressReasonLabel, addressStateLabel, bindingRuntimeFault, bindingRuntimeListFault, bindingRuntimePresentation, type WireInkPalette } from './topology-presentation';
 // The chooser is loaded only by the isolated Konva experiment, so keep this
 // disclosure registration out of the normal application entry bundle.
 import '../../components/nodel-collapse';
@@ -163,6 +164,8 @@ export interface ChooserActions {
   diagnostics?(): TopologyDiagnostics | undefined;
   diagnosticKey?(nodeId: string): string | undefined;
   sample?(choice: BindingChoice): WiringSample | undefined;
+  /** Explicit session policy; absence of samples alone does not imply disabled checks. */
+  healthChecksEnabled?(): boolean;
   /** All validated overlap choices, not just the rendered page; undefined releases the preview. */
   previewOverlap?(choices: readonly BindingChoice[] | undefined): void;
   resize(context: ChooserContext, mode: 'auto' | 'expand' | 'compact'): string;
@@ -315,6 +318,8 @@ export class BindingChooser {
   private page = 0;
   private pageCount = 0;
   private context: ChooserContext | undefined;
+  private ageTimer: ReturnType<typeof setInterval> | undefined;
+  private ageSuspended = false;
   private rendered: readonly BindingChoice[] = [];
   private rows = new Map<string, BindingRow>();
   private rowView = '';
@@ -641,6 +646,17 @@ export class BindingChooser {
     if (!this.selecting) this.render(preserveFocusedBinding);
   }
 
+  setWireInk(palette: WireInkPalette): void {
+    for (const [role, ink] of Object.entries(palette)) this.panel.style.setProperty(`--canvas-binding-ink-${role}`, ink);
+  }
+
+  setSuspended(suspended: boolean): void {
+    if (this.ageSuspended === suspended) return;
+    this.ageSuspended = suspended;
+    if (suspended) this.stopAgeTimer();
+    else this.refresh(); // Recompute the visible sample age before restarting the interval.
+  }
+
   private clearHostImage(): void {
     this.hostImageToken += 1;
     this.hostImage.hidden = true;
@@ -730,6 +746,7 @@ export class BindingChooser {
     this.status.hidden = !!exact;
     this.detail.hidden = !exact;
     if (exact) this.renderDetail(exact);
+    this.syncAgeTimer(!!exact);
     this.empty.hidden = !!exact || choices.length > 0;
     text(this.empty, this.filter || this.kind ? 'No bindings match this filter.' : 'No bindings in this view.');
     this.list.hidden = !!exact || !choices.length;
@@ -827,14 +844,14 @@ export class BindingChooser {
   }
 
   private updateRow(row: BindingRow, choice: BindingChoice): void {
-    const sample = this.actions.sample?.(choice);
-    const fault = !!sample?.fault;
+    const fault = bindingRuntimeListFault(choice.historical ? undefined : this.actions.sample?.(choice), choice.kind);
     row.fault.hidden = !fault;
-    text(row.fault, fault ? '⚠' : '');
-    row.fault.setAttribute('aria-label', fault ? `Binding fault: ${sample?.reason || sample?.state || 'runtime reported a fault'}` : '');
-    row.button.dataset.fault = String(fault);
-    row.button.title = fault ? `Runtime binding fault: ${sample?.reason || sample?.state || 'reported fault'}` : '';
-    if (fault) row.button.setAttribute('aria-description', `Runtime binding fault: ${sample?.reason || sample?.state || 'reported fault'}`);
+    text(row.fault, fault?.glyph ?? '');
+    row.fault.setAttribute('aria-label', fault?.marker ?? '');
+    row.button.dataset.fault = String(!!fault);
+    this.setEvidenceInk(row.button, fault?.ink);
+    row.button.title = fault?.button ?? '';
+    if (fault) row.button.setAttribute('aria-description', fault.button);
     else row.button.removeAttribute('aria-description');
     if (row.button.getAttribute('aria-label') !== choice.accessibleName) {
       row.button.setAttribute('aria-label', choice.accessibleName);
@@ -909,7 +926,7 @@ export class BindingChooser {
     this.addressContent.replaceChildren();
     const presence = !owner ? 'Presence unconfirmed' : owner.checking ? 'Checking' : owner.unavailable ? 'Inspection unavailable'
       : owner.presence ? presenceLabels[owner.presence] : owner.lastConfirmedAt === undefined ? 'Presence unconfirmed' : 'Present';
-    const fault = owner?.samples.find(sample => sample.fault);
+    const fault = owner?.samples.find(bindingRuntimeFault);
     const stamp = owner?.lastConfirmedAt;
     const model = this.context ? this.actions.read(this.context, this.temporary) : undefined;
     const saved = model?.savedMap;
@@ -933,11 +950,7 @@ export class BindingChooser {
         this.diagnosticsDetailContent.append(scope);
     }
     if (!address) return;
-    const state = address.state === 'selected' ? 'Bindings readable'
-      : address.state === 'conflict' ? 'Conflicting configurations'
-        : address.state === 'incomplete' ? 'Address comparison incomplete'
-          : address.state === 'pending' ? 'Checking addresses'
-            : 'Inspection unavailable';
+    const state = addressStateLabel(address.state);
     const summary = document.createElement('p');
     summary.className = 'canvas-binding-address-summary';
     summary.textContent = `${state}${address.selected ? ` · Selected ${address.selected}` : ''}${address.checkedAt !== undefined ? ` · Checked ${this.age(address.checkedAt)}` : ''}`;
@@ -958,7 +971,7 @@ export class BindingChooser {
     if (address.reason) {
       const reasonDetail = document.createElement('p');
       reasonDetail.className = 'canvas-binding-address-reason';
-      reasonDetail.textContent = `Reason: ${address.reason.replaceAll('-', ' ')}.`;
+      reasonDetail.textContent = `Reason: ${addressReasonLabel(address.reason)}.`;
       this.addressContent.append(reasonDetail);
     }
     if (address.alternatives.some(item => item.host === 'reachable' && item.configuration !== 'complete')) {
@@ -970,18 +983,25 @@ export class BindingChooser {
   }
 
   private updateWiringStatus(choice: BindingChoice): void {
-    const sample = this.actions.sample?.(choice);
+    // Historical assignments never borrow current-owner evidence, even when an
+    // identical alias happens to exist in the live report.
+    const sample = choice.historical ? undefined : this.actions.sample?.(choice);
     this.recheckBinding.hidden = !this.actions.diagnostics || choice.kind === undefined || !choice.alias;
-    if (!sample) {
-      text(this.wiringStatus, 'Runtime wiring status is unknown or not yet checked. A browser or destination failure does not establish a binding fault.');
-      this.wiringStatus.dataset.fault = 'false';
-      this.wiringStatus.removeAttribute('aria-label');
-      return;
-    }
-    const detail = sample.fault ? `Binding fault: ${sample.reason || sample.state}.` : `Last reported runtime state: ${sample.state}.`;
-    text(this.wiringStatus, `${detail} Sample checked ${this.age(sample.checkedAt)}. This reports wiring state, not action execution or event delivery.`);
-    this.wiringStatus.dataset.fault = String(sample.fault);
-    this.wiringStatus.setAttribute('aria-label', `${detail} Sample checked ${this.age(sample.checkedAt)}.`);
+    const view = bindingRuntimePresentation(!!choice.historical, this.actions.healthChecksEnabled?.() !== false, choice.kind,
+      sample && { sample, age: this.age(sample.checkedAt) });
+    text(this.wiringStatus, view.text);
+    this.wiringStatus.dataset.state = view.state;
+    this.wiringStatus.dataset.fault = String(!!view.ink);
+    this.setEvidenceInk(this.wiringStatus, view.ink);
+    // Fault text uses the renderer's already resolved forced-colour palette.
+    this.wiringStatus.style.forcedColorAdjust = view.ink ? 'none' : '';
+    if (view.aria) this.wiringStatus.setAttribute('aria-label', view.aria);
+    else this.wiringStatus.removeAttribute('aria-label');
+  }
+
+  private setEvidenceInk(element: HTMLElement, role?: keyof WireInkPalette): void {
+    if (role) element.style.setProperty('--canvas-binding-evidence-ink', `var(--canvas-binding-ink-${role})`);
+    else element.style.removeProperty('--canvas-binding-evidence-ink');
   }
 
   /** Update diagnostics ink and text without rebuilding the inspector or moving focus. */
@@ -1019,6 +1039,21 @@ export class BindingChooser {
     if (!context || !choice) { this.refresh(); return; }
     const key = this.diagnosticKey(choice.ownerId ?? context.nodeId);
     if (key) this.actions.diagnostics?.()?.refresh(key);
+  }
+
+  private syncAgeTimer(visibleDetail: boolean): void {
+    if (!visibleDetail || this.ageSuspended) { this.stopAgeTimer(); return; }
+    this.ageTimer ??= setInterval(() => {
+      if (!this.context?.binding) return;
+      const current = this.readExact(this.context);
+      if (current) this.updateWiringStatus(current);
+    }, 1000);
+  }
+
+  private stopAgeTimer(): void {
+    if (this.ageTimer === undefined) return;
+    clearInterval(this.ageTimer);
+    this.ageTimer = undefined;
   }
 
   private renderDetail(choice: BindingChoice): void {
@@ -1437,6 +1472,7 @@ export class BindingChooser {
   dismissTemporary(): void { if (this.temporary) this.restoreInspection(false); }
 
   close(restore = true): void {
+    this.stopAgeTimer();
     if (!this.context) return;
     const inspecting = this.inspecting;
     const overlap = this.context.overlap;

@@ -38,7 +38,7 @@ describe('OwnerHealth', () => {
     expect(health.observe(key, 'action', action('main-link', 'Target', 'Start', 'Wired'), now)).toBe(true);
     expect(health.diagnostics(key, now)).toEqual({ eligible: 2, samples: [{
       kind: 'action', alias: 'Main Link', targetKey: localNodeKey('Target'), endpoint: 'Start',
-      fault: false, state: 'Wired', reason: 'Last reported wired', checkedAt: now
+      fault: false, state: 'Wired', status: 'wired', reason: 'Last reported wired', checkedAt: now
     }] });
   });
 
@@ -56,7 +56,7 @@ describe('OwnerHealth', () => {
     expect(health.observe(peer, 'event', event('Link', 'Caller', 'Ready', 'MissingEventPoint'), now)).toBe(true);
     expect(health.observe(peer, 'action', action('Link', 'Subscriber', 'Start', 'Wired'), now)).toBe(false);
     expect(health.diagnostics(key, now).samples).toMatchObject([
-      { kind: 'action', fault: true, targetKey: peer }, { kind: 'event', fault: false, targetKey: key }
+      { kind: 'action', fault: true, status: 'fault', targetKey: peer }, { kind: 'event', fault: false, status: 'wired', targetKey: key }
     ]);
     expect(health.diagnostics(peer, now).samples).toMatchObject([{ kind: 'event', fault: true, targetKey: key }]);
     expect(health.observe(key, 'action', undefined, now + 1)).toBe(true);
@@ -111,12 +111,12 @@ describe('OwnerHealth', () => {
     health.configure(key, basic());
     const resolved = action('Main Link', 'Target', 'Start', 'Resolved', 1);
     expect(health.observe(key, 'action', resolved, now)).toBe(true);
-    expect(health.diagnostics(key, now + 10_000).samples).toMatchObject([{ state: 'Resolved', fault: false, checkedAt: now }]);
+    expect(health.diagnostics(key, now + 10_000).samples).toMatchObject([{ state: 'Resolved', status: 'transitional', fault: false, checkedAt: now }]);
     expect(health.observe(key, 'action', resolved, now)).toBe(false);
     expect(health.observe(key, 'action', resolved, now + 10_000)).toBe(true);
-    expect(health.diagnostics(key, now + 10_000).samples).toMatchObject([{ state: 'Resolved', fault: true, checkedAt: now + 10_000 }]);
+    expect(health.diagnostics(key, now + 10_000).samples).toMatchObject([{ state: 'Resolved', status: 'fault', fault: true, checkedAt: now + 10_000 }]);
     expect(health.observe(key, 'action', action('Main Link', 'Target', 'Start', 'Wired', 2), now + 11_000)).toBe(true);
-    expect(health.diagnostics(key, now + 11_000).samples).toMatchObject([{ state: 'Wired', fault: false }]);
+    expect(health.diagnostics(key, now + 11_000).samples).toMatchObject([{ state: 'Wired', status: 'wired', fault: false }]);
     expect(health.observe(key, 'action', action('Main Link', 'Target', 'Start', 'Empty', 0), now + 12_000)).toBe(true);
     expect(health.diagnostics(key, now + 12_000)).toEqual({ eligible: 1, samples: [] });
   });

@@ -1,12 +1,17 @@
 import { bindCanvasHints, iconButton, type CanvasIcon } from './canvas-controls';
 
+interface CanvasToolbarBinding {
+  suspend(): void;
+  dispose(): void;
+}
+
 /** DOM ownership is local to a single canvas, including the responsive menu. */
-export function bindCanvasToolbar(root: HTMLElement): () => void {
+export function bindCanvasToolbar(root: HTMLElement): CanvasToolbarBinding {
   const lifetime = new AbortController();
   const { signal } = lifetime;
-  const clearHints = bindCanvasHints(root);
   const menu = root.querySelector<HTMLElement>('[data-more-popover]');
   const more = root.querySelector<HTMLButtonElement>('[data-more-tools]');
+  const clearHints = bindCanvasHints(root, { ignore: '.canvas-map-key-panel', enabled: () => !menu || menu.hidden });
   const toggle = (selector: string, icon: CanvasIcon, hint: string) => {
     const button = root.querySelector<HTMLButtonElement>(selector);
     if (!button) return;
@@ -16,21 +21,58 @@ export function bindCanvasToolbar(root: HTMLElement): () => void {
   };
   toggle('[data-canvas-tool="pan"]', 'pan', 'Pan · drag the map or move a card');
   toggle('[data-canvas-tool="select"]', 'select', 'Select · drag a box, Shift to add');
-  toggle('[data-remove-saved-selection]', 'clear', 'Remove selected saved cards from this browser only');
-  const removal = root.querySelector<HTMLButtonElement>('[data-remove-saved-selection]');
-  if (removal) {
-    const label = removal.ownerDocument.createElement('span');
-    label.className = 'canvas-tool-label';
-    removal.append(label);
-  }
   toggle('[data-canvas-undo]', 'undo', 'Undo · Ctrl/⌘ Z');
+  toggle('[data-remove-saved-selection]', 'clear', 'Remove selected saved cards from this browser only');
+  const removeSelection = root.querySelector<HTMLButtonElement>('[data-remove-saved-selection]');
+  if (removeSelection && !removeSelection.querySelector('.canvas-tool-label')) {
+    const label = document.createElement('span');
+    label.className = 'canvas-tool-label';
+    label.textContent = 'Remove';
+    removeSelection.append(label);
+  }
   toggle('[data-area-tool]', 'area', 'Draw area · drag on empty canvas');
   toggle('[data-view="zoom-in"]', 'plus', 'Zoom in');
   toggle('[data-view="zoom-out"]', 'minus', 'Zoom out');
   toggle('[data-view="reset"]', 'fit', 'Fit map to view');
   toggle('[data-view-preferences]', 'view', 'View · wires, labels and style');
   toggle('[data-topology-arrange]', 'arrange', 'Preview an arrangement by connections');
-  toggle('[data-more-tools]', 'more', 'More · saved map and help');
+  const moreLabel = 'More';
+  toggle('[data-more-tools]', 'more', 'More actions: areas, discovered nodes, layout files and help');
+  if (more) {
+    const label = document.createElement('span');
+    label.textContent = 'More';
+    label.className = 'canvas-tool-label';
+    more.append(label);
+    more.classList.add('canvas-more-trigger');
+    more.setAttribute('aria-label', moreLabel);
+  }
+  const decorateAction = (button: HTMLButtonElement, icon: CanvasIcon) => {
+    if (button.dataset.canvasActionDecorated === 'true') return;
+    const labelText = button.textContent?.trim();
+    if (!labelText) return;
+    iconButton(button, icon, labelText);
+    const label = document.createElement('span');
+    label.className = 'canvas-menu-label';
+    label.textContent = labelText;
+    button.append(label);
+    button.dataset.canvasActionDecorated = 'true';
+  };
+  const decorateMenuActions = () => {
+    const actions: readonly [string, CanvasIcon][] = [
+      ['[data-area-list]', 'area'],
+      ['[data-topology-show-all]', 'locate'],
+      ['[data-layout-files]', 'import'],
+      ['[data-keyboard-shortcuts]', 'info'],
+      ['[data-topology-clear]', 'clear'],
+    ];
+    for (const [selector, icon] of actions) {
+      const button = root.querySelector<HTMLButtonElement>(selector);
+      if (button) decorateAction(button, icon);
+    }
+  };
+  decorateMenuActions();
+  const actionsObserver = typeof MutationObserver === 'undefined' || !menu ? undefined : new MutationObserver(decorateMenuActions);
+  if (actionsObserver && menu) actionsObserver.observe(menu, { childList: true, subtree: true });
 
   const styles = root.querySelector<HTMLButtonElement>('[data-more-styles]');
   const soft = root.querySelector<HTMLElement>('#topology-soft');
@@ -51,6 +93,10 @@ export function bindCanvasToolbar(root: HTMLElement): () => void {
   const area = root.querySelector<HTMLButtonElement>('[data-area-tool]');
   const undo = root.querySelector<HTMLButtonElement>('[data-canvas-undo]');
   const compact = root.querySelector<HTMLElement>('[data-compact-tools]');
+  const shortcuts = root.querySelector<HTMLButtonElement>('[data-keyboard-shortcuts]');
+  const shortcutsDialog = root.querySelector<HTMLDialogElement>('[data-keyboard-shortcuts-dialog]');
+  const shortcutsClose = root.querySelector<HTMLButtonElement>('[data-shortcuts-close]');
+  let shortcutsTrigger: HTMLElement | undefined;
   const anchor = more?.closest('.selection-controls');
   let lastMenuFocus: HTMLElement | undefined;
   let rememberedDialogFocus: HTMLElement | undefined;
@@ -60,25 +106,36 @@ export function bindCanvasToolbar(root: HTMLElement): () => void {
     if (!menu || menu.hidden) return;
     menu.hidden = true;
     more?.setAttribute('aria-expanded', 'false');
+    clearHints.hide();
     if (restore) more?.focus({ preventScroll: true });
   };
-  const layout = () => {
-    const narrow = root.clientWidth <= 650;
-    if (area && compact && undo) {
-      const collapse = root.clientWidth < 460;
-      if (collapse !== compact.contains(area)) {
-        if (collapse) compact.append(area);
-        else undo.before(area);
-      }
+  const moveTool = (control: HTMLElement, move: () => void) => {
+    const focused = root.ownerDocument.activeElement;
+    const hadFocus = focused instanceof HTMLElement && control.contains(focused);
+    move();
+    // Reparenting drops focus. A tool inside closed More cannot take it back.
+    if (hadFocus) {
+      const target = menu?.hidden && menu.contains(focused) ? more : focused;
+      target?.focus({ preventScroll: true });
     }
-    if (zoom && compact && anchor && narrow !== compact.contains(zoom)) {
-      if (narrow) compact.append(zoom);
-      else anchor.before(zoom);
+  };
+  const layout = () => {
+    const width = root.clientWidth;
+    const collapseArea = width < 460;
+    if (area && compact && undo && collapseArea !== compact.contains(area)) {
+      moveTool(area, () => collapseArea ? compact.append(area) : undo.before(area));
+    }
+    const collapseZoom = width <= 650;
+    if (zoom && compact && anchor && collapseZoom !== compact.contains(zoom)) {
+      moveTool(zoom, () => collapseZoom ? compact.prepend(zoom) : anchor.before(zoom));
     }
     if (more && menu && !menu.hidden) {
       const bounds = more.getBoundingClientRect();
-      menu.style.top = `${Math.max(8, Math.min(bounds.bottom + 6, innerHeight - menu.offsetHeight - 8))}px`;
-      menu.style.left = `${Math.max(8, Math.min(bounds.right - menu.offsetWidth, innerWidth - menu.offsetWidth - 8))}px`;
+      const view = root.ownerDocument.defaultView;
+      if (!view) return;
+      menu.style.maxHeight = `${Math.max(120, view.innerHeight - 16)}px`;
+      menu.style.top = `${Math.max(8, Math.min(bounds.bottom + 6, view.innerHeight - menu.offsetHeight - 8))}px`;
+      menu.style.left = `${Math.max(8, Math.min(bounds.right - menu.offsetWidth, view.innerWidth - menu.offsetWidth - 8))}px`;
     }
   };
   const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(layout);
@@ -100,10 +157,17 @@ export function bindCanvasToolbar(root: HTMLElement): () => void {
     more.addEventListener('click', () => {
       if (!menu.hidden) return close();
       lastMenuFocus = undefined;
+      clearHints.hide();
       menu.hidden = false;
       more.setAttribute('aria-expanded', 'true');
       layout();
     }, { signal });
+    menu.addEventListener('click', event => {
+      // Close More before the layout action's own click handler shows its dialog.
+      if (event.target instanceof Element && event.target.closest('button[data-layout-files]:not([hidden])')) close(true);
+      // Hand off focus before these actions can hide or change the active control.
+      if (event.target instanceof Element && event.target.closest('button:is([data-area-tool], [data-topology-show-all]):not([hidden], :disabled)')) close(true);
+    }, { signal, capture: true });
     root.addEventListener('keydown', event => {
       if (!menu.hidden && event.key === 'Escape' && !rememberedDialog()?.open) {
         event.preventDefault(); event.stopPropagation(); close(true);
@@ -149,7 +213,45 @@ export function bindCanvasToolbar(root: HTMLElement): () => void {
       });
     }, { signal, capture: true });
   }
+  const blurCanvasFocus = () => {
+    const active = root.ownerDocument.activeElement;
+    if (active instanceof HTMLElement && root.contains(active)) active.blur();
+  };
+  const dismissShortcuts = () => {
+    // Clear both the live modal's return target and any queued close event's target.
+    shortcutsTrigger = undefined;
+    if (!shortcutsDialog?.open) return;
+    shortcutsDialog.close();
+    blurCanvasFocus();
+  };
+  if (shortcuts && shortcutsDialog) {
+    shortcuts.addEventListener('click', () => {
+      if (shortcutsDialog.open) return;
+      shortcutsTrigger = more ?? undefined;
+      close();
+      // Only the close handler restores toolbar focus; native close must not
+      // remember an in-canvas target that may have become inactive.
+      blurCanvasFocus();
+      shortcutsDialog.showModal();
+      shortcutsClose?.focus({ preventScroll: true });
+    }, { signal });
+    shortcutsDialog.addEventListener('close', () => {
+      if (shortcutsDialog.open) return; // A queued close can outlive a suspension and reopening.
+      const trigger = shortcutsTrigger;
+      shortcutsTrigger = undefined;
+      if (!signal.aborted && trigger?.isConnected) trigger.focus({ preventScroll: true });
+    }, { signal });
+  }
   layout();
-  area?.addEventListener('click', () => close(), { signal });
-  return () => { lifetime.abort(); resize?.disconnect(); close(); clearHints(); };
+  return {
+    suspend: dismissShortcuts,
+    dispose() {
+      dismissShortcuts();
+      lifetime.abort();
+      actionsObserver?.disconnect();
+      resize?.disconnect();
+      close();
+      clearHints();
+    }
+  };
 }
