@@ -16,6 +16,13 @@ export function bindCanvasToolbar(root: HTMLElement): () => void {
   };
   toggle('[data-canvas-tool="pan"]', 'pan', 'Pan · drag the map or move a card');
   toggle('[data-canvas-tool="select"]', 'select', 'Select · drag a box, Shift to add');
+  toggle('[data-remove-saved-selection]', 'clear', 'Remove selected saved cards from this browser only');
+  const removal = root.querySelector<HTMLButtonElement>('[data-remove-saved-selection]');
+  if (removal) {
+    const label = removal.ownerDocument.createElement('span');
+    label.className = 'canvas-tool-label';
+    removal.append(label);
+  }
   toggle('[data-canvas-undo]', 'undo', 'Undo · Ctrl/⌘ Z');
   toggle('[data-area-tool]', 'area', 'Draw area · drag on empty canvas');
   toggle('[data-view="zoom-in"]', 'plus', 'Zoom in');

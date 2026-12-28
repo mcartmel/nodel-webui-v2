@@ -39,10 +39,13 @@ export function projectRememberedWire(wire: RememberedWire): ProjectedLocalEdge 
 
 const lastSeen = new WeakMap<LocalGraphNode, number>();
 const historicalSince = new WeakMap<LocalGraphNode, number>();
+// A configured reference can restore a card without ever restoring its host.
+const referenceOnly = new WeakSet<LocalGraphNode>();
 
 export const lastKnownAt = (node: LocalGraphNode) => historicalSince.get(node);
 
 export function noteNodeObservation(node: LocalGraphNode, at: number): boolean {
+  referenceOnly.delete(node);
   lastSeen.set(node, at);
   return historicalSince.delete(node);
 }
@@ -53,6 +56,7 @@ export function noteLocalObservation(node: LocalGraphNode, at: number): void {
 
 /** Withdrawal of host evidence cannot prove a binding absent. Preserve identity and owned rows. */
 function markLastKnown(graph: LocalGraph, node: LocalGraphNode, at: number, historicalWires: string[]): void {
+  referenceOnly.delete(node);
   if (!historicalSince.has(node)) historicalSince.set(node, lastSeen.get(node) ?? at);
   node.origin = 'referenced';
   node.bindingsRead = 'not-requested';
@@ -121,7 +125,10 @@ export function applyRefreshDiscovery(graph: LocalGraph, discovery: RemoteDiscov
   const { nodeIds } = applyRemoteDiscovery(graph, discovery);
   const { id, key, name } = discovery.owner;
   const node = graph.nodes.get(id);
-  if (discovery.lookupState === 'found' && node?.key === key && id === localGraphNodeId(key) && key === localNodeKey(name) &&
+  // A settled advertisement confirms membership, not a usable route or healthy
+  // bindings. Preserve the lookup status set by applyRemoteDiscovery.
+  const advertised = discovery.addressLimited || (discovery.lookupState !== 'pending' && discovery.lookupState !== 'failed');
+  if (advertised && node?.key === key && id === localGraphNodeId(key) && key === localNodeKey(name) &&
     noteNodeObservation(node, at) && !nodeIds.includes(id)) return [...nodeIds, id];
   return nodeIds;
 }
@@ -327,6 +334,9 @@ export class RememberedProjection {
   private readonly changedWires = new Set<string>();
   private readonly preferred = new Map<string, Point>();
   private readonly livePromoted = new Set<string>();
+  // Only saved mounts held for a queued observation, with the original presence cut.
+  private readonly provisional = new Map<string, number>();
+  private readonly withdrawnTargets = new Set<string>();
   private readonly unmountedEvidence = new Map<string, RememberedCard>();
   private readonly unmountedAssignments = new Map<string, RememberedAssignment>();
   private showAll = false;
@@ -339,6 +349,7 @@ export class RememberedProjection {
   get pending() { return !!this.historyTail || this.changedCards.size + this.cards.size + this.wires.size > 0; }
   get deferredCount() { return this.deferred.size; }
   get hasLiveGraph() { return this.graph !== undefined; }
+  get hasProvisionalRemovals() { return this.provisional.size > 0; }
 
   pendingPinHeight(key: string): number {
     const preference = this.state.footprintPreference(key);
@@ -456,7 +467,19 @@ export class RememberedProjection {
         const port = graph.ports.get(id);
         if (port) add(port.nodeId, true);
       }
-      evidence.push(refresh ? refreshEvidence(graph, result) : rememberedOwnerEvidence(result));
+      const owner = refresh ? refreshEvidence(graph, result) : rememberedOwnerEvidence(result);
+      if (refresh) for (const row of [...owner.assignments, ...(owner.liveOnly ?? [])]) {
+        // A newly accepted current reference can bring back a retained
+        // last-known target even when its own host cannot be discovered.
+        const target = graph.nodes.get(graphIdForKey(row.targetKey));
+        if (target?.key === row.targetKey && target.origin === 'referenced' && !retiredKeys?.has(row.targetKey) &&
+          (lastKnownAt(target) !== undefined || !lastSeen.has(target))) {
+          noteNodeObservation(target, at);
+          referenceOnly.add(target);
+          add(target.id, true);
+        }
+      }
+      evidence.push(owner);
     }
     this.observe(refresh ? [...fresh].filter(node => {
       const before = this.overlay.displayedCard(node.key);
@@ -466,8 +489,44 @@ export class RememberedProjection {
       this.changedCards.add(key, this.nearCard(key));
       refresh.cards.add(key);
     }
-    for (const owner of evidence) { this.change(this.overlay.reconcileOwner(owner), refresh); this.inspected?.(owner); }
+    for (const owner of evidence) {
+      const change = this.overlay.reconcileOwner(owner);
+      if (refresh && owner.coverage === 'pending') {
+        // Explicit retirement: a failed read may already have demoted the wire,
+        // so the overlay emits no second change. Visit only this owner's rows.
+        for (const id of localGraphOwnerIndex(graph).connections.get(graphIdForKey(owner.ownerKey)) ?? []) {
+          const row = graph.connections.get(id)!;
+          const port = graph.ports.get(row.kind === 'action' ? row.toPortId : row.fromPortId);
+          const target = port && graph.nodes.get(port.nodeId);
+          if (target && referenceOnly.has(target)) this.withdrawnTargets.add(target.key);
+        }
+      } else if (refresh) for (const wire of change.wires) {
+        // A failed/partial read alone is not a withdrawal.
+        if (wire.op !== 'remove' && wire.op !== 'replace') continue;
+        const key = wire.before.row.targetKey;
+        const target = graph.nodes.get(graphIdForKey(key));
+        if (target && referenceOnly.has(target)) this.withdrawnTargets.add(key);
+      }
+      this.change(change, refresh);
+      this.inspected?.(owner);
+    }
     for (const key of shown) this.show(key, refresh);
+    const { inventory } = batch;
+    if (refresh && batch.finish === 'complete' && !batch.paused && inventory.local === 'known' && inventory.state === 'complete' &&
+      !inventory.discardedRows && !inventory.omittedAdmissions) {
+      // Wait for the entire cut: another owner, advertisement or local listing
+      // may have superseded the withdrawal, even in a later publication.
+      for (const key of this.withdrawnTargets) {
+        const node = graph.nodes.get(graphIdForKey(key));
+        if (!node || !referenceOnly.has(node) || node.origin === 'local' || this.hasLiveWire(key)) continue;
+        markLastKnown(graph, node, at, []);
+        if (this.visible.has(key)) {
+          this.changedCards.add(key, this.nearCard(key));
+          refresh.cards.add(key);
+        }
+      }
+      this.withdrawnTargets.clear();
+    }
     for (const warning of rememberedScanWarnings(batch)) this.state.warn(warning);
     return refresh;
   }
@@ -477,10 +536,62 @@ export class RememberedProjection {
     for (const key of this.deferred) this.show(key);
   }
 
-  forget(key: string) { this.finishHistory(); this.change(this.overlay.forgetCommitted(key)); }
+  forget(key: string): void { this.forgetMany(new Set([key])); }
+
+  /** Apply one durable removal and return the logical keys whose scene cards can be removed. */
+  forgetMany(keys: ReadonlySet<string>, protectedKeys?: ReadonlySet<string>, cutoff = Date.now()): ReadonlySet<string> {
+    const removed = new Set<string>();
+    if (!keys.size) return removed;
+    const retainedLive = new Set<string>();
+    for (const key of keys) {
+      this.preferred.delete(key);
+      this.provisional.delete(key);
+      // A refresh applied between commit and continuation can already have
+      // promoted the card. A retained last-known graph row is not live.
+      if (this.isLive(key)) {
+        retainedLive.add(key);
+        continue;
+      }
+      this.unmountedEvidence.delete(key);
+      if (protectedKeys?.has(key)) {
+        this.provisional.set(key, cutoff);
+        continue;
+      }
+      removed.add(key);
+      this.deferred.delete(key);
+      this.livePromoted.delete(key);
+    }
+    // Fence this cut before any deferred history replay, rather than draining
+    // and staging a baseline that may have been read before the removal.
+    this.change(this.overlay.forgetManyCommitted(keys, retainedLive, protectedKeys));
+    return removed;
+  }
+
+  private isLive(key: string): boolean {
+    const node = this.graph?.nodes.get(graphIdForKey(key));
+    return (node?.key === key && lastKnownAt(node) === undefined) || this.hasLiveWire(key);
+  }
+
+  private hasLiveWire(key: string): boolean {
+    for (const wire of this.overlay.wiresFor(key)) if (wire.evidence === 'live') return true;
+    return false;
+  }
+
+  /** A superseded publication never calls applied(). Recheck just its held
+   * mounts; never replay the durable forget or re-stage promoted survivors. */
+  reconcileForgotten(protectedNow: (key: string) => boolean): ReadonlyMap<string, number> {
+    const rejected = new Map<string, number>();
+    for (const [key, cutoff] of this.provisional) {
+      if (this.isLive(key)) this.provisional.delete(key);
+      else if (!protectedNow(key)) rejected.set(key, cutoff);
+    }
+    if (rejected.size) this.forgetMany(new Set(rejected.keys()));
+    return rejected;
+  }
 
   clearHistory(): string[] {
     this.historyTail = undefined;
+    this.provisional.clear();
     const removed: string[] = [];
     const apply = (change: RememberedOverlayChange) => {
       for (const [key, row] of change.cards) if (!row && this.visible.has(key)) removed.push(rememberedCardId(key));
@@ -630,6 +741,8 @@ export class RememberedProjection {
     if (savedCards.size || savedAssignments.size) this.state.stage({ cards: savedCards, assignments: savedAssignments });
     for (const [key, card] of change.cards) {
       if (card) {
+        // A later retirement of this new observation is not part of the old forget.
+        if (card.evidence === 'live') this.provisional.delete(key);
         refresh?.cards.add(key);
         this.deferred.delete(key);
         if (this.visible.has(key)) this.changedCards.add(key, this.nearCard(key));
@@ -653,7 +766,11 @@ export class RememberedProjection {
           if (this.overlay.displayedCard(key) && !this.visible.has(key)) refresh.cards.add(key);
         }
       }
-      if (changeWire.op === 'remove') this.unmountedAssignments.delete(wire.id);
+      if (changeWire.op === 'remove') {
+        this.unmountedAssignments.delete(wire.id);
+        this.wires.delete(wire.id);
+        if (!this.mountedWires.has(wire.id)) continue;
+      }
       if (this.mountedWires.has(wire.id)) { this.changedWires.add(wire.id); this.wires.add(wire.id, true); }
       else if (this.readyWire(wire)) this.wires.add(wire.id, this.nearWire(wire));
     }

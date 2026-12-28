@@ -61,12 +61,14 @@
           <p data-session-save-warning class="nodel-alert nodel-alert-danger" role="status" hidden></p>
           <div class="selection-feedback">
             <p data-selection-status role="status" aria-live="polite" aria-atomic="true"></p>
+            <p data-selection-blocker class="text-xs text-nodel-muted" role="status" hidden></p>
           </div>
         </div>
         <div class="view-controls" aria-label="Canvas view controls">
           <div class="selection-controls" role="group" aria-label="Canvas tool">
             <button type="button" data-canvas-tool="pan" aria-label="Pan tool" aria-pressed="true">Pan</button>
             <button type="button" data-canvas-tool="select" aria-label="Select tool" aria-pressed="false">Select</button>
+            <button type="button" data-remove-saved-selection hidden disabled aria-label="Remove from saved map (0)">Remove from saved map</button>
             <button type="button" data-area-tool hidden aria-label="Draw area" aria-pressed="false">Area</button>
             <button type="button" data-canvas-undo disabled aria-label="Undo last move" aria-keyshortcuts="Control+Z Meta+Z">Undo</button>
           </div>
@@ -130,6 +132,7 @@
             <div data-topology-info></div>
             <p data-selection-hint>Pan: drag the canvas or a card to move it.</p>
             <p>Press P for bindings, [ or ] to browse ports and Space to trace.</p>
+            <p>In Select, Delete removes the selected cards from this browser’s saved map only; it never deletes Nodel nodes or changes bindings.</p>
           </section>
         </div>
       </header>

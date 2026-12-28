@@ -7,6 +7,7 @@ import { createServer, type ViteDevServer } from 'vite';
 import type * as Adapter from '../src/experiments/konva-canvas/remembered-map-adapter';
 import type * as Journal from '../src/experiments/konva-canvas/remembered-edit-journal';
 import type * as Model from '../src/experiments/konva-canvas/remembered-map-model';
+import type * as PresenceStore from '../src/experiments/konva-canvas/remembered-presence-store';
 import type * as Store from '../src/experiments/konva-canvas/remembered-map-store';
 import type * as Writer from '../src/experiments/konva-canvas/remembered-map-writer';
 import type * as ViewState from '../src/experiments/konva-canvas/remembered-view-state';
@@ -781,7 +782,7 @@ test('Clear device map dismisses its disconnected card inspector', async ({ page
   await expect(inspector).toBeVisible();
   await openMoreTools(page);
   await page.getByRole('button', { name: 'Clear device map' }).click();
-  await page.getByRole('dialog').filter({ hasText: 'saved cards, wires, layout' }).getByRole('button', { name: 'Clear device map' }).click();
+  await page.locator('[data-remembered-confirmation]').getByRole('button', { name: 'Clear device map' }).click();
   await expect(page.locator('[data-fixture-summary]')).toContainText('0 last-known cards');
   await expect(inspector).toBeHidden();
 });
@@ -818,7 +819,7 @@ test('Clear device map keeps mounted live promotions beyond the eight-card cut',
     await expect(summary).toContainText('10 live cards · 1 last-known cards');
     await openMoreTools(page);
     await page.getByRole('button', { name: 'Clear device map' }).click();
-    await page.getByRole('dialog').filter({ hasText: 'saved cards, wires, layout' }).getByRole('button', { name: 'Clear device map' }).click();
+    await page.locator('[data-remembered-confirmation]').getByRole('button', { name: 'Clear device map' }).click();
     await expect(summary).toContainText('10 live cards · 0 last-known cards');
     const positions = (rows: typeof before) => rows.map(({ id, x, y }) => ({ id, x, y })).sort((a, b) => a.id.localeCompare(b.id));
     expect(positions((await scene(page)).cards)).toEqual(positions(before.filter(card => !card.text.includes('Discarded'))));
@@ -1003,6 +1004,7 @@ for (const scenario of ['partial', 'asymmetric', 'compact', 'pending pin'] as co
       if (pathname === '/REST/nodeURLs' || pathname === '/REST/nodeURLsForNode') return route.fulfill({ json: [] });
       if (pathname === '/nodes/Hub/REST/remote') return route.fulfill({ json: { actions: outbound, events: {} } });
       if (pathname === '/nodes/Source/REST/remote') return route.fulfill({ json: { actions: inbound, events: {} } });
+      if (route.request().method() === 'GET' && /^\/nodes\/(Hub|Source)\/REST\/(remoteActions|remote\/schema)$/u.test(pathname)) return route.fulfill({ json: {} });
       if (pathname === '/nodes/Blocker/REST/remote' && scenario !== 'pending pin') return route.fulfill({ json: { actions: {}, events: {} } });
       throw new Error(`Unexpected fixture request ${route.request().method()} ${pathname}`);
     });
@@ -1183,7 +1185,8 @@ test('real-mode default reload paints and persists remembered map without an opt
     // Keep checking the exact discovery reads and allow only that separate GET.
     const statusRequest = 'GET /nodes/Owner/REST/remoteActions';
     expect(requests.filter(request => request === statusRequest).length).toBeLessThanOrEqual(1);
-    expect(requests.filter(request => request !== statusRequest).sort()).toEqual(['GET /REST', 'GET /nodes/NewPeer/REST/remote', 'GET /nodes/Owner/REST/remote', 'POST /REST/nodeURLs'].sort());
+    expect(requests.filter(request => request !== statusRequest).sort()).toEqual(['GET /REST', 'GET /nodes/NewPeer/REST/remote',
+      'GET /nodes/Owner/REST/remote', 'GET /nodes/Owner/REST/remote/schema', 'POST /REST/nodeURLs'].sort());
     await page.reload();
     await expect(page.locator('[data-fixture-summary]')).toContainText('1 live wires · 0 last-known wires');
     expect((await scene(page)).cards.find(card => card.text.includes('Owner'))).toMatchObject({ x: owner.x, y: owner.y });
@@ -1561,30 +1564,97 @@ test('a pending pin prevents expanding an already-mounted card into its space', 
   expect((await cardFootprint(page, 'Owner'))?.height).toBeLessThanOrEqual(420);
 });
 
-test('accepted alternate owner route retains current assignments without erasing omitted history', async ({ page, context }) => {
+test('conflicting owner routes authorize no reads and leave saved assignments intact', async ({ page }) => {
   await seedTopology(page);
-  const setup = (tab: Page) => tab.route(/\/(?:REST(?:\/|$)|nodes\/)/u, async (route) => {
+  const requests: string[] = [];
+  await page.route(/\/(?:REST(?:\/|$)|nodes\/)/u, route => {
     const { pathname } = new URL(route.request().url());
+    requests.push(`${route.request().method()} ${pathname}`);
     if (pathname === '/REST') return route.fulfill({ json: { nodes: {} } });
     if (pathname === '/REST/nodeURLs') return route.fulfill({ json: [
       { node: 'Owner', address: `${origin}/nodes/Owner/` },
       { node: 'Owner', name: 'Rejected Identity', address: `${origin}/nodes/RejectedIdentity/` },
       { node: 'New Peer', address: `${origin}/nodes/NewPeer/` }
     ] });
-    if (pathname === '/nodes/Owner/REST/remote') return route.fulfill({ json: { actions: { Power: { node: 'New Peer', action: 'Start' } }, events: {} } });
+    if (/^\/nodes\/(?:Owner|RejectedIdentity)\/REST\/remote$/u.test(pathname)) return route.fulfill({ json: {
+      actions: { Power: { node: 'New Peer', action: 'Start' } }, events: {}
+    } });
     if (pathname === '/nodes/NewPeer/REST/remote') return route.fulfill({ json: { actions: {}, events: {} } });
     return route.fulfill({ status: 404, json: {} });
   });
+  await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on&health=off`);
+  const summary = page.locator('[data-fixture-summary]');
+  await expect(summary).toContainText('scheduler settled');
+  await expect(summary).toContainText('0 live wires · 2 last-known wires');
+  await expect.poll(async () => (await scene(page)).wires.map(({ kind, historical }) => [kind, historical])).toEqual(expect.arrayContaining([
+    ['action', true], ['event', true]
+  ]));
+  expect(requests).toContain('GET /nodes/NewPeer/REST/remote');
+  expect(requests.filter(request => /^GET \/nodes\/(?:Owner|RejectedIdentity)\//u.test(request))).toEqual([]);
+  await install(page);
+  const assignments = await page.evaluate(async path => (await window.rememberedFixture.store(path).read()).observations?.assignments, TOPOLOGY);
+  expect(assignments).toHaveLength(2);
+  expect(assignments).toEqual(expect.arrayContaining([
+    { ownerKey: OWNER, targetKey: OLD, kind: 'action', alias: 'Power', endpoint: 'On' },
+    { ownerKey: OWNER, targetKey: OLD, kind: 'event', alias: 'Observe', endpoint: 'Ready' }
+  ]));
+});
+
+test('accepted alternate route with partial assignments retains current assignments without erasing omitted history', async ({ page, context }) => {
+  await seedTopology(page);
+  const alternate = origin.replace('127.0.0.1', 'localhost');
+  const setup = async (tab: Page) => {
+    const ownerReads: string[] = [];
+    await tab.route(/\/(?:REST(?:\/|$)|nodes\/)/u, route => {
+      const url = new URL(route.request().url());
+      if (url.pathname === '/REST') return route.fulfill({ json: { nodes: {} } });
+      if (url.pathname === '/REST/nodeURLs') return route.fulfill({ json: [
+        // One validated route on another origin. Multiple candidates require
+        // complete configuration before a route can be selected.
+        { node: 'Owner', address: `${alternate}/nodes/Owner/` },
+        { node: 'New Peer', address: `${origin}/nodes/NewPeer/` }
+      ] });
+      if (url.pathname === '/nodes/Owner/REST/remote') {
+        ownerReads.push(`${route.request().method()} ${url.href}`);
+        if (url.origin === alternate) return route.fulfill({ headers: { 'Access-Control-Allow-Origin': origin }, json: {
+          actions: { Power: { node: 'New Peer', action: 'Start' } },
+          // An endpoint without its node provides partial evidence. Observe
+          // is absent, not an explicit unset or a verified deletion.
+          events: { Incomplete: { event: 'Idle' } }
+        } });
+      }
+      if (url.pathname === '/nodes/NewPeer/REST/remote') return route.fulfill({ json: { actions: {}, events: {} } });
+      return route.fulfill({ status: 404, json: {} });
+    });
+    return ownerReads;
+  };
   const baseline = await context.newPage();
-  await setup(baseline);
-  await setup(page);
-  await baseline.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=off`);
-  await expect.poll(async () => (await scene(baseline)).wires.filter(wire => !wire.historical).map(wire => wire.kind)).toEqual(['action']);
-  await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on`);
-  await expect.poll(async () => (await scene(page)).wires.filter(wire => !wire.historical).map(wire => wire.kind)).toEqual(['action']);
-  expect((await scene(page)).wires.filter(wire => wire.historical).map(wire => wire.kind)).toEqual(['event']);
-  expect((await scene(page)).cards.every(card => card.bins.length === 0)).toBe(true);
-  await baseline.close();
+  const expectedRead = `GET ${alternate}/nodes/Owner/REST/remote`;
+  try {
+    const reads = await setup(baseline);
+    await baseline.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=off&health=off`);
+    await expect.poll(async () => (await scene(baseline)).wires.map(({ kind, historical }) => [kind, historical])).toEqual([['action', false]]);
+    expect(reads).toEqual([expectedRead]);
+  } finally { await baseline.close(); }
+  const reads = await setup(page);
+  await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on&health=off`);
+  await expect(page.locator('[data-fixture-summary]')).toContainText('scheduler settled');
+  await expect.poll(async () => (await scene(page)).wires.sort((a, b) => Number(a.historical) - Number(b.historical))
+    .map(({ kind, historical }) => [kind, historical])).toEqual([['action', false], ['event', true]]);
+  expect(reads).toEqual([expectedRead]);
+  // The partial read preserves the historical event without protecting an
+  // otherwise absent card. Both currently observed endpoints stay protected.
+  await expect.poll(async () => (await scene(page)).cards.filter(card => card.bins.length).map(card => card.bins))
+    .toEqual([['Remove Old Peer from saved map']]);
+  expect((await scene(page)).cards.find(card => card.text.includes('Old Peer'))?.text).toContain('Unconfirmed / last seen');
+  await install(page);
+  await expect.poll(() => page.evaluate(async path => {
+    const { observations } = await window.rememberedFixture.store(path).read();
+    return observations && [...observations.assignments].sort((a, b) => a.kind.localeCompare(b.kind));
+  }, TOPOLOGY)).toEqual([
+    { ownerKey: OWNER, targetKey: NEW, kind: 'action', alias: 'Power', endpoint: 'Start' },
+    { ownerKey: OWNER, targetKey: OLD, kind: 'event', alias: 'Observe', endpoint: 'Ready' }
+  ]);
 });
 
 test('two untouched offline restores do not open an IndexedDB write transaction or change the saved revision', async ({ page, context }) => {
@@ -2681,14 +2751,16 @@ for (const barrier of ['clear', 'import', 'forget'] as const) test(`interrupted 
   expect(point).toEqual(barrier === 'import' ? { x: 302, y: 17, pinned: true } : undefined);
 });
 
-test('an unrelated failed owner prevents absence, but a complete empty scan allows removal', async ({ page }) => {
+for (const mode of ['on', 'off']) test(`an unrelated failed owner keeps strict absence unconfirmed but allows saved-only removal (refresh ${mode})`, async ({ page }) => {
   await seedTopology(page);
   const failed = await wireFixture(page, { failedOwner: true });
   failed.unlock();
-  await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on`);
+  await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on&refresh=${mode}`);
   await expect(page.locator('[data-fixture-summary]')).toContainText('scheduler settled');
   await expect.poll(async () => (await scene(page)).cards.find(card => card.text.includes('Old Peer'))?.text).toContain('Unconfirmed / last seen');
-  expect((await scene(page)).cards.every(card => !card.bins.length)).toBe(true);
+  await expect.poll(async () => (await scene(page)).cards.find(card => card.text.includes('Old Peer'))?.bins)
+    .toEqual(['Remove Old Peer from saved map']);
+  expect((await scene(page)).cards.find(card => card.text.includes('Owner'))?.bins).toEqual([]);
   await page.unrouteAll();
   const empty = await wireFixture(page, { empty: true });
   empty.unlock();
@@ -2696,6 +2768,233 @@ test('an unrelated failed owner prevents absence, but a complete empty scan allo
   await expect(page.locator('[data-topology-short-summary]')).toContainText('No current nodes found in this scan');
   await expect.poll(async () => (await scene(page)).cards.find(card => card.text.includes('Old Peer'))?.bins).toEqual(['Remove Old Peer from saved map']);
   expect([...empty.requests].sort()).toEqual(['GET /REST', 'POST /REST/nodeURLs']);
+});
+
+test('removing a saved card with refresh off clears its durable presence history', async ({ page }) => {
+  await seedTopology(page);
+  const presenceKeys = (seed = false) => page.evaluate(async ({ pathname, old, other, seed }) => {
+    const module = '/src/experiments/konva-canvas/remembered-presence-store.ts';
+    const { openRememberedPresenceStore } = await import(module) as typeof PresenceStore;
+    const presence = openRememberedPresenceStore(window, pathname);
+    if (seed) await presence.checkpoint(new Map([old, other].map(key => [key, { source: 'http', lastConfirmedAt: Date.now() - 1000 }])), () => true);
+    return [...(await presence.read()).keys()].sort();
+  }, { pathname: TOPOLOGY, old: OLD, other: NEW, seed });
+  expect(await presenceKeys(true)).toEqual([NEW, OLD].sort());
+
+  const empty = await wireFixture(page, { empty: true });
+  empty.unlock();
+  await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on&refresh=off`);
+  await expect.poll(async () => (await scene(page)).cards.find(card => card.text.includes('Old Peer'))?.bins)
+    .toEqual(['Remove Old Peer from saved map']);
+  const oldPeer = await physicalCardPoint(page, 'Old Peer');
+  await page.mouse.click(oldPeer.x, oldPeer.y);
+  await openNodeMenu(bindingList(page, 'Old Peer'));
+  await page.getByRole('button', { name: 'Remove from saved map', exact: true }).click();
+  await page.locator('[data-remembered-confirmation]').getByRole('button', { name: 'Remove from saved map', exact: true }).click();
+
+  await expect(page.getByRole('status').filter({ hasText: 'Old Peer removed from the saved map.' })).toBeVisible();
+  await expect.poll(() => presenceKeys()).toEqual([NEW]);
+  await page.reload();
+  await expect.poll(async () => (await scene(page)).cards.map(card => card.text).join('\n')).toContain('New Peer');
+  expect((await scene(page)).cards.some(card => card.text.includes('Old Peer'))).toBe(false);
+  expect(await presenceKeys()).toEqual([NEW]);
+});
+
+for (const mode of ['on', 'off']) test(`a binding save during removal confirmation requires fresh review (refresh ${mode})`, async ({ page }) => {
+  await seedTopology(page);
+  const live = await wireFixture(page, { failedOwner: true });
+  live.unlock();
+  await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on&refresh=${mode}`);
+  await expect.poll(async () => (await scene(page)).cards.find(card => card.text.includes('Old Peer'))?.bins)
+    .toEqual(['Remove Old Peer from saved map']);
+  const oldPeer = await physicalCardPoint(page, 'Old Peer');
+  await page.mouse.click(oldPeer.x, oldPeer.y);
+  await openNodeMenu(bindingList(page, 'Old Peer'));
+  await page.getByRole('button', { name: 'Remove from saved map', exact: true }).click();
+  const dialog = page.locator('[data-remembered-confirmation]');
+  await expect(dialog).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('nodel-local-binding-invalidation-v1', {
+    detail: JSON.stringify({ version: 1, scope: 'nodel-root', id: 'a'.repeat(32), name: 'Owner' })
+  })));
+  await dialog.getByRole('button', { name: 'Remove from saved map', exact: true }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Nothing removed.' })).toBeVisible();
+  expect((await scene(page)).cards.some(card => card.text.includes('Old Peer'))).toBe(true);
+  if (mode === 'off') {
+    await expect.poll(async () => (await scene(page)).cards.find(card => card.text.includes('Old Peer'))?.bins).toEqual([]);
+    expect(live.requests.filter(row => row === 'GET /nodes/Owner/REST/remote')).toHaveLength(1);
+  }
+  await install(page);
+  expect(await page.evaluate(async ({ path, key }) => (await window.rememberedFixture.store(path).read()).layout?.cards.has(key),
+    { path: TOPOLOGY, key: OLD })).toBe(true);
+});
+
+test('both unreadable node lists protect saved cards until a successful retry, including a valid empty inventory', async ({ page }) => {
+  await seedTopology(page);
+  const unavailable = await wireFixture(page, { failInventory: true });
+  unavailable.unlock();
+  await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on&previewMs=0`);
+  await expect(page.locator('[data-fixture-summary]')).toContainText('3 last-known cards');
+  expect((await scene(page)).cards.find(card => card.text.includes('Old Peer'))?.bins ?? []).toEqual([]);
+  expect((await scene(page)).cards.find(card => card.text.includes('Old Peer'))?.text).toContain('Unconfirmed / last seen');
+  const oldPeer = await physicalCardPoint(page, 'Old Peer');
+  await page.mouse.click(oldPeer.x, oldPeer.y);
+  const oldMenu = bindingList(page, 'Old Peer');
+  await openNodeMenu(oldMenu);
+  await expect(oldMenu).toContainText('Neither node list could be read. Refresh topology to retry.');
+
+  await page.unrouteAll();
+  const retry = await wireFixture(page, { empty: true });
+  retry.unlock();
+  await page.locator('[data-discovery-toggle]').click();
+  await page.locator('[data-refresh-topology]').click();
+  await expect(page.locator('[data-topology-short-summary]')).toContainText('No current nodes found in this scan');
+  await expect.poll(async () => (await scene(page)).cards.find(card => card.text.includes('Old Peer'))?.bins)
+    .toEqual(['Remove Old Peer from saved map']);
+  expect([...retry.requests].sort()).toEqual(['GET /REST', 'POST /REST/nodeURLs']);
+});
+
+test('selection cleanup reviews only removable cards, cancels safely, and guards Delete by focus and confirmation scope', async ({ page }) => {
+  await seedTopology(page);
+  const failed = await wireFixture(page, { failedOwner: true });
+  failed.unlock();
+  await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on&previewMs=0`);
+  await expect(page.locator('[data-fixture-summary]')).toContainText('scheduler settled');
+  await expect.poll(async () => (await scene(page)).cards.find(card => card.text.includes('Old Peer'))?.bins)
+    .toEqual(['Remove Old Peer from saved map']);
+  const canvas = page.locator('.canvas-stage');
+  await page.getByRole('button', { name: 'Select tool' }).click();
+  const owner = await physicalCardPoint(page, 'Owner'), oldPeer = await physicalCardPoint(page, 'Old Peer');
+  await page.mouse.click(owner.x, owner.y);
+  await page.keyboard.down('Shift'); await page.mouse.click(oldPeer.x, oldPeer.y); await page.keyboard.up('Shift');
+  await expect(page.locator('[data-selection-status]')).toHaveText('2 nodes selected');
+  const remove = page.locator('[data-remove-saved-selection]');
+  await expect(remove).toHaveAccessibleName('Remove from saved map (1)');
+  await expect(remove.locator('.canvas-tool-label')).toHaveText('Remove (1)');
+  await remove.click();
+  const confirmation = page.locator('[data-remembered-confirmation]');
+  await expect(confirmation.getByRole('button', { name: 'Cancel', exact: true })).toBeFocused();
+  await expect(confirmation.getByRole('button', { name: 'Remove from saved map', exact: true })).toHaveCount(1);
+  await expect(confirmation).toContainText('Old Peer');
+  await expect(confirmation).toContainText('1 live or referenced card');
+  const beforeCancel = await scene(page);
+  await page.keyboard.press('Escape');
+  await expect(confirmation).toBeHidden();
+  expect((await scene(page)).cards).toEqual(beforeCancel.cards);
+  await expect(page.locator('[data-selection-status]')).toHaveText('2 nodes selected');
+
+  // Editable focus, modal focus, repeats, and an unmodified key elsewhere on
+  // the page are not deletion requests; only the focused Select canvas is.
+  await page.evaluate(() => {
+    const input = document.createElement('input'); input.setAttribute('aria-label', 'Remove guard input'); document.body.append(input);
+  });
+  const input = page.getByRole('textbox', { name: 'Remove guard input' });
+  await input.focus(); await page.keyboard.press('Delete');
+  await expect(confirmation).toBeHidden();
+  await input.evaluate(node => node.remove());
+  await page.getByRole('button', { name: 'Select tool' }).click();
+  await canvas.focus();
+  await expect(page.getByRole('button', { name: 'Select tool' })).toHaveAttribute('aria-pressed', 'true');
+  await expect.poll(() => page.evaluate(() => document.activeElement?.classList.contains('canvas-stage'))).toBe(true);
+  await expect.poll(() => page.evaluate(() => [...document.querySelectorAll('dialog[open]')].map(dialog => dialog.getAttribute('aria-label')))).toEqual([]);
+  await canvas.dispatchEvent('keydown', { key: 'Delete', repeat: true });
+  await page.keyboard.press('Shift+Delete');
+  await expect(confirmation).toBeHidden();
+  await page.keyboard.press('Delete');
+  await expect(confirmation).toBeVisible();
+  await confirmation.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(confirmation).toBeHidden();
+
+  await remove.click();
+  await confirmation.getByRole('button', { name: 'Remove from saved map', exact: true }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Old Peer removed from the saved map.' })).toBeVisible();
+  await expect.poll(async () => (await scene(page)).cards.some(card => card.text.includes('Old Peer'))).toBe(false);
+  await expect(page.locator('[data-selection-status]')).toHaveText('1 node selected');
+  // The retained referenced card is still present and selected; the saved
+  // assignment is removed atomically with the forgotten history.
+  expect((await scene(page)).cards.some(card => card.text.includes('Owner'))).toBe(true);
+  await install(page);
+  const saved = await page.evaluate(async ({ path, old }) => {
+    const read = await window.rememberedFixture.store(path).read();
+    return { old: read.layout?.cards.has(old), assignments: read.observations?.assignments.filter(row => row.ownerKey === old || row.targetKey === old).length };
+  }, { path: TOPOLOGY, old: OLD });
+  expect(saved).toEqual({ old: false, assignments: 0 });
+  expect(failed.requests.filter(request => !/^(GET |POST \/REST\/nodeURLs(ForNode)?$)/u.test(request))).toEqual([]);
+  await page.reload();
+  await expect.poll(async () => (await scene(page)).cards.some(card => card.text.includes('Owner'))).toBe(true);
+  expect((await scene(page)).cards.some(card => card.text.includes('Old Peer'))).toBe(false);
+});
+
+test('marquee confirms one atomic removal for multiple absent saved cards and persists the batch', async ({ page }) => {
+  await seedSixForUndo(page, true);
+  await page.getByRole('button', { name: 'Select tool' }).click();
+  const box = (await page.locator('.canvas-stage').boundingBox())!;
+  const { start, end } = await page.evaluate(({ x, y }) => {
+    const stage = (window as unknown as { Konva?: { stages: NativeShape[] } }).Konva!.stages[0]!;
+    const cards = stage.find('.topology-card'), scale = stage.scaleX();
+    return {
+      start: { x: x + stage.x() + Math.min(...cards.map(card => card.x())) * scale - 15,
+        y: y + stage.y() + Math.min(...cards.map(card => card.y())) * scale - 15 },
+      end: { x: x + stage.x() + Math.max(...cards.map(card => card.x() + card.find('Rect')[0]!.width())) * scale + 15,
+        y: y + stage.y() + Math.max(...cards.map(card => card.y() + card.find('Rect')[0]!.height())) * scale + 15 }
+    };
+  }, { x: box.x, y: box.y });
+  await page.mouse.move(start.x, start.y); await page.mouse.down();
+  await page.mouse.move(end.x, end.y, { steps: 7 }); await page.mouse.up();
+  await expect(page.locator('[data-selection-status]')).toHaveText('6 nodes selected');
+  const remove = page.locator('[data-remove-saved-selection]');
+  await expect(remove).toHaveAccessibleName('Remove from saved map (6)');
+  await remove.click();
+  const confirmation = page.locator('[data-remembered-confirmation]');
+  await expect(confirmation).toContainText('Remove 6 saved cards?');
+  await expect(confirmation).toContainText('Alpha');
+  await confirmation.getByRole('button', { name: 'Remove from saved map', exact: true }).click();
+  await expect(page.getByRole('status').filter({ hasText: '6 cards removed from the saved map.' })).toBeVisible();
+  await expect(page.locator('[data-selection-status]')).toHaveText('0 nodes selected');
+  expect((await scene(page)).cards).toHaveLength(0);
+  await page.reload();
+  await install(page);
+  await expect.poll(async () => (await scene(page)).cards).toHaveLength(0);
+  const persisted = await page.evaluate(async () => (await window.rememberedFixture.store(location.pathname).read()).layout?.cards.size);
+  expect(persisted).toBe(0);
+});
+
+test('batch forget abort is atomic and successful batch removes shared saved wires and staged edits', async ({ page }) => {
+  await navigate(page, 'batch-forget');
+  const result = await page.evaluate(async () => {
+    const store = window.rememberedFixture.store(location.pathname);
+    const a = { key: 'simple:alpha', name: 'Alpha', lastSeenAt: 1 };
+    const b = { key: 'simple:beta', name: 'Beta', lastSeenAt: 1 };
+    const wire = { ownerKey: a.key, targetKey: b.key, kind: 'event', alias: 'Observe', endpoint: 'Ready' } as const;
+    const id = JSON.stringify(['binding', a.key, 'event', 'simple:observe']);
+    await store.read();
+    await store.commit(0, { cards: new Map([[a.key, a], [b.key, b]]),
+      positions: new Map([[a.key, { x: 1, y: 2, pinned: true }], [b.key, { x: 3, y: 4, pinned: true }]]),
+      assignments: new Map([[id, wire]]) });
+    const revoke = new AbortController(); let checks = 0;
+    const aborted = await store.forgetMany(1, { keys: new Set([a.key, b.key]), signal: revoke.signal, check() {
+      // Check 1 is the store's preflight. Check 2 is the first IndexedDB
+      // authorization fence; abort before the transaction's final fence.
+      if (++checks === 2) queueMicrotask(() => revoke.abort());
+      return true;
+    } });
+    const afterAbort = await store.read();
+    const committed = await store.forgetMany(1, { keys: new Set([a.key, b.key]), check: () => true },
+      { positions: new Map([['simple:unrelated', { x: 9, y: 8, pinned: true }]]) });
+    const afterCommit = await store.read();
+    return { aborted: aborted.status, afterAbort: [afterAbort.revision, afterAbort.layout?.cards.size,
+      afterAbort.observations?.assignments.map(row => row.targetKey)],
+      committed: committed.status, afterCommit: [afterCommit.revision, afterCommit.layout?.cards.size,
+        afterCommit.layout?.cards.get('simple:unrelated'), afterCommit.observations?.assignments.map(row => row.targetKey)] };
+  });
+  expect(result).toEqual({ aborted: 'obsolete', afterAbort: [1, 2, ['simple:beta']], committed: 'committed',
+    afterCommit: [2, 1, { x: 9, y: 8, pinned: true }, []] });
+  await page.reload();
+  await install(page);
+  const persisted = await page.evaluate(async () => {
+    const read = await window.rememberedFixture.store(location.pathname).read();
+    return [read.layout?.cards.size, read.layout?.cards.get('simple:unrelated'), read.observations?.assignments.map(row => row.targetKey)];
+  });
+  expect(persisted).toEqual([1, { x: 9, y: 8, pinned: true }, []]);
 });
 
 test('unavailable storage keeps the live topology and rollback leaves durable history untouched', async ({ page, context }) => {

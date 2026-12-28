@@ -14,7 +14,8 @@ import type { RemoteEnrichmentBatch } from './remote-enrichment';
 import { fittedCameraScale, graphBounds, sameSocket, traceChanges, traceConnections, traceWireSet, type Selection, type SocketId, type Trace, type TraceTarget } from './camera-selection';
 import { exceededPointerSlop, hitsSocket, SocketGesture, socketHitRadius } from './socket-gesture';
 import { cardsIntersecting, handleSelectionKey, normalizedRect, screenRectToWorld, SelectionController, type Rect } from './selection-controller';
-import { bindSelectionToolbar, createMarquee, createSelectionOutline, findSelectionToolbarElements, renderSelectionToolbar } from './selection-renderer';
+import { bindSelectionToolbar, createMarquee, createSelectionOutline, findSelectionToolbarElements,
+  renderRemovalReview, renderSavedSelection, renderSelectionToolbar } from './selection-renderer';
 import { clampMovementDelta, incidentMovementEdges, movementRange, type BeginSelectionMove, type CompletedCardMovement, type MovedCardPosition, type SelectionMoveSession } from './selection-move';
 import { AlignmentGuideIndex, resolveAlignmentGuides, type AlignmentHints, type AlignmentRect } from './alignment-guides';
 import { createAlignmentOverlay, type GuideInk } from './alignment-overlay';
@@ -46,6 +47,7 @@ import { localTopologyProgressSummary } from './local-projection';
 import { rememberedCardId, REMEMBERED_PIN_RESERVE_HEIGHT, RememberedOccupancy, RememberedProjection, type RememberedRefreshCut } from './remembered-projection';
 import type { RememberedViewState } from './remembered-view-state';
 import { REMEMBERED_EVIDENCE_SCOPE, type RememberedOwnerEvidence, type RememberedScanEvidence } from './remembered-map-evidence';
+import type { SavedRemovalScan } from './topology-refresh';
 import { legacyLogicalKey, sameRememberedRow,
   type RememberedLayout, type RememberedLayoutDelta, type RememberedSize } from './remembered-map-model';
 import { fitsRememberedEditJournal } from './remembered-edit-journal';
@@ -230,7 +232,14 @@ let sessionLayoutWriter = localMode ? new SessionLayoutWriter(persistSessionLayo
 // Keep the union across debounced gestures and failed writes, until a complete snapshot is published.
 const pendingSessionMoveIds = new Set<string>();
 let rememberedState: RememberedViewState | undefined;
-let rememberedScan: Pick<RememberedScanEvidence, 'eligibility' | 'permit'> | undefined;
+type SavedScan = Pick<RememberedScanEvidence, 'eligibility' | 'permit'> & Partial<SavedRemovalScan> & {
+  subscribe?(listener: () => void): () => void;
+  stale?(): boolean;
+};
+let rememberedScan: SavedScan | undefined;
+let updateSavedSelection: (() => void) | undefined;
+let requestSelectedRemoval: (() => void) | undefined;
+let refreshSavedEvidence: ((keys: ReadonlySet<string>) => void) | undefined;
 let requestForget: ((node: FixtureNode) => void) | undefined;
 let rememberedOccupancy: RememberedOccupancy | undefined;
 let resumeRememberedDrain: (() => void) | undefined;
@@ -877,6 +886,7 @@ function queueDiagnosticPaint(): void {
     }
     diagnosticRailChanges.clear();
     if (activeKey && cardChanges.has(activeKey)) refreshActiveCardDescription();
+    refreshSavedEvidence?.(changed);
     bindingChooser?.refreshDiagnostics(changed, presenceChanged);
     if (redrawCards) cardLayer?.batchDrawScene();
     if (redrawWires) wireLayer?.batchDrawScene();
@@ -3967,27 +3977,44 @@ function addCardShape(node: FixtureNode, progressive = false): void {
   syncEdgeCardGeometry(node);
 }
 
-function canForgetCard(node: FixtureNode): boolean {
-  return node.lastSeenAt !== undefined && !!node.logicalKey && rememberedState?.canWrite === true && !rememberedState.loading &&
-    rememberedScan?.eligibility(node.logicalKey) === 'eligible';
+function savedCardDecision(node: FixtureNode) {
+  const key = node.logicalKey;
+  if (!key || node.lastSeenAt === undefined || node.id !== rememberedCardId(key)) return 'current';
+  // The displayed graph may retain saved assignments, even for a retired
+  // owner. Only non-historical endpoints protect a card from local cleanup.
+  for (const id of incidentEdges.get(node.id) ?? []) if (!edgeById.get(id)?.historical) return 'current';
+  // Without rolling refresh, retain the original strict single-pass proof.
+  return rememberedScan?.decision?.(key) ?? (rememberedScan?.eligibility(key) === 'eligible' ? 'confirmed' : 'waiting');
+}
+
+function savedCardInfo(node: FixtureNode) {
+  const decision = savedCardDecision(node);
+  const label = decision === 'confirmed' ? 'Not found in this scan' : 'Unconfirmed';
+  let blocked = '';
+  if (rememberedState?.loading) blocked = 'Waiting for saved layout.';
+  else if (rememberedState?.conflicted) blocked = 'Saved map changed in another tab. Reload to review.';
+  else if (!rememberedState?.canWrite) blocked = 'Saved map is not writable. Reload to retry.';
+  else if (decision === 'current') blocked = 'Current or referenced nodes are protected.';
+  else if (decision === 'waiting') blocked = rememberedScan?.stale?.() ? 'Bindings changed. Reload the map to review.' : 'Wait for discovery to finish or reload the map.';
+  else if (decision === 'outage') blocked = 'Neither node list could be read. Refresh topology to retry.';
+  const detail = blocked || (decision === 'unconfirmed' ? 'May reappear if rediscovered.' : '');
+  return { label, detail, canRemove: !blocked, scope: REMEMBERED_EVIDENCE_SCOPE };
 }
 
 function savedCardExplanation(node: FixtureNode): string {
   if (node.lastSeenAt === undefined) return '';
   const time = new Date(Math.min(8.64e15, node.lastSeenAt)).toISOString();
-  const eligible = node.logicalKey && rememberedScan?.eligibility(node.logicalKey) === 'eligible';
-  return `${eligible ? 'Not found in this scan' : 'Unconfirmed'} · Last seen ${time}. ${eligible
-    ? `Scan scope: ${REMEMBERED_EVIDENCE_SCOPE}.${canForgetCard(node) ? '' : ' Removal requires writable saved-map storage.'}`
-    : 'Removal is unavailable without a complete current scan that rules out inspectable references.'}`;
+  const { label, detail } = savedCardInfo(node);
+  return `${label} · Last seen ${time}. ${detail || `Scan scope: ${REMEMBERED_EVIDENCE_SCOPE}.`}`;
 }
 
 function syncSavedCard(node: FixtureNode): void {
   const shapes = cardShapes.get(node.id), group = cardGroups.get(node.id);
   if (!shapes || !group) return;
   const history = node.lastSeenAt !== undefined;
-  const available = canForgetCard(node);
+  const available = history && savedCardInfo(node).canRemove;
   if (history) {
-    const notFound = node.logicalKey && rememberedScan?.eligibility(node.logicalKey) === 'eligible';
+    const notFound = savedCardDecision(node) === 'confirmed';
     node.displayStatus = node.displayQualifier = notFound ? 'Not found in this scan' : 'Unconfirmed / last seen';
     node.tooltip = savedCardExplanation(node);
     group.setAttr('accessibleDescription', node.tooltip);
@@ -4031,46 +4058,61 @@ function removeSceneWire(edge: FixtureEdge): void {
   localFraming?.removeRoute(edge.id);
 }
 
-function removeSceneCard(id: string, onRemoveWire?: (edge: FixtureEdge) => void): Set<string> {
-  if (activeDrags.has(id) || canvasInput?.ownsCard(id)) cancelCanvasInput();
-  const incident = new Set(incidentEdges.get(id));
-  if (incident.size) {
-    for (const edgeId of incident) {
-      const edge = edgeById.get(edgeId)!;
-      removeSceneWire(edge);
-      onRemoveWire?.(edge);
+function removeSceneCards(ids: ReadonlySet<string>, committed: ReadonlySet<string>, onRemoveWire: (edge: FixtureEdge) => void): void {
+  // The transaction discarded layout even for cards kept mounted by discovery.
+  // Keep their current screen position and selection, not the old pin or Undo.
+  if (layoutUndo?.kind !== 'area' && layoutUndo?.members.some(entry => committed.has(('member' in entry ? entry.member : entry).node.id))) invalidateCardMovement();
+  for (const id of committed) {
+    pinnedCardIds.delete(id);
+    restoredWindows.delete(id);
+    sceneFootprintPreferences.delete(id);
+    if (!ids.has(id) && readablePortsEnabled && nodeById.get(id)?.footprint) {
+      pendingFootprints.add(id);
     }
+  }
+  if (!ids.size) return;
+  const wires = new Set<string>();
+  for (const id of ids) detachSceneCard(id, wires, onRemoveWire);
+  nodes = nodes.filter(node => !ids.has(node.id));
+  moveSelection.removeMissing(new Set(cardGroups.keys()));
+  if (keyboardCardId && ids.has(keyboardCardId)) setKeyboardCard();
+  if (!rememberedState) syncEdgeCardGeometry();
+  reconcileInspection(ids, wires);
+  if (wires.size) {
     wireLayer?.batchDraw();
     publishRouteStatus();
   }
-  if (layoutUndo?.kind !== 'area' && layoutUndo?.members.some(entry => ('member' in entry ? entry.member : entry).node.id === id)) invalidateCardMovement();
-  restoredWindows.delete(id);
+  cardLayer?.batchDraw();
+}
+
+function detachSceneCard(id: string, wires: Set<string>, onRemoveWire: (edge: FixtureEdge) => void): void {
+  if (activeDrags.has(id) || canvasInput?.ownsCard(id)) cancelCanvasInput();
+  for (const edgeId of incidentEdges.get(id) ?? []) {
+    const edge = edgeById.get(edgeId)!;
+    wires.add(edgeId);
+    removeSceneWire(edge);
+    onRemoveWire(edge);
+  }
   if (hoveredCardId === id) hoveredCardId = undefined;
   cardGroups.get(id)?.destroy();
   cardGroups.delete(id);
   invalidateAlignmentCard?.(id);
   selectionOutlines.delete(id);
-  moveSelection.removeMissing(new Set(cardGroups.keys()));
   cardShapes.delete(id);
   socketRows.delete(id);
   destroyFootprintRowPool(id);
   resizeGrips.delete(id);
-  sceneFootprintPreferences.delete(id);
   overflowRails.delete(id);
   portLabels.delete(id);
-  pinnedCardIds.delete(id);
   const key = nodeById.get(id)?.logicalKey;
   if (key && diagnosticCards.get(key)?.id === id) diagnosticCards.delete(key);
   nodeById.delete(id);
-  nodes = nodes.filter(node => node.id !== id);
-  if (keyboardCardId === id) setKeyboardCard();
   rememberedOccupancy?.remove(id);
   pendingFootprints.delete(id);
   refitExpandedPorts.delete(id);
   rememberFootprintBlockers(id);
   localFraming?.removeCard(id);
-  if (rememberedState) edgeNavigation?.removeCard(id); else syncEdgeCardGeometry();
-  return incident;
+  if (rememberedState) edgeNavigation?.removeCard(id);
 }
 
 function occupiedCards(excludeDragOriginOf?: string): FixtureNode[] {
@@ -4567,7 +4609,7 @@ function installBindingChooser(host: HTMLElement): void {
           ...(requestedRows > footprint.capacity ? { footprintConstraint: footprintBlockers.has(nodeId)
             ? 'Growth will retry when there is room below this card.' : 'The card has reached a safe layout limit.' } : {}) } : {}),
         ...(temporary || node.lastSeenAt === undefined ? {} : { savedMap: {
-          canRemove: canForgetCard(node), detail: savedCardExplanation(node)
+          ...savedCardInfo(node), lastSeenAt: node.lastSeenAt
         } }) };
     },
     resize: ({ nodeId }, mode) => resizeCardPorts(nodeId, { mode }),
@@ -5326,6 +5368,7 @@ function initialize(): boolean {
         stageHost.style.cursor = '';
       }
       if (toolbar) renderSelectionToolbar(toolbar, snapshot);
+      updateSavedSelection?.();
       syncSelectionInk();
       syncWirePresentation(true);
     });
@@ -5413,6 +5456,12 @@ function initialize(): boolean {
       }
       if (canvasGestureBusy() || event.ctrlKey || event.altKey || event.metaKey) return;
       const select = moveSelection.tool === 'select';
+      if (select && event.key === 'Delete' && !event.shiftKey && !event.repeat && requestSelectedRemoval &&
+        moveSelection.snapshot.selected.size && !root.querySelector('dialog[open], [data-more-popover]:not([hidden]), .canvas-binding-node-menu:not([hidden])')) {
+        event.preventDefault();
+        requestSelectedRemoval();
+        return;
+      }
       if (!keyboardCardId && inspection.primary) setKeyboardCard(inspection.primary);
       if (select && event.key === ' ' && event.shiftKey) {
         const focused = moveSelection.snapshot.focused ?? nodes[0]?.id;
@@ -6220,7 +6269,7 @@ async function createLocalRenderer(shell: TopologyStartupShell) {
 }
 
 function createRememberedLocalRenderer(shell: TopologyStartupShell, state: RememberedViewState,
-  scan: Pick<RememberedScanEvidence, 'eligibility' | 'permit'>, takeEvidence: () => Iterable<RememberedOwnerEvidence>) {
+  scan: SavedScan, takeEvidence: () => Iterable<RememberedOwnerEvidence>) {
   const generation = shell.generation;
   const active = () => !pageDisposed && generation === shell.generation;
   if (!active()) throw new DOMException('The renderer mount is no longer current.', 'AbortError');
@@ -6373,18 +6422,28 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
   (root.querySelector('.experiment-header') ?? root).append(controls);
   const dialog = document.createElement('dialog');
   dialog.dataset.rememberedConfirmation = '';
-  const prompt = document.createElement('p');
+  const prompt = document.createElement('div');
+  const footer = document.createElement('div');
+  footer.className = 'mt-4 flex flex-wrap justify-end gap-2';
   const cancel = document.createElement('button');
+  cancel.className = 'nodel-button';
   cancel.type = 'button'; cancel.textContent = 'Cancel'; cancel.autofocus = true;
   const confirm = document.createElement('button');
   confirm.type = 'button';
-  dialog.append(prompt, cancel, confirm);
+  confirm.className = 'nodel-button nodel-button-danger';
+  footer.append(cancel, confirm);
+  dialog.append(prompt, footer);
   root.append(dialog);
   const signal = rendererEvents.signal;
   cancel.addEventListener('click', () => dialog.close(), { signal });
   dialog.addEventListener('close', resumeFootprintWork, { signal });
   let confirmAction: (() => Promise<void>) | undefined;
+  dialog.addEventListener('close', () => { if (!dialog.open) confirmAction = undefined; }, { signal });
   let actionMessage = '';
+  const removeSavedSceneCards = (ids: ReadonlySet<string>, committed = ids) => {
+    for (const id of ids) if (historyIds.delete(id)) historyCount--;
+    removeSceneCards(ids, committed, edge => { if (edge.historical) historicalWires--; });
+  };
   const savedMapBusy = () => !active() || previewFrozen || state.loading || !!mutation || !!layoutLease ||
     canvasGestureBusy() || !!canvasInput?.hasPress();
   retrySave.addEventListener('click', () => {
@@ -6399,11 +6458,11 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
     mutation = true;
     void run().finally(() => { mutation = false; report(); resumeFootprintWork(); publishRouteStatus(); });
   }, { signal });
-  const ask = (copy: string, label: string, act: () => Promise<void>) => {
+  const ask = (copy: string | (() => string), label: string, act: () => Promise<void>) => {
     if (savedMapBusy() || root.querySelector('dialog[open]')) return;
     confirmAction = act;
-    prompt.textContent = copy;
-    dialog.setAttribute('aria-label', copy);
+    if (typeof copy === 'string') prompt.textContent = copy;
+    dialog.setAttribute('aria-label', typeof copy === 'string' ? copy : copy());
     confirm.textContent = label;
     dialog.showModal();
     cancel.focus();
@@ -6425,42 +6484,134 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
             for (const card of nodes) if (card.footprint) pendingFootprints.add(card.id);
           }
           drain(false);
-          const removedWires = new Set<string>();
-          for (const id of removed) {
-            for (const wire of removeSceneCard(id, edge => { if (edge.historical) historicalWires--; })) removedWires.add(wire);
-            if (historyIds.delete(id)) historyCount--;
-          }
+          removeSavedSceneCards(new Set(removed));
           diagnostics?.clearPresence?.();
           schedule();
-          reconcileInspection(new Set(removed), removedWires);
+          updateSavedSelection?.();
           // Keep the live view usable, but do not repopulate disk in this generation.
           actionMessage = 'Device map cleared. New work in this open view is not saved; reload to start a new saved map.';
         } else actionMessage = 'The device map was not cleared.';
       });
   }, { signal });
-  requestForget = (node) => {
-    if (!canForgetCard(node) || cleared) return;
-    const { logicalKey: key, id, name } = node;
-    if (!key) return;
-    ask(`Remove ${name} from this browser’s saved map, including its pin, position and saved wires? This is local only — it does not delete the Nodel node.`,
-      'Remove from saved map', async () => {
-        const permit = scan.permit(key);
-        if (!permit || nodeById.get(id) !== node || !canForgetCard(node)) { actionMessage = 'Removal is no longer available.'; return; }
-        const result = await state.forget(permit);
-        if (!active()) return;
-        if (result.status !== 'committed') { actionMessage = 'The card was not removed.'; return; }
-        project.forget(key);
-        drain(false);
-        const removedWires = removeSceneCard(id, edge => { if (edge.historical) historicalWires--; });
-        diagnostics?.forgetPresence?.(key);
-        if (historyIds.delete(id)) historyCount--;
-        reconcileInspection(new Set([id]), removedWires);
-        cardLayer?.batchDraw();
-        actionMessage = `${name} removed from the saved map.`;
-        if (!previewFrozen) stageHost.focus({ preventScroll: true });
+  const removeSelection = root.querySelector<HTMLButtonElement>('[data-remove-saved-selection]');
+  async function forgetPresence(keys: ReadonlySet<string>, cutoff: number) {
+    if (!keys.size) return;
+    const cleanup = diagnostics ? diagnostics.forgetPresenceMany?.(keys, cutoff)
+      : import('./remembered-presence-store').then(async ({ openRememberedPresenceStore }) => {
+        // Startup-only views have no presence observer, but still share its durable history.
+        await openRememberedPresenceStore(window, storagePathname).remove(cutoff, keys);
+        return true;
       });
-  };
+    if (!cleanup) for (const key of keys) diagnostics?.forgetPresence?.(key);
+    const warning = ' Some saved presence history could not be cleared.';
+    if (cleanup && !await cleanup.catch(() => false) && active() && !actionMessage.includes(warning)) {
+      actionMessage += warning;
+      report();
+    }
+  }
 
+  let reconciliationQueued = false;
+  function reconcileAfterPublication() {
+    if (!project.hasProvisionalRemovals || reconciliationQueued || !refresh.ready()) return;
+    reconciliationQueued = true;
+    // Both applied() and a failed isCurrent() resolve the coordinator's
+    // publication promise. Let its finally release pending references first.
+    queueMicrotask(() => {
+      reconciliationQueued = false;
+      if (!refresh.ready()) return;
+      const rejected = project.reconcileForgotten(key => !!scan.protected?.(key));
+      if (!rejected.size) return;
+      ++graphRevision;
+      const byCutoff = new Map<number, Set<string>>();
+      for (const [key, cutoff] of rejected) {
+        const batch = byCutoff.get(cutoff) ?? new Set<string>();
+        batch.add(key);
+        byCutoff.set(cutoff, batch);
+      }
+      removeSavedSceneCards(new Set(Array.from(rejected.keys(), rememberedCardId)));
+      for (const [cutoff, keys] of byCutoff) void forgetPresence(keys, cutoff);
+      report();
+    });
+  }
+
+  function removalCandidates(ids: ReadonlySet<string>) {
+    const cards = new Map<string, { node: FixtureNode; name: string; decision: ReturnType<typeof savedCardDecision> }>();
+    let blocked = 'Current or referenced nodes are protected.';
+    for (const id of ids) {
+      const node = nodeById.get(id);
+      if (!node?.logicalKey || node.lastSeenAt === undefined) continue;
+      const info = savedCardInfo(node);
+      if (!info.canRemove) { blocked = info.detail; continue; }
+      cards.set(node.logicalKey, { node, name: node.name, decision: savedCardDecision(node) });
+    }
+    return { cards, blocked };
+  }
+  updateSavedSelection = () => {
+    if (!removeSelection) return;
+    const { tool, selected } = moveSelection.snapshot;
+    const visible = tool === 'select' && selected.size > 0 && !cleared;
+    const choice = visible && removalCandidates(selected);
+    renderSavedSelection(removeSelection, choice ? choice.cards.size : 0, choice && !choice.cards.size ? choice.blocked : '', visible);
+  };
+  function reviewRemoval(ids: ReadonlySet<string>, fromSelection: boolean) {
+    if (savedMapBusy() || cleared || root.querySelector('dialog[open]')) return;
+    const { cards, blocked } = removalCandidates(ids);
+    const keys = new Set(cards.keys());
+    if (!keys.size) { actionMessage = blocked; report(); return; }
+    const guard = scan.guard?.() ?? scan.permit(keys.values().next().value!);
+    if (!guard?.signal || !guard.check()) return;
+    const reviewed = [...cards.values()];
+    const names = reviewed.map(card => card.name);
+    const unconfirmed = reviewed.filter(card => card.decision === 'unconfirmed').length;
+    // The exact same review must still be valid in the storage transaction.
+    // A change in either direction (including a newly removable card) requires
+    // another confirmation. Never derive a replacement deletion set on submit.
+    const check = () => {
+      if (!active() || previewFrozen || cleared || !guard.check() || !state.canWrite || state.loading) return false;
+      if (fromSelection) {
+        const current = moveSelection.snapshot;
+        if (current.tool !== 'select' || current.selected.size !== ids.size) return false;
+        for (const id of ids) if (!current.selected.has(id)) return false;
+      }
+      const now = removalCandidates(ids).cards;
+      if (now.size !== keys.size) return false;
+      for (const [key, prior] of cards) {
+        const card = now.get(key);
+        if (card?.node !== prior.node || card.name !== prior.name || card.decision !== prior.decision) return false;
+      }
+      return true;
+    };
+    const stale = 'Nothing removed. The map changed; review the selection again.';
+    const permit = { keys, signal: guard.signal, check };
+    ask(() => renderRemovalReview(prompt, names, unconfirmed, ids.size - keys.size), 'Remove from saved map', async () => {
+      if (!check()) { actionMessage = stale; return; }
+      const previousFocus = document.activeElement;
+      const cutoff = Date.now();
+      const result = await state.forgetMany(permit);
+      if (!active()) return;
+      if (result.status !== 'committed') {
+        actionMessage = result.status === 'obsolete' ? stale : result.status === 'conflict'
+          ? 'Nothing removed. Reload the map to see the latest saved changes.' : 'Nothing removed. Check browser storage and retry.';
+        return;
+      }
+      ++graphRevision;
+      // IDB completion can race a fresh advertisement or binding. The renderer
+      // queues those patches while committing; don't detach their cards first.
+      const rediscovered = new Set([...keys].filter(key => scan.protected?.(key)));
+      const forgotten = project.forgetMany(keys, rediscovered, cutoff);
+      syncPendingPins();
+      drain(false);
+      removeSavedSceneCards(new Set(Array.from(forgotten, rememberedCardId)), new Set(Array.from(keys, rememberedCardId)));
+      actionMessage = keys.size === 1 ? `${names[0]} removed from the saved map.` : `${keys.size} cards removed from the saved map.`;
+      if (forgotten.size < keys.size && !project.hasProvisionalRemovals) actionMessage += ' Rediscovered nodes remain visible.';
+      const focused = document.activeElement;
+      if (!previewFrozen && (focused === previousFocus || focused === document.body)) stageHost.focus({ preventScroll: true });
+      await forgetPresence(forgotten, cutoff);
+    });
+  }
+  requestForget = node => reviewRemoval(new Set([node.id]), false);
+  requestSelectedRemoval = () => reviewRemoval(new Set(moveSelection.snapshot.selected), true);
+  removeSelection?.addEventListener('click', requestSelectedRemoval, { signal });
   function report() {
     if (!active() || previewFrozen) return;
     const saved = state.message;
@@ -6587,17 +6738,28 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
       schedule();
     });
   };
-  resumeRememberedDrain = () => { refresh.drain(); if (readablePortsEnabled) schedule(); };
-  const refreshHistory = (onlyChanged = false) => {
+  resumeRememberedDrain = () => {
+    refresh.drain();
+    reconcileAfterPublication();
+    if (readablePortsEnabled) schedule();
+  };
+  const refreshHistory = (onlyChanged = false, ids: Iterable<string> = historyIds) => {
     const changed = new Set<string>();
-    for (const id of historyIds) {
+    for (const id of ids) {
+      if (!historyIds.has(id)) continue;
       const card = nodeById.get(id)!;
-      if (onlyChanged && card.tooltip === savedCardExplanation(card) && !!cardShapes.get(id)?.bin === canForgetCard(card)) continue;
+      if (onlyChanged && card.tooltip === savedCardExplanation(card) && !!cardShapes.get(id)?.bin === savedCardInfo(card).canRemove) continue;
       syncSavedCard(card);
       changed.add(id);
     }
     if (changed.size) { refreshBindingDetails(changed, new Set()); refreshActiveCardDescription(); cardLayer?.batchDraw(); }
+    if (changed.size || ids === historyIds) updateSavedSelection?.();
   };
+  refreshSavedEvidence = keys => {
+    reconcileAfterPublication();
+    refreshHistory(true, Array.from(keys, rememberedCardId));
+  };
+  const stopSavedRemoval = scan.subscribe?.(() => { reconcileAfterPublication(); refreshHistory(true); });
   const syncPendingPins = () => occupancy.syncPendingPins(state.pending, readablePortsEnabled,
     key => readablePortsEnabled ? project.pendingPinHeight(key) : REMEMBERED_PIN_RESERVE_HEIGHT);
   state.onLayoutLoaded((mountedPins, previousPin) => {
@@ -6753,6 +6915,7 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
           // publication callback. Recheck just the historical card affordances.
           if (active() && (batch.finish || batch.retiredKeys?.size)) refreshHistory(true);
         } });
+        reconcileAfterPublication();
         return;
       }
       if (!active() || deferWhileFrozen(() => renderer.patch(batch))) return;
@@ -6851,6 +7014,8 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
     frame = undefined;
     stopReveal();
     stopArrange();
+    requestForget = requestSelectedRemoval = updateSavedSelection = refreshSavedEvidence = undefined;
+    stopSavedRemoval?.();
     controls.remove();
     viewCounts.remove();
     legend.remove();

@@ -149,7 +149,10 @@ export class RememberedOverlay {
         const before = this.cards.get(card.key);
         if (before?.evidence === 'live' && (before.card.lastSeenAt > card.lastSeenAt ||
             (before.card.lastSeenAt === card.lastSeenAt && before.card.name === card.name))) continue;
-        const fresh = before && card.lastSeenAt < before.card.lastSeenAt ? { ...card, lastSeenAt: before.card.lastSeenAt } : card;
+        // A provisional card is just a mount held for queued publication. Its
+        // forgotten timestamp (even one ahead of this clock) is not a baseline.
+        const provisional = before?.evidence === 'historical' && this.forgotten.has(card.key);
+        const fresh = before && !provisional && card.lastSeenAt < before.card.lastSeenAt ? { ...card, lastSeenAt: before.card.lastSeenAt } : card;
         const display = { card: fresh, evidence: 'live' } as const;
         this.cards.set(card.key, display);
         if (this.shown.has(card.key)) {
@@ -205,12 +208,44 @@ export class RememberedOverlay {
 
   /** Apply only after durable forget commits. A later genuine observation may be displayed again. */
   forgetCommitted(key: string): RememberedOverlayChange {
+    return this.forgetManyCommitted(new Set([key]));
+  }
+
+  forgetManyCommitted(keys: ReadonlySet<string>, retainedLive?: ReadonlySet<string>, protectedKeys?: ReadonlySet<string>): RememberedOverlayChange {
     return this.change((patch) => {
-      this.forgotten.add(key);
-      this.cards.delete(key);
-      this.awaitingEvidence.delete(key);
-      if (this.shown.delete(key)) patch.displayCards.set(key, null);
-      for (const row of [...(this.incident.get(key)?.values() ?? [])]) this.setWire(undefined, row, patch, false);
+      for (const key of keys) {
+        this.forgotten.add(key);
+        // A card observed again after the write committed can already be
+        // live, but its older saved wires and late cache rows still must go.
+        if (retainedLive?.has(key)) {
+          const display = this.displayedCard(key);
+          if (display?.evidence === 'live' && decodeRememberedCard(display.card)) patch.storedCards.set(key, display.card);
+        } else if (protectedKeys?.has(key)) {
+          // A queued observation protects the mounted card, not its saved
+          // history. Require the observation itself before staging it again.
+          const display = this.cards.get(key);
+          if (display?.evidence === 'live') this.cards.set(key, { ...display, evidence: 'historical' });
+        } else {
+          this.cards.delete(key);
+          this.awaitingEvidence.delete(key);
+          if (this.shown.delete(key)) patch.displayCards.set(key, null);
+        }
+      }
+      for (const key of keys) for (const row of this.incident.get(key)?.values() ?? []) {
+        const { ownerKey, targetKey } = row.row;
+        if (row.evidence === 'live' && (!keys.has(ownerKey) || retainedLive?.has(ownerKey)) &&
+          (!keys.has(targetKey) || retainedLive?.has(targetKey))) {
+          // The committed removal also discarded incident edits staged in its
+          // write flight. Re-stage only current, cacheable live rows.
+          if (this.visible.has(row.id) && !patch.storedAssignments.has(row.id)) {
+            const stored = this.cacheableAssignment(row);
+            if (stored) patch.storedAssignments.set(row.id, stored);
+          }
+          continue;
+        }
+        // Removing the row clears both incident indexes, including self-loops.
+        this.setWire(undefined, row, patch, false);
+      }
     });
   }
 
@@ -301,13 +336,16 @@ export class RememberedOverlay {
     } else if (next) patch.wireChanges.push({ op: 'add', wire: next });
     else if (before) patch.wireChanges.push({ op: 'remove', before });
     if (persist && (!before || !next || JSON.stringify(before.row) !== JSON.stringify(next.row))) {
-      const stored = next && decodeRememberedAssignment(next.row) &&
-        [next.row.ownerKey, next.row.targetKey].every(key => {
-          const card = this.cards.get(key)?.card;
-          return card && decodeRememberedCard(card);
-        }) ? next.row : null;
+      const stored = next ? this.cacheableAssignment(next) : null;
       if (stored || before) patch.storedAssignments.set(id, stored);
     }
+  }
+
+  private cacheableAssignment(wire: RememberedWire): RememberedAssignment | null {
+    return decodeRememberedAssignment(wire.row) && [wire.row.ownerKey, wire.row.targetKey].every(key => {
+      const card = this.cards.get(key)?.card;
+      return card && decodeRememberedCard(card);
+    }) ? wire.row : null;
   }
 
   private updatePort(port: RememberedPort, delta: 1 | -1, patch: Patch): void {
