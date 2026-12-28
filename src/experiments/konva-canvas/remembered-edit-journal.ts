@@ -3,6 +3,7 @@ import {
   rememberedBytes, rememberedExtraDecoders, rememberedExtraKeys, rememberedExtraTables, rememberedLayoutDelta, sameRememberedRow,
   REMEMBERED_MAP_LIMITS, type RememberedLayout, type RememberedLayoutDelta
 } from './remembered-map-model';
+import { touchesForgottenKey } from './remembered-map-store';
 import type { RememberedWriteFlight } from './remembered-map-writer';
 
 const ROW_LIMIT = 256;
@@ -28,16 +29,14 @@ function encode(revision: number, edits: RememberedLayoutDelta, flight?: Remembe
     if (table === 'areas' && rows.filter(([, row]) => row !== null).length > REMEMBERED_MAP_LIMITS.areas) return;
     payload[table] = rows;
     const consumed = flight?.consumed[table];
-    if (consumed) {
-      const omitted = rows.flatMap(([id, row], i) => consumed.has(id) && sameRememberedRow(consumed.get(id), row) ? [i] : []);
+    const forgotten = flight?.forgottenKeys;
+    if (consumed || forgotten) {
+      const omitted: number[] = [];
+      for (const [i, [id, row]] of rows.entries()) {
+        if ((consumed?.has(id) && sameRememberedRow(consumed.get(id), row)) ||
+          (forgotten && touchesForgottenKey(forgotten, table, id, row))) omitted.push(i);
+      }
       if (omitted.length) skip[table] = omitted;
-    }
-    if (flight?.forgottenKey) {
-      const forgotten = flight.forgottenKey;
-      const omitted = new Set(skip[table] as number[] | undefined);
-      for (const [i, [id, row]] of rows.entries()) if ((table === 'positions' || table === 'sizes') ? id === forgotten :
-        row && 'ownerKey' in row && (row.ownerKey === forgotten || row.targetKey === forgotten)) omitted.add(i);
-      if (omitted.size) skip[table] = [...omitted];
     }
   }
   if (edits.camera !== undefined) {

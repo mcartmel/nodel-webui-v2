@@ -53,6 +53,7 @@ export interface TopologyDiagnostics {
   remember?(key: string, name: string): void;
   clearPresence?(): void;
   forgetPresence?(key: string): void;
+  forgetPresenceMany?(keys: ReadonlySet<string>, cutoff?: number): Promise<boolean>;
   setBackground(value: boolean): void;
   subscribe(listener: (changedKeys: ReadonlySet<string>) => void): () => void;
 }

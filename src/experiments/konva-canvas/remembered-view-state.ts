@@ -1,9 +1,11 @@
 import { createIndexedDbRememberedAdapter, rememberedRowBytes, type RememberedAdapter } from './remembered-map-adapter';
-import { decodeRouteAssignmentKey, decodeRepresentationKey, isRememberedKey, rememberedExtraTables, rememberedLayoutDelta,
+import { isRememberedKey, rememberedExtraTables, rememberedLayoutDelta,
   rememberedMapScope, REMEMBERED_MAP_LIMITS, sameRememberedRow, type PendingRoutePreference,
   type RememberedRepresentation, type PendingRepresentation,
   type RememberedHistoryWarning, type RememberedLayout, type RememberedLayoutDelta, type RememberedRoutePreference, type RememberedSize } from './remembered-map-model';
-import { previewCacheFromRead, RememberedMapStore, snapshotRememberedDelta, type RememberedCommit, type RememberedDelta, type RememberedWarning } from './remembered-map-store';
+import { previewCacheFromRead, RememberedMapStore, singleRememberedForgetPermit, snapshotRememberedDelta, snapshotRememberedForgetPermit,
+  touchesForgottenKey, type RememberedCommit, type RememberedDelta, type RememberedForgetManyPermit, type RememberedForgetPermit,
+  type RememberedWarning } from './remembered-map-store';
 import { RememberedMapSource, RememberedMapWriter, type RememberedSourceEpoch, type RememberedWriteFlight } from './remembered-map-writer';
 import type { SessionCamera, SessionCardPosition } from './session-layout';
 import { fitsRememberedLayoutJournal, RememberedEditJournal } from './remembered-edit-journal';
@@ -104,7 +106,7 @@ export class RememberedViewState {
         this.writer = new RememberedMapWriter(store, read.revision, (result, kind, delta) => this.report(result, kind, delta), 350, 1000, this.source,
           flight => {
             this.flight = flight;
-            if (flight && this.hasUnconsumed(flight.consumed)) this.checkpoint();
+            if (flight && (flight.forgottenKeys || this.hasUnconsumed(flight.consumed))) this.checkpoint();
           });
         this.writer.setGestureActive(this.gesture);
         this.writer.setPaused(this.paused);
@@ -378,22 +380,32 @@ export class RememberedViewState {
     return result;
   }
 
-  async forget(permit: Parameters<RememberedMapWriter['forget']>[0]): Promise<RememberedCommit> {
+  forget(permit: RememberedForgetPermit): Promise<RememberedCommit> {
+    return this.forgetMany(singleRememberedForgetPermit(permit));
+  }
+
+  async forgetMany(input: RememberedForgetManyPermit): Promise<RememberedCommit> {
     const writer = this.writer;
+    if (this.loading || this.retired || this.paused || this.gesture) return { status: 'obsolete' };
+    if (this.conflicted) return { status: 'conflict' };
     if (!writer || !this.canWrite) return { status: 'obsolete' };
+    const permit = snapshotRememberedForgetPermit(input);
+    if (!permit.check()) return { status: 'obsolete' };
     this.stageUnacked(writer);
-    const result = await writer.forget(permit);
+    const result = await writer.forgetMany(permit);
     if (result.status === 'committed' && !this.retired) {
-      this.pending.delete(permit.key);
-      this.durablePlacements.delete(permit.key);
-      this.positions.delete(permit.key);
-      this.edits.delete(permit.key);
-      this.extra.sizes.delete(permit.key);
-      this.extraEdits.sizes.delete(permit.key);
+      const { keys } = permit;
+      for (const key of keys) {
+        this.pending.delete(key);
+        this.durablePlacements.delete(key);
+        this.awaitingPin.delete(key);
+        this.positions.delete(key);
+        this.edits.delete(key);
+        this.extra.sizes.delete(key);
+        this.extraEdits.sizes.delete(key);
+      }
       for (const table of ['routes', 'pendingRoutes', 'representations', 'pendingRepresentations'] as const) for (const rows of [this.extra[table], this.extraEdits[table]]) {
-        for (const [id, row] of rows) if (row?.ownerKey === permit.key || row?.targetKey === permit.key ||
-          (table === 'routes' && decodeRouteAssignmentKey(id)?.ownerKey === permit.key) ||
-          (table === 'representations' && (decodeRepresentationKey(id)?.ownerKey === permit.key || decodeRepresentationKey(id)?.targetKey === permit.key))) rows.delete(id);
+        for (const [id, row] of rows) if (touchesForgottenKey(keys, table, id, row)) rows.delete(id);
       }
       this.revision++;
       this.checkpoint();

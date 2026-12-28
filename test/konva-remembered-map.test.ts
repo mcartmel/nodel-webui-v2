@@ -14,6 +14,7 @@ import { RememberedMapSource, RememberedMapWriter } from '../src/experiments/kon
 import { fitsRememberedEditJournal, fitsRememberedLayoutJournal, RememberedEditJournal } from '../src/experiments/konva-canvas/remembered-edit-journal';
 import { CardFootprint } from '../src/experiments/konva-canvas/card-footprint';
 import { createLayoutProposal, layoutRestoreClear, type ArrangementSnapshot } from '../src/experiments/konva-canvas/layout-proposal';
+import type { LayoutArea } from '../src/experiments/konva-canvas/layout-area';
 
 const scope = rememberedMapScope('/map/topology.html');
 const card = (name: string, lastSeenAt = 7) => ({ name, key: localNodeKey(name), lastSeenAt });
@@ -246,6 +247,170 @@ it('preserves newer in-flight Undo edits only on the exact CAS receipt, not a fo
     expect(journal.checkpointDelta(12, edits, flight)).toBe('protected');
     expect(new RememberedEditJournal().recoverDelta(14, receipt)).toBeUndefined();
   } finally { journal.clear(); nav.mockRestore(); }
+});
+
+describe('atomic batch forget', () => {
+  const batch = () => new Set([a.key, b.key, a.key]);
+  const internal = wire();
+  const inbound = { ...wire('Inbound'), ownerKey: c.key };
+  const outbound = wire('Outbound', c.key, 'event');
+  const survivor = { ...wire('Survivor', d.key), ownerKey: c.key };
+  const representationRows = (...edges: RememberedAssignment[]) => new Map(edges.map(edge => {
+    const identity = canonicalRouteIdentity(edge)!;
+    return [routeFingerprintInput(identity), rememberRepresentation(identity, 'flag')];
+  }));
+  const hints = (...edges: RememberedAssignment[]) => {
+    const representations = representationRows(...edges);
+    return {
+      pendingRoutes: new Map([...representations.values()].map(({ fingerprint, ownerKey, targetKey }) =>
+        [fingerprint, { ownerKey, targetKey, geometry: preferred().geometry }])),
+      pendingRepresentations: new Map([...representations.values()].map(({ fingerprint, ownerKey, targetKey }) =>
+        [fingerprint, { ownerKey, targetKey, representation: 'branch' as const }]))
+    };
+  };
+
+  it('removes shared and incident rows once in one CAS and preserves staged survivor layout and history', async () => {
+    const adapter = createMemoryRememberedAdapter();
+    const store = new RememberedMapStore(scope, adapter), tab = new RememberedMapStore(scope, adapter);
+    await store.read();
+    const edges = [internal, inbound, outbound, survivor];
+    const area: LayoutArea = { id: 'area-a', label: 'Assembly', colour: 'slate', x: 50, y: -40, width: 80, height: 48 };
+    const areas = new Map([[area.id, area]]);
+    const sizes = new Map([a, b, c].map(card => [card.key, { mode: 'expand' as const }]));
+    const pending = hints(...edges);
+    expect(await store.commit(0, { cards: cards(a, b, c, d), assignments: assignments(...edges), camera, sizes, areas,
+      positions: new Map([a, b, c].map((card, i) => [card.key, pin(i)])),
+      routes: new Map(edges.map(edge => [assignmentKey(edge), preferred(edge)])), representations: representationRows(...edges), ...pending }))
+      .toEqual({ status: 'committed', revision: 1 });
+    await tab.read();
+    const writes = vi.spyOn(adapter, 'write');
+    const permit = { keys: batch(), check: () => true };
+    expect(await store.forgetMany(1, { ...permit, keys: new Set() })).toEqual({ status: 'obsolete' });
+    expect(await store.forgetMany(1, { ...permit, keys: new Set([a.key, localNodeKey('Missing')]) })).toEqual({ status: 'obsolete' });
+    expect(writes).not.toHaveBeenCalled();
+    const retargeted = { ...inbound, targetKey: d.key };
+    const newHint = { ...wire('Late hint', b.key), ownerKey: d.key };
+    expect(await store.forgetMany(1, permit, {
+      positions: new Map([[a.key, pin(23)], [c.key, pin(29)]]), camera: { ...camera, cx: 17 },
+      routes: new Map([[assignmentKey(retargeted), preferred(retargeted)]]), ...hints(newHint)
+    })).toEqual({ status: 'committed', revision: 2 });
+    expect(writes).toHaveBeenCalledTimes(1);
+    const rows = writes.mock.lastCall![1].rows;
+    expect(new Set(rows.map(([table, id]) => JSON.stringify([table, id]))).size).toBe(rows.length);
+    expect(await tab.forgetMany(1, permit)).toEqual({ status: 'conflict' });
+    const saved = await tab.read();
+    expect(saved.revision).toBe(2);
+    expect(saved.observations).toEqual({ cards: [c, d], assignments: [survivor] });
+    expect(saved.layout).toEqual({ cards: new Map([[c.key, pin(29)]]), sizes: new Map([[c.key, sizes.get(c.key)]]),
+      camera: { ...camera, cx: 17 }, areas, routes: new Map([survivor, retargeted].map(edge => [assignmentKey(edge), preferred(edge)])),
+      representations: representationRows(survivor), ...hints(survivor) });
+  });
+
+  it.each(['abort', 'revoke', 'scope change', 'quota'] as const)('leaves queued and view edits intact on %s before commit', async mode => {
+    vi.useFakeTimers();
+    const adapter = createMemoryRememberedAdapter();
+    const store = new RememberedMapStore(rememberedMapScope(location.pathname), adapter);
+    const state = new RememberedViewState();
+    const cancellation = new AbortController();
+    const keys = batch();
+    let allowed = true;
+    try {
+      await store.read();
+      const original = new Map([[a.key, pin(1)], [b.key, pin(2)]]);
+      await store.commit(0, { cards: cards(a, b, c), positions: original });
+      await state.read(new AbortController().signal, adapter);
+      const edits = new Map([[a.key, pin(11)], [b.key, pin(12)], [c.key, pin(13)]]);
+      expect(state.operatorLayoutSettled({ positions: edits })).toBe(true);
+      const version = state.version, epoch = state.captureSource();
+      const write = adapter.write;
+      const pendingWrite = vi.spyOn(adapter, 'write').mockImplementationOnce((...args) => {
+        if (mode === 'abort') {
+          const signal = args[2]?.signal;
+          const aborted = vi.fn();
+          signal?.addEventListener('abort', aborted, { once: true });
+          expect(signal?.aborted).toBe(false);
+          cancellation.abort();
+          expect(aborted).toHaveBeenCalledOnce();
+          return Promise.reject(new RememberedAdapterError('aborted'));
+        }
+        if (mode === 'quota') return Promise.reject(new RememberedAdapterError('quota'));
+        if (mode === 'revoke') allowed = false;
+        if (mode === 'scope change') { keys.delete(a.key); keys.add(c.key); }
+        return write(...args);
+      });
+      const result = await state.forgetMany({ keys, signal: cancellation.signal, check: () => allowed });
+      expect(result).toEqual(mode === 'quota' ? { status: 'failed', warning: { section: 'storage', code: 'quota' } } : { status: 'obsolete' });
+      expect(pendingWrite).toHaveBeenCalledTimes(1);
+      const first = await store.read();
+      expect(first).toMatchObject({ revision: 1, observations: { cards: [a, b, c] }, layout: { cards: original } });
+      expect(state.version).toBe(version);
+      expect(state.captureSource()).toBe(epoch);
+      expect(state.snapshot().cards).toEqual(edits);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await store.read()).toMatchObject({ revision: 2, observations: { cards: [a, b, c] }, layout: { cards: edits } });
+    } finally { state.dispose(); sessionStorage.clear(); }
+  });
+
+  it('filters late queued edits and exact-receipt crash replay while keeping newer survivor edits', async () => {
+    vi.useFakeTimers();
+    const adapter = createMemoryRememberedAdapter();
+    const store = new RememberedMapStore(rememberedMapScope(location.pathname), adapter);
+    const nav = vi.spyOn(performance, 'getEntriesByType').mockReturnValue([{ type: 'reload' } as PerformanceNavigationTiming]);
+    sessionStorage.clear();
+    const state = new RememberedViewState();
+    const cancellation = new AbortController();
+    try {
+      await store.read();
+      await store.commit(0, { cards: cards(a, b, c, d), assignments: assignments(internal, inbound, outbound, survivor),
+        positions: new Map([a, b, c, d].map(card => [card.key, pin(0)])) });
+      await state.read(new AbortController().signal, adapter);
+      expect(state.operatorLayoutSettled({ positions: new Map([[a.key, pin(1)], [c.key, pin(3)], [d.key, pin(4)]]), camera })).toBe(true);
+      const epoch = state.captureSource();
+      const lost = { ...wire('Late', a.key), ownerKey: d.key };
+      const newer = { ...wire('New', d.key), ownerKey: c.key };
+      const late: RememberedLayoutDelta = {
+        positions: new Map([[a.key, pin(11)], [b.key, pin(12)], [c.key, pin(13)], [d.key, pin(4)]]),
+        sizes: new Map([[b.key, { mode: 'expand' }], [c.key, { mode: 'expand' }]]),
+        routes: new Map([[assignmentKey(outbound), null], [assignmentKey(inbound), preferred(inbound)], [assignmentKey(newer), preferred(newer)]]),
+        representations: new Map([...representationRows(outbound, newer), [routeFingerprintInput(canonicalRouteIdentity(inbound)!), null]]),
+        ...hints(inbound, outbound, newer), camera: { ...camera, cx: 42 }
+      };
+      const write = adapter.write;
+      let crashJournal: RememberedEditJournal | undefined, interruptedJournal: RememberedEditJournal | undefined;
+      const writes = vi.spyOn(adapter, 'write').mockImplementationOnce(async (...args) => {
+        state.stage({ cards: cards(a, b), assignments: assignments(lost, newer) }, epoch);
+        expect(state.operatorLayoutSettled(late)).toBe(true);
+        interruptedJournal = new RememberedEditJournal();
+        const result = await write(...args);
+        cancellation.abort(); // Revocation after durable commit cannot turn success into an obsolete result.
+        crashJournal = new RememberedEditJournal();
+        return result;
+      });
+      const version = state.version;
+      expect(await state.forgetMany({ keys: batch(), signal: cancellation.signal, check: () => true })).toEqual({ status: 'committed', revision: 2 });
+      expect(writes).toHaveBeenCalledTimes(1);
+      expect(state.version).toBe(version + 2); // One new operator edit and one forget publication.
+      const first = await store.read();
+      expect(first).toMatchObject({ revision: 2, layout: { cards: new Map([[c.key, pin(3)], [d.key, pin(4)]]), camera } });
+      expect(first.receipt).toBeDefined();
+      expect(interruptedJournal?.recoverDelta(1)).toEqual(late);
+      const survivorEdits = { camera: late.camera,
+        sizes: new Map([[c.key, { mode: 'expand' }]]), routes: new Map([[assignmentKey(newer), preferred(newer)]]),
+        representations: representationRows(newer), ...hints(newer) };
+      const surviving = { ...survivorEdits, cards: new Map([[c.key, pin(13)], [d.key, pin(4)]]) };
+      expect(state.snapshot()).toEqual(surviving);
+      expect(crashJournal?.recoverDelta(2, first.receipt)).toEqual({ ...survivorEdits, positions: new Map([[c.key, pin(13)]]) });
+      state.stage({ cards: cards(a), assignments: assignments(internal), positions: new Map([[a.key, pin(99)]]) }, epoch);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const saved = await store.read();
+      expect(saved.layout).toEqual(surviving);
+      expect(saved.observations).toEqual({ cards: [c, d], assignments: [survivor, newer] });
+      const rediscovered = { ...a, lastSeenAt: 100 };
+      state.stage({ cards: cards(rediscovered) }, state.captureSource());
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect((await store.read()).observations?.cards).toEqual([c, d, rediscovered]);
+    } finally { state.dispose(); nav.mockRestore(); sessionStorage.clear(); }
+  });
 });
 
 it('uses combined journal bytes and honors independent durable sizing limits', async () => {

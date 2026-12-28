@@ -19,7 +19,7 @@ interface ScopeRows {
   forgotten: Map<string, number>;
   rows: Map<string, ConfirmedPresence>;
 }
-type Mutation = { checkpoint: ReadonlyMap<string, ConfirmedPresence> } | { forget: string | undefined; now: number };
+type Mutation = { checkpoint: ReadonlyMap<string, ConfirmedPresence> } | { forget: ReadonlySet<string> | undefined; at: number };
 
 export const isPresenceSource = (value: unknown): value is PresenceSource => value === 'local' || value === 'http';
 export const isPresenceTime = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -87,20 +87,24 @@ function applyMutation(scope: ScopeRows, mutation: Mutation, now: number): boole
     }
     return changed;
   }
-  const removedAt = Math.max(mutation.now, now);
   if (mutation.forget === undefined) {
-    scope.clearedThrough = Math.max(scope.clearedThrough, removedAt);
+    scope.clearedThrough = Math.max(scope.clearedThrough, mutation.at, now);
     scope.rows.clear();
     scope.forgotten.clear();
-  } else {
-    const key = mutation.forget;
+    return true;
+  }
+  for (const key of mutation.forget) {
+    // The transaction may run after a newer observation has already been
+    // checkpointed by another tab. Fence only observations at the cut or older.
+    if ((scope.rows.get(key)?.lastConfirmedAt ?? -1) > mutation.at) continue;
     // Fail atomically at the cap rather than dropping active fences or
     // invalidating unrelated checkpoints. An absent row still needs a fence.
     if (!scope.forgotten.has(key) && scope.forgotten.size >= PRESENCE_ROW_LIMIT) throw new Error('Presence deletion fence budget exhausted');
-    scope.forgotten.set(key, Math.max(scope.forgotten.get(key) ?? -1, removedAt));
+    scope.forgotten.set(key, Math.max(scope.forgotten.get(key) ?? -1, mutation.at));
     scope.rows.delete(key);
+    changed = true;
   }
-  return true;
+  return changed;
 }
 
 /** Isolated from both the legacy map (including its writers) and portable layouts. */
@@ -172,6 +176,7 @@ export function openRememberedPresenceStore(win: Window, pathname: string) {
   return {
     read: () => update(),
     checkpoint: (checkpoint: ReadonlyMap<string, ConfirmedPresence>, active: () => boolean) => update({ checkpoint }, active),
-    remove: (now: number, forget?: string) => update({ now, forget })
+    remove: (at: number, forget?: string | ReadonlySet<string>) =>
+      update({ at, forget: typeof forget === 'string' ? new Set([forget]) : forget && new Set(forget) })
   };
 }

@@ -4,7 +4,7 @@ import {
 } from './remembered-map-adapter';
 import {
   assignmentKey, decodeRememberedAssignment, decodeRememberedCamera, decodeRememberedCard,
-  decodeRememberedPosition, isRecord, isRememberedKey, rememberedMapScope, rememberedExtraDecoders,
+  decodeRememberedPosition, decodeRepresentationKey, decodeRouteAssignmentKey, isRecord, isRememberedKey, rememberedMapScope, rememberedExtraDecoders,
   rememberedExtraKeys, rememberedExtraTables, rememberedLayoutDelta, isRememberedReceipt, representationFingerprint, routeFingerprintInput,
   sameRememberedRow, REMEMBERED_MAP_LIMITS as limits,
   type RememberedAssignment, type RememberedCard, type RememberedLayout, type RememberedLayoutDelta, type RememberedMapScope,
@@ -46,6 +46,42 @@ export type RememberedCommit = { readonly status: 'committed'; readonly revision
 /** A permit from current full-scan evidence, not a permission inferred from cache alone. */
 export interface RememberedForgetPermit extends RememberedGuard {
   readonly key: string;
+}
+
+export interface RememberedForgetManyPermit extends RememberedGuard {
+  readonly keys: ReadonlySet<string>;
+}
+
+export function singleRememberedForgetPermit(permit: RememberedForgetPermit): RememberedForgetManyPermit {
+  const { key, signal, receipt } = permit;
+  return { keys: new Set([key]), ...(signal ? { signal } : {}), ...(receipt ? { receipt } : {}),
+    check: () => permit.check() && permit.key === key };
+}
+
+export function snapshotRememberedForgetPermit(permit: RememberedForgetManyPermit): RememberedForgetManyPermit {
+  const keys = new Set(permit.keys);
+  const { signal, receipt } = permit;
+  return { keys, ...(signal ? { signal } : {}), ...(receipt ? { receipt } : {}), check: () => {
+    if (!keys.size || signal?.aborted || !permit.check() || signal?.aborted || permit.keys.size !== keys.size) return false;
+    // A mutable caller must not change which keys its check authorizes while we wait for CAS.
+    for (const key of keys) if (!permit.keys.has(key)) return false;
+    return true;
+  } };
+}
+
+type Endpoints = { ownerKey: string; targetKey?: string };
+const touches = (keys: ReadonlySet<string>, row?: Endpoints | null): boolean =>
+  !!row && (keys.has(row.ownerKey) || (row.targetKey !== undefined && keys.has(row.targetKey)));
+
+/** Shared by queued, view, and journal edits. Null edits can only be matched by the identity encoded in their key. */
+export function touchesForgottenKey(keys: ReadonlySet<string>, table: ExtraTable | 'positions' | 'assignments', id: string,
+  row: Endpoints | SessionCardPosition | RememberedSize | LayoutArea | null): boolean {
+  if (table === 'positions' || table === 'sizes') return keys.has(id);
+  if (table === 'areas') return false;
+  if (row && 'ownerKey' in row) return touches(keys, row);
+  if (table === 'routes' || table === 'assignments') return touches(keys, decodeRouteAssignmentKey(id));
+  if (table === 'representations') return touches(keys, decodeRepresentationKey(id));
+  return false; // A pending hint's digest does not encode endpoints; its tombstone cannot restore a row.
 }
 
 interface Table<T> { readonly rows: Map<string, T>; bytes: number }
@@ -501,8 +537,15 @@ export class RememberedMapStore {
   }
 
   forget(expected: Revision, permit: RememberedForgetPermit, staged?: RememberedLayoutDelta): Promise<RememberedCommit> {
+    return this.forgetMany(expected, singleRememberedForgetPermit(permit), staged);
+  }
+
+  forgetMany(expected: Revision, permit: RememberedForgetManyPermit, staged?: RememberedLayoutDelta): Promise<RememberedCommit> {
     // Commit surviving local edits in the deletion transaction. Otherwise an
     // immediate reload could see the new revision but not those edits.
+    const guard = snapshotRememberedForgetPermit(permit);
+    const { keys } = guard;
+    if (!keys.size || guard.signal?.aborted) return Promise.resolve({ status: 'obsolete' });
     let layout: RememberedDelta;
     try { layout = snapshotRememberedDelta(staged ?? {}); }
     catch (error) { return Promise.resolve({ status: 'failed', warning: error instanceof RejectedChange ? error.warning : storageWarning(error) }); }
@@ -512,24 +555,37 @@ export class RememberedMapStore {
       if (!state.layout || !state.cards || !state.assignments || !state.routes || !state.pendingRoutes || !state.sizes || !state.representations || !state.pendingRepresentations) {
         return { status: 'failed', warning: { section: 'storage', code: 'invalid' } };
       }
-      if (!state.cards.rows.has(permit.key) || permit.signal?.aborted || !permit.check()) return { status: 'obsolete' };
+      if (!guard.check()) return { status: 'obsolete' };
+      for (const key of keys) if (!state.cards.rows.has(key)) return { status: 'obsolete' };
       const assignments = new Map<string, null>();
-      for (const [id, row] of state.assignments.rows) if (row.ownerKey === permit.key || row.targetKey === permit.key) assignments.set(id, null);
+      for (const [id, row] of state.assignments.rows) if (touches(keys, row)) assignments.set(id, null);
+      const cards = new Map<string, null>();
       const positions = new Map(layout.positions);
-      positions.set(permit.key, null);
       const sizes = new Map(layout.sizes);
-      sizes.set(permit.key, null);
-      const touching = <T extends { ownerKey: string; targetKey: string }>(saved: Table<T>, edits: ReadonlyMap<string, T | null> | undefined) => {
+      for (const key of keys) {
+        cards.set(key, null);
+        if (state.layout.rows.has(key)) positions.set(key, null);
+        else positions.delete(key);
+        if (state.sizes.rows.has(key) || state.sizes.invalid?.has(key)) sizes.set(key, null);
+        else sizes.delete(key);
+      }
+      const removingIncident = <T extends Endpoints>(saved: Table<T>, edits: ReadonlyMap<string, T | null> | undefined) => {
         const result = new Map(edits);
-        for (const rows of [saved.rows, result]) for (const [id, row] of rows) {
-          if (row && (row.ownerKey === permit.key || row.targetKey === permit.key)) result.set(id, null);
+        for (const [id, row] of result) if (touches(keys, row)) {
+          if (saved.rows.has(id)) result.set(id, null);
+          else result.delete(id);
+        }
+        for (const [id, row] of saved.rows) if (touches(keys, row) && !result.get(id)) {
+          // If a surviving owner's staged route retargeted the alias away from the forgotten
+          // card, its replacement already removes the incident row and should be kept.
+          result.set(id, null);
         }
         return result;
       };
-      return this.write(expected, { ...layout, positions, sizes, routes: touching(state.routes, layout.routes),
-        representations: touching(state.representations, layout.representations),
-        pendingRepresentations: touching(state.pendingRepresentations, layout.pendingRepresentations),
-        pendingRoutes: touching(state.pendingRoutes, layout.pendingRoutes), cards: new Map([[permit.key, null]]), assignments }, permit);
+      return this.write(expected, { ...layout, positions, sizes, routes: removingIncident(state.routes, layout.routes),
+        representations: removingIncident(state.representations, layout.representations),
+        pendingRepresentations: removingIncident(state.pendingRepresentations, layout.pendingRepresentations),
+        pendingRoutes: removingIncident(state.pendingRoutes, layout.pendingRoutes), cards, assignments }, guard);
     });
   }
 

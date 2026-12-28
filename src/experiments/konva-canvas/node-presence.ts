@@ -49,7 +49,7 @@ export class NodePresence {
   private readonly pending = new Map<string, ConfirmedPresence>();
   private readonly changedKeys = new Set<string>();
   private restoreInterest: Set<string> | undefined;
-  private readonly forgottenDuringRestore = new Set<string>();
+  private readonly forgottenDuringRestore = new Map<string, number>();
   private writeQueue = Promise.resolve();
   private timer: number | undefined;
   private notifyQueued = false;
@@ -58,7 +58,7 @@ export class NodePresence {
   private checkpointDisabled = false;
   private disposed = false;
 
-  constructor(private readonly win: Window, pathname: string, remember: boolean,
+  constructor(private readonly win: Window, pathname: string, private readonly remember: boolean,
     private readonly changed: (keys: ReadonlySet<string>) => void) {
     if (!remember) return;
     try { this.store = openRememberedPresenceStore(win, pathname); }
@@ -100,16 +100,27 @@ export class NodePresence {
 
   get(key: string): NodePresenceSnapshot | undefined { return snapshot(this.evidence(key)); }
 
-  forget(key: string): void {
-    if (this.disposed) return;
-    const had = !!this.evidence(key);
-    this.current.delete(key);
-    this.pending.delete(key);
-    this.restored.delete(key);
-    this.seenRestored.delete(key);
-    if (this.restoreInterest) this.forgottenDuringRestore.add(key);
-    if (had) this.notify(key);
-    if (isRememberedKey(key)) this.remove(key);
+  forget(key: string): void { void this.forgetMany(new Set([key])); }
+
+  /** Drop history at or before the primary write's cut, reporting secondary durability separately. */
+  forgetMany(keys: ReadonlySet<string>, cutoff = Date.now()): Promise<boolean> {
+    if (this.disposed || !keys.size) return Promise.resolve(true);
+    if (!isPresenceTime(cutoff)) return Promise.resolve(false);
+    const stored = new Set<string>();
+    const isNewer = (row?: ConfirmedPresence) => (row?.lastConfirmedAt ?? -1) > cutoff;
+    for (const key of keys) {
+      const before = this.evidence(key);
+      if (!isNewer(this.current.get(key)?.confirmed)) this.current.delete(key);
+      if (!isNewer(this.pending.get(key))) this.pending.delete(key);
+      if (!isNewer(this.restored.get(key))) {
+        this.restored.delete(key);
+        this.seenRestored.delete(key);
+      }
+      if (this.restoreInterest) this.forgottenDuringRestore.set(key, Math.max(cutoff, this.forgottenDuringRestore.get(key) ?? -1));
+      if (before && !isNewer(before.confirmed)) this.notify(key);
+      if (isRememberedKey(key)) stored.add(key);
+    }
+    return stored.size ? this.remove(cutoff, stored) : Promise.resolve(true);
   }
 
   clear(): void {
@@ -125,7 +136,7 @@ export class NodePresence {
     this.seenRestored.clear();
     this.restoreInterest = undefined;
     this.forgottenDuringRestore.clear();
-    this.remove();
+    void this.remove(Date.now());
   }
 
   dispose(): void {
@@ -166,7 +177,7 @@ export class NodePresence {
     this.restoreInterest = undefined;
     if (!interested || this.disposed) return;
     const restored = new Map(rows);
-    for (const key of this.forgottenDuringRestore) restored.delete(key);
+    for (const [key, at] of this.forgottenDuringRestore) if ((restored.get(key)?.lastConfirmedAt ?? -1) <= at) restored.delete(key);
     this.forgottenDuringRestore.clear();
     this.restored = restored;
     // Do not emit saved-only keys; no confirmation on disk can change a
@@ -211,15 +222,15 @@ export class NodePresence {
     }, this.urgent ? 0 : TIMESTAMP_CHECKPOINT_MS);
   }
 
-  private remove(key?: string) {
-    const now = Date.now();
+  private remove(at: number, keys?: ReadonlySet<string>): Promise<boolean> {
     if (!this.pending.size) { this.urgent = false; this.cancelTimer(); }
     const store = this.store;
-    if (store) {
-      // Keep explicit removal ordered after started checkpoints, even if the
-      // renderer disposes immediately after a successful map Clear/Forget.
-      this.writeQueue = this.writeQueue.then(async () => { await store.remove(now, key); }).catch(() => { /* Session state was already removed. */ });
-    }
+    if (!store) return Promise.resolve(!this.remember);
+    // Keep explicit removal ahead of later checkpoints, even if the renderer
+    // disposes immediately after a successful map Clear/Forget.
+    const removed = this.writeQueue.then(() => store.remove(at, keys)).then(() => true, () => false);
+    this.writeQueue = removed.then(() => undefined);
+    return removed;
   }
 
   private cancelTimer() {

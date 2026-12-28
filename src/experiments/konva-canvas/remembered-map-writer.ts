@@ -1,7 +1,8 @@
 import type { RememberedGuard } from './remembered-map-adapter';
-import { decodeRouteAssignmentKey, decodeRepresentationKey, rememberedExtraTables, rememberedLayoutDelta, type RememberedAssignment, type RememberedCard, type RememberedLayout,
+import { rememberedExtraTables, rememberedLayoutDelta, type RememberedAssignment, type RememberedCard, type RememberedLayout,
   type RememberedLayoutDelta, type RememberedRoutePreference, type PendingRoutePreference, type RememberedSize, type RememberedRepresentation, type PendingRepresentation } from './remembered-map-model';
-import { snapshotRememberedDelta, type RememberedCommit, type RememberedDelta, type RememberedForgetPermit, type RememberedMapStore } from './remembered-map-store';
+import { singleRememberedForgetPermit, snapshotRememberedDelta, snapshotRememberedForgetPermit, touchesForgottenKey,
+  type RememberedCommit, type RememberedDelta, type RememberedForgetManyPermit, type RememberedForgetPermit, type RememberedMapStore } from './remembered-map-store';
 import type { SessionCamera, SessionCardPosition } from './session-layout';
 import type { LayoutArea } from './layout-area';
 
@@ -23,12 +24,10 @@ const empty = (): Pending => ({ positions: new Map(), camera: undefined, cards: 
 const hasLayout = (p: Pending) => !!(p.positions.size || p.camera !== undefined || rememberedExtraTables.some(table => p[table].size));
 const hasHistory = (p: Pending) => p.cards.size > 0 || p.assignments.size > 0;
 
-const ownerOf = (id: string): string | undefined => decodeRouteAssignmentKey(id)?.ownerKey;
-
 export interface RememberedWriteFlight {
   readonly receipt: string;
   readonly consumed: RememberedLayoutDelta;
-  readonly forgottenKey?: string;
+  readonly forgottenKeys?: ReadonlySet<string>;
 }
 
 function makeReceipt(): string | undefined {
@@ -136,9 +135,17 @@ export class RememberedMapWriter {
     return saving;
   }
 
-  /** Local barrier: pending edits touching the forgotten identity cannot be carried across its revision. */
   forget(permit: RememberedForgetPermit): Promise<RememberedCommit> {
+    return this.forgetMany(singleRememberedForgetPermit(permit));
+  }
+
+  /** Local barrier: pending edits touching the forgotten identities cannot be carried across its revision. */
+  forgetMany(input: RememberedForgetManyPermit): Promise<RememberedCommit> {
+    const permit = snapshotRememberedForgetPermit(input);
+    const { keys } = permit;
+    if (!keys.size || permit.signal?.aborted) return Promise.resolve({ status: 'obsolete' });
     return this.exclusive('forget', async () => {
+      if (!permit.check()) return { status: 'obsolete' };
       const staged = this.captureLayout();
       const cancellation = new AbortController();
       const sources = [this.lifetime.signal, ...(permit.signal ? [permit.signal] : [])];
@@ -149,29 +156,21 @@ export class RememberedMapWriter {
       }
       let result: RememberedCommit;
       try {
-        result = await this.withFlight({ key: permit.key, signal: cancellation.signal,
+        result = await this.withFlight({ keys, signal: cancellation.signal,
           check: () => !cancellation.signal.aborted && !this.gesture && !this.paused && permit.check() }, staged,
-        guard => this.store.forget(this.current, guard, staged), permit.key);
+        guard => this.store.forgetMany(this.current, guard, staged), keys);
       } finally { for (const signal of sources) signal.removeEventListener('abort', abort); }
       if (result.status === 'committed') {
         this.source.invalidate();
         const consumed = this.ackLayout(staged);
-        const { key } = permit;
-        this.pending.positions.delete(key);
-        this.pending.sizes.delete(key);
-        this.pending.cards.delete(key);
-        for (const [id, row] of this.pending.assignments) {
-          if (row?.targetKey === key || row?.ownerKey === key || ownerOf(id) === key) this.pending.assignments.delete(id);
+        for (const key of keys) {
+          this.pending.positions.delete(key);
+          this.pending.sizes.delete(key);
+          this.pending.cards.delete(key);
         }
-        for (const [id, row] of this.pending.routes) {
-          if (row?.targetKey === key || row?.ownerKey === key || ownerOf(id) === key) this.pending.routes.delete(id);
+        for (const table of ['assignments', 'routes', 'pendingRoutes', 'representations', 'pendingRepresentations'] as const) {
+          for (const [id, row] of this.pending[table]) if (touchesForgottenKey(keys, table, id, row)) this.pending[table].delete(id);
         }
-        for (const [id, row] of this.pending.pendingRoutes) if (row?.targetKey === key || row?.ownerKey === key) this.pending.pendingRoutes.delete(id);
-        for (const [id, row] of this.pending.representations) {
-          const owner = row ?? decodeRepresentationKey(id);
-          if (owner?.targetKey === key || owner?.ownerKey === key) this.pending.representations.delete(id);
-        }
-        for (const [id, row] of this.pending.pendingRepresentations) if (row?.targetKey === key || row?.ownerKey === key) this.pending.pendingRepresentations.delete(id);
         this.report(result, 'forget', consumed);
       }
       return result;
@@ -283,10 +282,10 @@ export class RememberedMapWriter {
   }
 
   private async withFlight<G extends RememberedGuard>(guard: G, consumed: RememberedLayoutDelta,
-    write: (active: G) => Promise<RememberedCommit>, forgottenKey?: string): Promise<RememberedCommit> {
+    write: (active: G) => Promise<RememberedCommit>, forgottenKeys?: ReadonlySet<string>): Promise<RememberedCommit> {
     const receipt = this.onFlight && makeReceipt();
     if (!receipt) return write(guard);
-    this.onFlight?.({ receipt, consumed, ...(forgottenKey ? { forgottenKey } : {}) });
+    this.onFlight?.({ receipt, consumed, ...(forgottenKeys ? { forgottenKeys } : {}) });
     try { return await write({ ...guard, receipt }); }
     finally { this.onFlight?.(undefined); }
   }

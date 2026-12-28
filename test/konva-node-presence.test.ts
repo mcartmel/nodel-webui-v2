@@ -1,8 +1,25 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NodePresence } from '../src/experiments/konva-canvas/node-presence';
+import * as storage from '../src/experiments/konva-canvas/remembered-presence-store';
 
 const key = 'simple:node';
 const other = 'simple:other';
+const survivor = 'simple:survivor';
+
+type Rows = ReadonlyMap<string, storage.ConfirmedPresence>;
+const positive = (lastConfirmedAt: number) => ({ source: 'local' as const, lastConfirmedAt });
+
+function deferred() {
+  let resolve!: (rows: Rows) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<Rows>((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 function session() {
   const getStorage = vi.fn(() => { throw new Error('Live-only must not open storage'); });
@@ -88,5 +105,104 @@ describe('NodePresence session evidence', () => {
     await Promise.resolve();
     expect(changed).toHaveBeenCalledTimes(1);
     expect(getStorage).not.toHaveBeenCalled();
+  });
+});
+
+function rememberedSession(read: Promise<Rows> = Promise.resolve(new Map())) {
+  const remove = vi.fn<ReturnType<typeof storage.openRememberedPresenceStore>['remove']>().mockResolvedValue(new Map());
+  const checkpoint = vi.fn<ReturnType<typeof storage.openRememberedPresenceStore>['checkpoint']>().mockImplementation(async rows => rows);
+  vi.spyOn(storage, 'openRememberedPresenceStore').mockReturnValue({ read: () => read, remove, checkpoint });
+  const win = { setTimeout, clearTimeout } as unknown as Window;
+  const changed = vi.fn<(keys: ReadonlySet<string>) => void>();
+  const presence = new NodePresence(win, '/topology', true, changed);
+  return { presence, changed, remove, checkpoint };
+}
+
+describe('NodePresence committed batch cleanup', () => {
+  it('fences a pending restore and coalesces removals and notifications', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(100);
+    const restore = deferred();
+    const { presence, changed, remove } = rememberedSession(restore.promise);
+    presence.confirm(key, 'local', 75);
+    presence.unresolved(other);
+    expect(presence.get(survivor)).toBeUndefined(); // Register interest before hydration.
+    await Promise.resolve();
+    changed.mockClear();
+
+    const stored = presence.forgetMany(new Set([key, other]));
+    expect(presence.get(key)).toBeUndefined();
+    expect(presence.get(other)).toBeUndefined();
+    restore.resolve(new Map([[key, positive(90)], [other, positive(90)], [survivor, positive(80)]]));
+    expect(await stored).toBe(true);
+    expect(changed.mock.calls).toEqual([[new Set([key, other])], [new Set([survivor])]]);
+    expect(presence.get(key)).toBeUndefined();
+    expect(presence.get(other)).toBeUndefined();
+    expect(presence.get(survivor)).toEqual(positive(80));
+    expect(remove).toHaveBeenCalledExactlyOnceWith(100, new Set([key, other]));
+    presence.dispose();
+  });
+
+  it('writes a post-removal positive after the pending removal, even when removal fails', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(100);
+    const { presence, remove, checkpoint } = rememberedSession();
+    const oldFlight = deferred();
+    const removal = deferred();
+    checkpoint.mockReturnValueOnce(oldFlight.promise);
+    remove.mockReturnValueOnce(removal.promise);
+    presence.confirm(key, 'local', 90);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(checkpoint).toHaveBeenCalledTimes(1);
+
+    const stored = presence.forgetMany(new Set([key, other]));
+    vi.setSystemTime(101);
+    presence.confirm(key, 'http', 101);
+    expect(remove).not.toHaveBeenCalled();
+    oldFlight.resolve(new Map());
+    await vi.advanceTimersByTimeAsync(1);
+    expect(remove).toHaveBeenCalledExactlyOnceWith(100, new Set([key, other]));
+    expect(checkpoint).toHaveBeenCalledTimes(1);
+    removal.reject(new Error('IDB aborted'));
+    expect(await stored).toBe(false);
+    expect(presence.get(key)).toEqual({ source: 'http', lastConfirmedAt: 101 });
+    expect(presence.get(other)).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(checkpoint).toHaveBeenCalledTimes(2);
+    expect(checkpoint.mock.lastCall?.[0]).toEqual(new Map([[key, { source: 'http', lastConfirmedAt: 101 }]]));
+    presence.dispose();
+  });
+
+  it('keeps observations newer than the forget cut if a late read captured them', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(100);
+    const restore = deferred();
+    const { presence } = rememberedSession(restore.promise);
+    const stored = presence.forgetMany(new Set([key, other]));
+    vi.setSystemTime(102);
+    restore.resolve(new Map([[key, positive(101)], [other, positive(100)]]));
+    await stored;
+    expect(presence.get(key)).toEqual(positive(101));
+    expect(presence.get(other)).toBeUndefined();
+    presence.dispose();
+  });
+
+  it('uses the earlier primary write cut for a newer pending checkpoint and a late restore', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(110);
+    const restore = deferred();
+    const { presence, checkpoint, remove } = rememberedSession(restore.promise);
+    presence.confirm(key, 'local', 110);
+    vi.setSystemTime(130); // The primary write settled after this new observation.
+    const stored = presence.forgetMany(new Set([key, other, survivor]), 100);
+    restore.resolve(new Map([[key, positive(90)], [other, positive(120)], [survivor, positive(100)]]));
+    expect(await stored).toBe(true);
+    expect(remove).toHaveBeenCalledExactlyOnceWith(100, new Set([key, other, survivor]));
+    expect(presence.get(key)).toEqual(positive(110));
+    expect(presence.get(other)).toEqual(positive(120));
+    expect(presence.get(survivor)).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(checkpoint).toHaveBeenCalledExactlyOnceWith(new Map([[key, positive(110)]]), expect.any(Function));
+    presence.dispose();
   });
 });
