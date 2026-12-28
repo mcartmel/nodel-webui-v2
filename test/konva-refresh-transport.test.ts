@@ -579,8 +579,8 @@ describe('refresh response coverage and physical budget', () => {
     const endpointOnlyPending = transport.read(alpha, signal(), false);
     await vi.advanceTimersByTimeAsync(500);
     const endpointOnly = await endpointOnlyPending;
-    expect(endpointOnly.outcome).toBe('partial');
-    if (endpointOnly.outcome === 'partial') expect(endpointOnly.prepared.connections.size).toBe(0);
+    expect(endpointOnly.outcome).toBe('read');
+    if (endpointOnly.outcome === 'read') expect(endpointOnly.prepared.connections.size).toBe(0);
     const empty = transport.read(alpha, signal(), false);
     await vi.advanceTimersByTimeAsync(250);
     await expect(empty).resolves.toMatchObject({ outcome: 'read' });

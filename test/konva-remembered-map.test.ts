@@ -713,7 +713,7 @@ describe('live evidence and history overlay', () => {
     const overlay = new RememberedOverlay();
     const owner = { id: JSON.stringify(['node', a.key]), key: a.key, name: a.name };
     const common = { owner, lookupState: 'found', issues: [], attempts: [], source: 'remote' } as const;
-    const body = { actions: { Trigger: { action: 'Endpoint' }, OldAlias: { node: b.name, action: 'Endpoint' } }, events: {} };
+    const body = { actions: { Trigger: { node: '---', action: 'Endpoint' }, OldAlias: { node: b.name, action: 'Endpoint' } }, events: {} };
     const action = { type: 'object', properties: { node: { type: 'string' }, action: { type: 'string' } } };
     const schema = (properties: Record<string, unknown>) => ({ type: 'object', properties: { actions: { type: 'object', properties } } });
     const evidence = rememberedOwnerEvidence({ ...common, ...prepareRemoteOwnerInspection(owner,

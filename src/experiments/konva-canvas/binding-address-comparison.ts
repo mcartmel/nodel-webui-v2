@@ -1,9 +1,8 @@
 import { MAX_API_COLLECTION_ITEMS } from '../../api/codecs/nodel-codecs';
 import type { NodelRemoteBindings } from '../../api/nodel-types';
 import { isRecord } from '../../utils/records';
-import { isUsableNodeName } from '../../utils/node-name';
 import { maxEnrichmentResponseBytes, routeLimit, type RemoteCandidate, type RemoteCandidateSet } from './enrichment-transport';
-import { localNodeKey } from './local-graph';
+import { isUnassignedBinding, localNodeKey } from './local-graph';
 import { decodeRememberedAssignment } from './remembered-map-model';
 import { isRememberedText } from './remembered-storage-schema';
 
@@ -69,16 +68,8 @@ function normalize(ownerKey: string, bindings: NodelRemoteBindings, budget: numb
         const endpoint: unknown = hasEndpoint ? row[kind] : undefined;
         const opposite: unknown = row[kind === 'action' ? 'event' : 'action'];
         const noOpposite = opposite == null || opposite === '';
-        const nodeUnset = node == null || node === '';
-        const endpointUnset = endpoint == null || endpoint === '';
-        // A valid node with no endpoint is an authoritative explicit unset in
-        // Nodel. Opposite-kind endpoint data, however, cannot establish this
-        // kind's assignment or be silently discarded.
-        if (noOpposite && nodeUnset && endpointUnset) assignment = null;
-        else if (noOpposite && typeof node === 'string' && node !== '' && endpointUnset) {
-          const targetKey = localNodeKey(node);
-          if (targetKey.startsWith('simple:') && isUsableNodeName(node)) assignment = null;
-        } else if (noOpposite && typeof node === 'string' && typeof endpoint === 'string') {
+        if (noOpposite && isUnassignedBinding(node, endpoint)) assignment = null;
+        else if (noOpposite && typeof node === 'string' && typeof endpoint === 'string') {
           const targetKey = localNodeKey(node), endpointKey = localNodeKey(endpoint);
           if (targetKey.startsWith('simple:') && endpointKey.startsWith('simple:')) {
             // As in owner-reconciliation, non-cacheable rows are positive only.

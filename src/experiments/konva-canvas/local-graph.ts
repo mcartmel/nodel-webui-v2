@@ -10,7 +10,7 @@ import type { InspectionKey } from './topology-presentation';
 export type LocalReadState = 'read' | 'partial' | 'unread' | 'not-requested';
 export type LocalBindingKind = 'action' | 'event';
 
-/** A decoded assignment row. Missing fields are intentional and mean incomplete. */
+/** A decoded assignment row. Missing fields leave the binding inactive. */
 export interface LocalAssignmentRow {
   alias: string;
   node?: string;
@@ -33,26 +33,27 @@ export interface LocalSnapshot {
   locals: readonly LocalOwnerSnapshot[];
 }
 
+function assignmentRows(section: Readonly<Record<string, unknown>> | undefined, kind: LocalBindingKind): LocalAssignmentRow[] {
+  return Object.entries(section ?? {}).map(([alias, value]) => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return { alias, malformed: true };
+    const record = value as Record<string, unknown>;
+    const endpoint = record[kind];
+    const opposite = record[kind === 'action' ? 'event' : 'action'];
+    return {
+      alias,
+      ...(typeof record.node === 'string' ? { node: record.node } : {}),
+      ...(typeof endpoint === 'string' ? { endpoint } : {}),
+      ...((Object.hasOwn(record, 'node') && typeof record.node !== 'string') ||
+        (Object.hasOwn(record, kind) && typeof endpoint !== 'string') || (opposite != null && opposite !== '') ? { malformed: true } : {})
+    };
+  });
+}
+
 /** Adapt the bounded GET snapshot without leaking API shapes into the graph model. */
 export function graphInputFromLocalSnapshot(snapshot: BoundedLocalSnapshot): LocalSnapshot {
-  const stringField = (value: unknown, key: string): string | undefined => {
-    if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
-    const field = (value as Record<string, unknown>)[key];
-    return typeof field === 'string' ? field : undefined;
-  };
   return {
     locals: snapshot.owners.map((owner) => {
       const readState: LocalReadState = owner.status === 'read' ? 'read' : 'unread';
-      const rows = (section: Readonly<Record<string, unknown>> | undefined, kind: LocalBindingKind): LocalAssignmentRow[] =>
-        Object.entries(section ?? {}).map(([alias, value]) => {
-          const malformed = value === null || typeof value !== 'object' || Array.isArray(value);
-          const node = stringField(value, 'node');
-          const endpoint = stringField(value, kind);
-          const hasNode = value !== null && typeof value === 'object' && !Array.isArray(value) && Object.hasOwn(value, 'node');
-          const hasEndpoint = value !== null && typeof value === 'object' && !Array.isArray(value) && Object.hasOwn(value, kind);
-          return { alias, ...(node === undefined ? {} : { node }), ...(endpoint === undefined ? {} : { endpoint }),
-            ...((malformed || (hasNode && node === undefined) || (hasEndpoint && endpoint === undefined)) ? { malformed: true } : {}) };
-        });
       return {
         name: owner.name,
         readState,
@@ -62,8 +63,8 @@ export function graphInputFromLocalSnapshot(snapshot: BoundedLocalSnapshot): Loc
               : owner.reason === 'unfinished' ? 'queued' : 'not-inspected' } : {}),
         ...(owner.localPathName === undefined ? {} : { localPathName: owner.localPathName }),
         ...(owner.status === 'read' ? {
-          actions: rows(owner.bindings.actions, 'action'),
-          events: rows(owner.bindings.events, 'event')
+          actions: assignmentRows(owner.bindings.actions, 'action'),
+          events: assignmentRows(owner.bindings.events, 'event')
         } : {})
       };
     })
@@ -186,6 +187,17 @@ export function preparedOwnerDeclaredAliases(result: RemoteEnrichmentResult<Loca
 const tupleId = (...parts: string[]): string => JSON.stringify(parts);
 const compareText = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
 const usableNameKey = (name: string): string | undefined => javaSimpleNameKey(name) || undefined;
+
+/** Nodel can store either half of an inactive binding, including a recipe default. */
+export function isUnassignedBinding(node: unknown, endpoint: unknown): boolean {
+  const nodeUnset = node == null || node === '';
+  const endpointUnset = endpoint == null || endpoint === '';
+  if (!nodeUnset && !endpointUnset) return false;
+  if (nodeUnset && endpointUnset) return true;
+  const stored = nodeUnset ? endpoint : node;
+  return typeof stored === 'string' && isUsableNodeName(stored) && Boolean(usableNameKey(stored));
+}
+
 const nameIdentity = (name: string): string => {
   const key = usableNameKey(name);
   return key ? `simple:${key}` : `opaque:${name}`;
@@ -461,31 +473,11 @@ function reconstructLocalGraph(snapshot: LocalSnapshot, followUpOwners?: Map<str
         }
         const targetName = preferredSpelling(group.map((row) => row.node));
         const endpoint = preferredSpelling(group.map((row) => row.endpoint));
-        const targetKey = targetName === undefined ? undefined : usableNameKey(targetName);
-        const endpointKey = endpoint === undefined ? undefined : usableNameKey(endpoint);
-        // A configured alias is either set (both values usable) or simply unset.
-        // Unset rows are ordinary configuration, not malformed reads, and must
-        // not create a provisional target or affect the frozen lookup worklist.
-        if (!targetKey && !endpointKey) {
-          if ((targetName?.length ?? 0) > 0 || (endpoint?.length ?? 0) > 0) { markIncomplete(owner.id); markPartial(owner); }
-          continue;
-        }
-        if (!targetKey && endpointKey) {
-          // Endpoint-only rows are not evidence that an existing alias was
-          // explicitly unset; they are incomplete configuration data.
+        // Inactive bindings count towards the total, but never create a target or lookup.
+        if (isUnassignedBinding(targetName, endpoint)) continue;
+        if (!targetName || !endpoint || !usableNameKey(targetName) || !usableNameKey(endpoint)) {
           markIncomplete(owner.id);
           markPartial(owner);
-          continue;
-        }
-        if (targetName !== undefined && targetName.length > 0 && !endpoint && !isUsableNodeName(targetName)) {
-          markIncomplete(owner.id);
-          markPartial(owner);
-          continue;
-        }
-        if (!targetKey || !targetName || !endpointKey || !endpoint) {
-          const invalidNode = targetName !== undefined && targetName.length > 0 && !targetKey;
-          const invalidEndpoint = endpoint !== undefined && endpoint.length > 0 && !endpointKey;
-          if (invalidNode || invalidEndpoint) { markIncomplete(owner.id); markPartial(owner); }
           continue;
         }
 
@@ -547,22 +539,9 @@ export function prepareRemoteOwnerInspection(
   /** Supply the live node index only when collecting follow-ups. */
   inventory?: ReadonlyMap<string, LocalGraphNode>
 ): { outcome: 'read' | 'partial'; prepared: LocalGraph; followUpOwners?: readonly RemoteEnrichmentOwner[] } {
-  const rows = (section: Readonly<Record<string, unknown>> | undefined, kind: LocalBindingKind): LocalAssignmentRow[] =>
-    Object.entries(section ?? {}).map(([alias, value]) => {
-      if (value === null || typeof value !== 'object' || Array.isArray(value)) return { alias, malformed: true };
-      const record = value as Record<string, unknown>;
-      const endpoint = record[kind];
-      const opposite = record[kind === 'action' ? 'event' : 'action'];
-      return {
-        alias,
-        ...(typeof record.node === 'string' ? { node: record.node } : {}),
-        ...(typeof endpoint === 'string' ? { endpoint } : {}),
-        ...((Object.hasOwn(record, 'node') && typeof record.node !== 'string') ||
-          (Object.hasOwn(record, kind) && typeof endpoint !== 'string') || (opposite != null && opposite !== '') ? { malformed: true } : {})
-      };
-    });
   const followUps = inventory ? new Map<string, RemoteEnrichmentOwner>() : undefined;
-  const prepared = reconstructLocalGraph({ locals: [{ name: owner.name, readState: 'read', actions: rows(bindings.actions, 'action'), events: rows(bindings.events, 'event') }] }, followUps);
+  const prepared = reconstructLocalGraph({ locals: [{ name: owner.name, readState: 'read',
+    actions: assignmentRows(bindings.actions, 'action'), events: assignmentRows(bindings.events, 'event') }] }, followUps);
   const localOwner = prepared.nodes.get(owner.id);
   const declared = projectedDeclaredAliasKeys(bindings);
   if (localOwner && declared) preparedAliasKeys.set(localOwner, declared);

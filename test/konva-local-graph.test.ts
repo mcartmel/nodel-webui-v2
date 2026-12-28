@@ -795,7 +795,7 @@ describe('local topology graph, layout, and renderer projection', () => {
     expect(projectLocalGraph(graph).nodes[0]).toMatchObject({ name: owner.name, displayStatus: 'No advertised route' });
   });
 
-  it('adapts the bounded-read contract while preserving incomplete rows and unread state', () => {
+  it('adapts the bounded-read contract while preserving unassigned rows and unread state', () => {
     const input = graphInputFromLocalSnapshot({ owners: [
       { key: 'owner', name: 'Owner', status: 'read', bindings: {
         actions: { Good: { node: 'Peer', action: 'A' }, TargetOnly: { node: 'Other' }, EndpointOnly: { action: 'B' }, Unbound: {} },
@@ -811,10 +811,11 @@ describe('local topology graph, layout, and renderer projection', () => {
     expect([...graph.nodes.values()].some((node) => node.name === 'Failed Owner' && node.bindingsRead === 'unread')).toBe(true);
     expect([...graph.nodes.values()].some((node) => node.name === 'Other')).toBe(false);
     expect(graph.connections.size).toBe(2);
-    expect(graph.incompleteAssignments).toBe(1);
+    expect(graph.incompleteAssignments).toBe(0);
     expect(graph.nodes.get(JSON.stringify(['node', localNodeKey('Owner')]))?.bindingCounts).toEqual({ set: 2, total: 5 });
-    expect(projectLocalGraph(graph).summary).toContain('incomplete');
+    expect(projectLocalGraph(graph).summary).not.toContain('incomplete');
     const cards = new Map(projectLocalGraph(graph).nodes.map(({ name, displayStatus }) => [name, displayStatus]));
+    expect(cards.get('Owner')).toBe('');
     expect(cards.get('Failed Owner')).toBe('Unreachable');
     expect(cards.get('Invalid Owner')).toBe('Invalid response');
     expect(cards.get('Timed Out Owner')).toBe('Unreachable');
@@ -1219,7 +1220,29 @@ describe('local topology graph, layout, and renderer projection', () => {
     expect(setRemoteOwnerState(left.graph, alpha!.id, { lookup: 'found' }).nodeIds).toEqual([alpha!.id]);
   });
 
-  it('treats node-only aliases as unset and endpoint-only aliases as incomplete', () => {
+  it('does not mistake mixed action and event fields for an inactive binding in a local snapshot', () => {
+    const mixed = { action: 'Go', event: 'Changed' };
+    const graph = buildLocalGraph(graphInputFromLocalSnapshot({ owners: [
+      { key: 'owner', name: 'Owner', status: 'read', bindings: { actions: { Run: mixed }, events: { Listen: mixed } } }
+    ] }));
+    expect(graph.incompleteAssignments).toBe(2);
+    expect(projectLocalGraph(graph).nodes[0]?.displayStatus).toBe('Bindings partially loaded');
+  });
+
+  it('counts default event names without nodes as unassigned on the catalog card', () => {
+    const names = ['HostAddress', 'HostName', 'HostTitle', 'HostUrl', 'PageTitle', 'PanelVisible', 'Status'];
+    const events = Object.fromEntries(names.map(event => [event, { event }]));
+    const graph = buildLocalGraph(graphInputFromLocalSnapshot({ owners: [
+      { key: 'catalog', name: 'Nodel Components Catalog', status: 'read', bindings: { actions: {}, events } }
+    ] }));
+    expect(graph.connections.size).toBe(0);
+    expect(graph.incompleteAssignments).toBe(0);
+    const [card] = projectLocalGraph(graph).nodes;
+    expect(card?.displayStatus).toBe('');
+    expect(card?.tooltip).toContain('Inspection succeeded; 7 configured bindings, 7 unassigned bindings.');
+  });
+
+  it('treats node-only and endpoint-only remote aliases as unassigned without discovering targets', () => {
     const owner = { id: JSON.stringify(['node', localNodeKey('Alpha')]), key: localNodeKey('Alpha'), name: 'Alpha' };
     const graph = buildLocalGraph({ locals: [{ name: 'Room', readState: 'read', actions: [{ alias: 'Alpha', node: 'Alpha', endpoint: 'Use' }] }] });
     const alpha = graph.eligibleRemoteOwners[0]!;
@@ -1227,20 +1250,20 @@ describe('local topology graph, layout, and renderer projection', () => {
       TargetOnly: { node: 'Unresolved Target' },
       EndpointOnly: { action: 'Unresolved Endpoint' },
       Unbound: {}
-    }, events: {} };
+    }, events: { Default: { event: 'Changed' }, Blank: { node: '', event: 'Ready' } } };
     const remote = prepareRemoteOwnerInspection(owner, halfConfigured);
-    expect(remote.outcome).toBe('partial');
-    expect(remote.prepared.incompleteAssignments).toBe(1);
+    expect(remote.outcome).toBe('read');
+    expect(remote.prepared.incompleteAssignments).toBe(0);
     expect(remote.prepared.conflicts).toEqual([]);
     expect(remote.prepared.connections.size).toBe(0);
     expect([...remote.prepared.nodes.values()].map(({ name }) => name)).toEqual(['Alpha']);
     expect(remote.prepared.eligibleRemoteOwners).toEqual([]);
-    expect(remote.prepared.nodes.get(owner.id)?.bindingCounts).toEqual({ set: 0, total: 3 });
-    applyRemoteOwnerInspection(graph, alpha.id, { status: 'partial', bindings: halfConfigured });
+    expect(remote.prepared.nodes.get(owner.id)?.bindingCounts).toEqual({ set: 0, total: 5 });
+    applyRemoteOwnerInspection(graph, alpha.id, { status: remote.outcome, bindings: halfConfigured });
     const projection = projectLocalGraph(graph);
-    expect(projection.nodes.find(({ name }) => name === 'Alpha')?.displayStatus).toBe('Bindings partially loaded');
-    expect(projection.nodes.find(({ name }) => name === 'Alpha')?.tooltip).toContain('Bindings partially loaded.');
-    expect(projection.summary).toContain('incomplete');
+    expect(projection.nodes.find(({ name }) => name === 'Alpha')?.displayStatus).toBe('');
+    expect(projection.nodes.find(({ name }) => name === 'Alpha')?.tooltip).toContain('5 unassigned bindings.');
+    expect(projection.summary).not.toContain('incomplete');
   });
 
   it('keeps malformed assignment values partial instead of treating them as unset', () => {

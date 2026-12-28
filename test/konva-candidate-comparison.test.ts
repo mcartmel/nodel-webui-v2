@@ -390,18 +390,18 @@ describe('binding address decisions', () => {
     expect(result).not.toHaveProperty('bindings');
   });
 
-  it('treats node-only rows as explicit unsets, equivalent to empty maps but distinct from full assignments', () => {
-    const nodeOnly = { actions: { Start: { node: 'Target' } }, events: {} };
-    expect(compare([read(nodeOnly), read({ actions: { Start: {} }, events: {} }), timeout]).decision())
+  it.each([{ node: 'Target' }, { action: 'Play' }, { node: '', action: 'Play' }])('treats %j as unset, distinct from a full assignment', (row) => {
+    const inactive = { actions: { Start: row }, events: {} };
+    expect(compare([read(inactive), read({ actions: { Start: {} }, events: {} }), timeout]).decision())
       .toMatchObject({ state: 'selected', reason: 'agreement' });
-    expect(compare([read(nodeOnly), read(configured), timeout]).decision()).toMatchObject({
+    expect(compare([read(inactive), read(configured), timeout]).decision()).toMatchObject({
       state: 'conflict', reason: 'configuration-disagreement'
     });
   });
 
   it.each([
     {},
-    { actions: { Start: { action: 'Play' } }, events: {} },
+    { actions: { Start: { action: '---' } }, events: {} },
     { actions: { Start: { node: 'Target', event: 'Changed' } }, events: {} },
     { actions: { Start: { node: 'Target', action: 'Play', event: 'Changed' } }, events: {} },
     { actions: { Start: { node: '---' } }, events: {} },

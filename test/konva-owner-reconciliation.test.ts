@@ -58,7 +58,7 @@ describe('repeated owner reconciliation', () => {
     const omitted = binding('A', 'action', 'Side');
     const inactive = binding('A', 'event', 'Start Up');
     const incoming = binding('Peer Owner', 'event', 'Hear A');
-    const body = { actions: { 'Start Up': { action: 'Run' } }, events: { Startup: { node: 'A', event: 'Changed' } } };
+    const body = { actions: { 'Start Up': { node: '---', action: 'Run' } }, events: { Startup: { node: 'A', event: 'Changed' } } };
     const action = { type: 'object', properties: { node: { type: 'string' }, action: { type: 'string' } } };
     const schema = (actions: Record<string, unknown>) => ({ type: 'object', properties: { actions: { type: 'object', properties: actions } } });
     const current = read('A', declaredBindings(body, schema({ 'start-up': action, Side: action })));
@@ -83,13 +83,14 @@ describe('repeated owner reconciliation', () => {
     expect(reconcileOwner(graph, current)).toEqual(emptyPatch);
   });
 
-  it('keeps an old wire after a direct refresh returns an endpoint-only action row', () => {
+  it('removes the old wire when a direct refresh leaves only the action name', () => {
     const graph = buildLocalGraph({ locals: [{ name: 'A', readState: 'read', actions: [{ alias: 'Run', node: 'B', endpoint: 'Go' }], events: [] }] });
     const existing = binding('A', 'action', 'Run');
     const result = read('A', { actions: { Run: { action: 'Go' } }, events: {} });
-    expect(result.outcome).toBe('partial');
-    expect(reconcileOwner(graph, result).removedConnectionIds.size).toBe(0);
-    expect(graph.connections.get(existing)?.historical).toBe(true);
+    expect(result.outcome).toBe('read');
+    expect(reconcileOwner(graph, result).removedConnectionIds).toEqual(new Set([existing]));
+    expect(graph.connections.has(existing)).toBe(false);
+    expectCoherent(graph);
   });
 
   it('marks agreeing canonical duplicates partial while retaining their safe positive assignment', () => {

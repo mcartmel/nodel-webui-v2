@@ -1872,9 +1872,9 @@ test('accepted alternate route with partial assignments retains current assignme
         ownerReads.push(`${route.request().method()} ${url.href}`);
         if (url.origin === alternate) return route.fulfill({ headers: { 'Access-Control-Allow-Origin': origin }, json: {
           actions: { Power: { node: 'New Peer', action: 'Start' } },
-          // An endpoint without its node provides partial evidence. Observe
+          // An invalid node name provides partial evidence. Observe
           // is absent, not an explicit unset or a verified deletion.
-          events: { Incomplete: { event: 'Idle' } }
+          events: { Incomplete: { node: '---', event: 'Idle' } }
         } });
       }
       if (url.pathname === '/nodes/NewPeer/REST/remote') return route.fulfill({ json: { actions: {}, events: {} } });

@@ -33,7 +33,7 @@ it.each(['startup', 'refresh'] as const)('removes schema-excluded wires from rem
     ? [active, inactive].map(row => ({ alias: row.alias, node: b.name, endpoint: row.endpoint })) : [] }] });
   const result = { owner: owner(a), lookupState: 'found', source: 'local', issues: [], attempts: [],
     ...prepareRemoteOwnerInspection(owner(a), declaredBindings({
-      actions: { Active: { action: active.endpoint }, Inactive: { node: b.name, action: inactive.endpoint } }, events: {}
+      actions: { Active: { node: '---', action: active.endpoint }, Inactive: { node: b.name, action: inactive.endpoint } }, events: {}
     }, { type: 'object', properties: { actions: { type: 'object', properties: {
       Active: { type: 'object', properties: { node: { type: 'string' }, action: { type: 'string' } } }
     } } } })) } as const;

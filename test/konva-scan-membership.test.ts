@@ -108,7 +108,7 @@ describe('ScanMembership', () => {
       read('Detached', 'remote', { actions: { Child: action('Descendant') } })
     ]);
     const actionDefinition = { type: 'object', properties: { node: { type: 'string' }, action: { type: 'string' } } };
-    const partial = read('Root', 'local', declaredBindings({ actions: { Kept: { action: 'Run' }, Gone: action('Detached') }, events: {} },
+    const partial = read('Root', 'local', declaredBindings({ actions: { Kept: { node: '---', action: 'Run' }, Gone: action('Detached') }, events: {} },
       { type: 'object', properties: { actions: { type: 'object', properties: { 'K-ept': actionDefinition, Sibling: actionDefinition } } } }));
     expect(partial.outcome).toBe('partial');
     const scan = mode === 'rolling' ? original : new ScanMembership();
