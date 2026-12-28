@@ -59,6 +59,15 @@
       stroke-width: 12 !important;
     }
 
+    nodel-fader[data-visual='mixer'] .nodel-fader-track {
+      border: 0 !important;
+    }
+
+    nodel-fader[data-visual='mixer'] .nodel-fader-track::before,
+    nodel-fader[data-visual='mixer'] .nodel-fader-thumb {
+      border-color: rgb(var(--nodel-fg)) !important;
+    }
+
     nodel-readout[data-zone='warning'][data-visual='ring'][data-ring-layout='edge'] .nodel-readout-edge-progress {
       stroke: rgb(var(--nodel-warning-fill)) !important;
     }
