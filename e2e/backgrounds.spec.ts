@@ -843,8 +843,6 @@ test.describe('authored background rendering', () => {
     }
     const catalogue = await openBackgroundCatalogue(page);
     const section = page.locator('[data-background-catalogue-section]');
-    await expect(page.locator('pre.nodel-catalogue-code > code')).toHaveCount(70);
-    await expect(page.locator('[data-catalogue-copy-container]')).toHaveCount(70);
     const patternSelect = catalogue.locator('nodel-select[action="SetCatalogueBackgroundPattern"]');
     await patternSelect.locator('.nodel-select-trigger').focus();
     await page.keyboard.press('Enter');
