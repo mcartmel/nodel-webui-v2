@@ -97,8 +97,9 @@ describe('NodePresence session evidence', () => {
     expect(presence.get(other)?.presence).toBe('unresolved');
     await Promise.resolve();
     expect(changed.mock.calls).toEqual([[new Set([key])]]);
-    presence.clear();
+    const cleared = presence.clear();
     presence.dispose();
+    expect(await cleared).toBe(true);
     presence.confirm(key, 'http', 150);
     expect(presence.get(other)).toBeUndefined();
     expect(presence.get(key)).toBeUndefined();
@@ -119,6 +120,32 @@ function rememberedSession(read: Promise<Rows> = Promise.resolve(new Map())) {
 }
 
 describe('NodePresence committed batch cleanup', () => {
+  it('reports failed Clear without restoring stale rows or restarting checkpoints', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(100);
+    const restore = deferred();
+    const { presence, remove, checkpoint, changed } = rememberedSession(restore.promise);
+    remove.mockRejectedValueOnce(new Error('IDB aborted'));
+    presence.confirm(key, 'local', 90);
+    expect(presence.get(other)).toBeUndefined();
+    await Promise.resolve();
+    changed.mockClear();
+    const cleared = presence.clear();
+    expect(presence.get(key)).toBeUndefined();
+    expect(await cleared).toBe(false);
+    expect(remove).toHaveBeenCalledExactlyOnceWith(100, undefined);
+    restore.resolve(new Map([[key, positive(90)], [other, positive(80)]]));
+    await Promise.resolve();
+    expect(changed.mock.calls).toEqual([[new Set([key])]]);
+    expect(presence.get(key)).toBeUndefined();
+    expect(presence.get(other)).toBeUndefined();
+    presence.confirm(key, 'http', 101);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(presence.get(key)).toEqual({ source: 'http', lastConfirmedAt: 101 });
+    expect(checkpoint).not.toHaveBeenCalled();
+    presence.dispose();
+  });
+
   it('fences a pending restore and coalesces removals and notifications', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(100);

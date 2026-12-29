@@ -59,6 +59,7 @@ The Nodel Web UI release bundle includes bundled code and assets from open sourc
 | `identicon.js` | BSD |
 | `is-fullwidth-code-point` | MIT |
 | `jquery` | MIT |
+| `konva` | MIT |
 | `jsviews` | MIT |
 | `locate-path` | MIT |
 | `p-limit` | MIT |
@@ -83,6 +84,14 @@ The Nodel Web UI release bundle includes bundled code and assets from open sourc
 | `yargs-parser` | ISC |
 
 The project source license is provided separately in `LICENSE`.
+
+## Topology SimpleName matching data
+
+Topology bundles include the local Java-compatible SimpleName comparator and its editable transliteration data. The provenance and applicable terms for the adapted data and comparator are provided in the offline `v2/licenses/topology-simple-name-NOTICE.txt`, alongside the CC BY-SA 3.0 terms, CodeIgniter MIT notice, and MPL-2.0 license. The editable source data is `v2/licenses/topology-simple-name-transliterations.json`.
+
+## Konva
+
+Topology bundles include `konva@9.3.18` under the MIT License. The complete package license is shipped offline as `v2/licenses/Konva-MIT.txt` in public, Pro-local, and standalone topology output.
 
 ## Material Design Icons
 

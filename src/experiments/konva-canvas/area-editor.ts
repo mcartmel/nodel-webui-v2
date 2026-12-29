@@ -1,6 +1,5 @@
 import { AREA_COLOURS, decodeLayoutArea, type AreaColour, type LayoutArea } from './layout-area';
 import { glyph } from './canvas-controls';
-import './area-editor.css';
 
 export interface AreaEditorActions {
   save: (area: LayoutArea) => void;

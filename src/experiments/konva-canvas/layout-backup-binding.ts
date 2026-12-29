@@ -1,4 +1,3 @@
-import './portable-layout-controls.css';
 import { createPortableLayoutControls } from './portable-layout-controls';
 import type { PortableLayoutControlHost } from './portable-layout-controls';
 

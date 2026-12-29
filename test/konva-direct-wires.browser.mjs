@@ -44,7 +44,7 @@ try {
   // No router parameter: exercise the ordinary, non-schematic default page.
   await page.goto(`${origin}/topology-canvas.html?source=synthetic`);
   await page.evaluate(async () => {
-    const { fixtureNodes, fixtureEdges } = await import('/src/experiments/konva-canvas/fixture.ts');
+    const { fixtureNodes, fixtureEdges } = await import('/src/experiments/konva-canvas/demo.ts');
     const card = (id, x, y) => ({ id, name: id, x, y, width: 150, ports: [
       { id: 'out', label: 'Out', direction: 'out', side: 'right' },
       { id: 'in', label: 'In', direction: 'in', side: 'left' },
@@ -60,7 +60,7 @@ try {
     // The fixture bypasses preview-entry, including its normal toolbar setup.
     const { bindCanvasToolbar } = await import('/src/experiments/konva-canvas/canvas-toolbar.ts');
     bindCanvasToolbar(document.querySelector('.experiment-shell'));
-    const { mountSynthetic } = await import('/src/experiments/konva-canvas/main.ts');
+    const { mountSynthetic } = await import('/src/experiments/konva-canvas/test-adapter.ts');
     if (!mountSynthetic()) throw new Error('Standalone direct-wire fixture did not mount');
   });
   await page.waitForFunction(() => {

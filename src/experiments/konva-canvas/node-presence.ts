@@ -123,8 +123,8 @@ export class NodePresence {
     return stored.size ? this.remove(cutoff, stored) : Promise.resolve(true);
   }
 
-  clear(): void {
-    if (this.disposed) return;
+  clear(): Promise<boolean> {
+    if (this.disposed) return Promise.resolve(!this.remember);
     // The cleared remembered-map generation remains live, but does not
     // repopulate any saved history until the user starts a new view.
     this.checkpointDisabled = true;
@@ -136,7 +136,7 @@ export class NodePresence {
     this.seenRestored.clear();
     this.restoreInterest = undefined;
     this.forgottenDuringRestore.clear();
-    void this.remove(Date.now());
+    return this.remove(Date.now());
   }
 
   dispose(): void {

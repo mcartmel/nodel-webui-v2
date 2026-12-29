@@ -1,14 +1,13 @@
 import { expect, test, type Page } from '@playwright/test';
-import { sceneCanvasCount, showFullArtwork } from './scene-acceptance';
+import { showFullArtwork } from './scene-acceptance';
 import type { KonvaWindow } from './scene-acceptance';
 import {
   curvePoint,
-  fixtureEdges,
-  fixtureNodes,
   portPoint,
   type Curve,
   type Point
 } from '../../src/experiments/konva-canvas/fixture';
+import { fixtureEdges, fixtureNodes } from '../../src/experiments/konva-canvas/demo';
 
 const experimentPath = process.env.KONVA_EXPERIMENT_PATH ?? '/topology-canvas.html?source=synthetic';
 const nodesById = new Map(fixtureNodes.map((node) => [node.id, node]));
@@ -16,6 +15,16 @@ const nodesById = new Map(fixtureNodes.map((node) => [node.id, node]));
 type NativeShapeIdentity = { id: string; nativeId: number; className: string };
 type NativeSceneIdentity = { cards: NativeShapeIdentity[]; wires: NativeShapeIdentity[] };
 type NativeSceneState = { camera: { x: number; y: number; scaleX: number; scaleY: number }; nodes: { id: string; x: number; y: number }[] };
+
+async function expectSyntheticLayers(page: Page): Promise<void> {
+  // The area underlay belongs to remembered layouts, not synthetic fixtures.
+  await expect.poll(() => page.evaluate(() => {
+    const stage = (window as KonvaWindow).Konva?.stages[0];
+    const layers = stage?.getLayers() ?? [];
+    return Array.from(document.querySelectorAll('.canvas-stage canvas'), canvas =>
+      layers.find(layer => layer.getNativeCanvasElement() === canvas)?.name() ?? 'unowned');
+  })).toEqual(['wires', 'cards', 'trace-ink']);
+}
 
 async function nativeSceneIdentity(page: Page): Promise<NativeSceneIdentity> {
   return page.evaluate(() => {
@@ -170,9 +179,8 @@ async function assertPortGeometryAndInk(page: Page): Promise<void> {
       const visibleContrast = Math.max(...composite.map((channel, index) => Math.abs(channel - background[index]!)));
       return { edgeId: point.edgeId, endpoint: point.endpoint, port, wire, overlay, visibleContrast };
     });
-    return { layers: layers.length, surface, wireColor, background, samples };
+    return { surface, wireColor, background, samples };
   }, samples);
-  expect(result.layers).toBe(sceneCanvasCount);
   expect(result.samples).toHaveLength(samples.length);
   expect(result.samples.length).toBeGreaterThan(0);
   for (const sample of result.samples) {
@@ -193,7 +201,7 @@ test('default nine-card direct wires join their sockets and keep a foreground tr
   page.on('request', request => { if (new URL(request.url()).pathname.includes('/REST')) requests.push(request.url()); });
   await page.goto(experimentPath);
   await showFullArtwork(page);
-  await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
+  await expectSyntheticLayers(page);
   const before = await nativeWireArtwork(page);
   expect(Object.keys(before).sort()).toEqual(fixtureEdges.map(edge => edge.id).sort());
   for (const edge of fixtureEdges) {
@@ -243,7 +251,7 @@ test('explicit source URLs navigate between complete deterministic fixtures', as
   url.searchParams.set('nodes', '9');
   await page.goto(url.href, { waitUntil: 'networkidle' });
   await expect(page.getByRole('combobox', { name: 'Graph source' })).toHaveCount(0);
-  await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
+  await expectSyntheticLayers(page);
   await expect(page.locator('[data-fixture-summary]')).toHaveText('9 nodes · 14 edges');
   expect((await nativeSceneIdentity(page)).cards).toHaveLength(9);
   expect((await nativeSceneIdentity(page)).wires).toHaveLength(14);
@@ -271,7 +279,7 @@ test('System stays selected and repaints the canvas until a stored theme overrid
   const storedTheme = () => page.evaluate(() => localStorage.getItem('nodel.theme'));
   await expect(theme).toHaveValue('system');
   await expect(root).toHaveAttribute('data-theme', 'light');
-  await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
+  await expectSyntheticLayers(page);
   await page.keyboard.press('Escape');
   await showFullArtwork(page);
   await nextPaint(page);
@@ -322,7 +330,7 @@ test('View direct styles change wire geometry and persist without remounting the
   const normal = new URL(experimentPath, process.env.KONVA_EXPERIMENT_URL);
   normal.searchParams.set('nodes', '9');
   await page.goto(normal.href);
-  await expect(page.locator('.canvas-stage canvas')).toHaveCount(sceneCanvasCount);
+  await expectSyntheticLayers(page);
   const initialScene = await nativeSceneState(page);
   const initialIdentity = await nativeSceneIdentity(page);
   const viewButton = page.getByRole('button', { name: 'View', exact: true });
@@ -380,7 +388,8 @@ test('View dismisses accessibly and wire choice falls back when storage is block
   await expect(trigger).toHaveAttribute('aria-expanded', 'false');
   await expect(trigger).toBeFocused();
   await trigger.click();
-  await page.locator('[data-fixture-summary]').click();
+  await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+  await page.locator('.canvas-stage').click({ position: { x: 4, y: 4 } });
   await expect(trigger).toHaveAttribute('aria-expanded', 'false');
   await page.setViewportSize({ width: 375, height: 667 });
   await trigger.click();
@@ -401,7 +410,7 @@ test('View focus preserves keyboard port inspection and Tab exit closes without 
   url.searchParams.set('nodes', '9');
   await page.goto(url.href);
   const stage = page.locator('.canvas-stage');
-  await expect(stage.locator('canvas')).toHaveCount(sceneCanvasCount);
+  await expectSyntheticLayers(page);
   const select = page.getByRole('button', { name: 'Select tool' });
   await select.click();
   await expect(select).toHaveAttribute('aria-pressed', 'true');
@@ -479,7 +488,7 @@ test('Back and Forward restore the retained stage and live controls from BFCache
   const zoomIn = page.getByRole('button', { name: 'Zoom in' });
 
   await page.goto(first.href);
-  await expect(scene).toHaveCount(sceneCanvasCount);
+  await expectSyntheticLayers(page);
   const firstScale = (await nativeSceneState(page)).camera.scaleX;
   expect(firstScale).toBeGreaterThan(0);
   await zoomIn.click();
@@ -495,7 +504,7 @@ test('Back and Forward restore the retained stage and live controls from BFCache
     await page.goBack({ waitUntil: 'commit' });
     await expect(page).toHaveURL(first.href);
     await expect(root).toHaveAttribute('data-restored', String(restore));
-    await expect(scene).toHaveCount(sceneCanvasCount);
+    await expectSyntheticLayers(page);
     await expect.poll(stageScale).toBeCloseTo(zoomedFirst, 8);
     await page.getByRole('button', { name: 'Reset view' }).click();
     await expect.poll(stageScale).toBeCloseTo(firstScale, 8);
@@ -505,7 +514,7 @@ test('Back and Forward restore the retained stage and live controls from BFCache
     await page.goForward({ waitUntil: 'commit' });
     await expect(page).toHaveURL(second.href);
     await expect(root).toHaveAttribute('data-restored', String(restore));
-    await expect(scene).toHaveCount(sceneCanvasCount);
+    await expectSyntheticLayers(page);
     await expect.poll(stageScale).toBeCloseTo(zoomedSecond, 8);
   }
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false })));

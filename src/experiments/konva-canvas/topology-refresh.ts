@@ -170,7 +170,6 @@ export class TopologyRefresh implements TopologyDiagnostics {
     this.#transport = new RefreshTransport(win);
     const connection = (win.navigator as (Navigator & { connection?: EventTarget }) | undefined)?.connection;
     connection?.addEventListener('change', () => this.addressSession.invalidateHints(), { signal: this.#shutdown.signal });
-    win.addEventListener('offline', () => this.offline(), { signal: this.#shutdown.signal });
     this.#presence = new NodePresence(win, pathname, remember, keys => {
       const registered = new Set<string>();
       for (const key of keys) if (this.owners.has(key)) {
@@ -248,14 +247,15 @@ export class TopologyRefresh implements TopologyDiagnostics {
     return stored;
   }
 
-  clearPresence() {
-    this.#presence.clear();
+  clearPresence(): Promise<boolean> {
+    const stored = this.#presence.clear();
     const removed = new Set<string>();
     for (const key of this.owners.keys()) if (!this.#work.has(key)) {
       this.owners.delete(key);
       removed.add(key);
     }
     if (removed.size) this.#notify(removed);
+    return stored;
   }
 
   #sync(key: string, patch: Partial<OwnerDiagnostics> = {}) {
@@ -317,9 +317,10 @@ export class TopologyRefresh implements TopologyDiagnostics {
     this.#sync(key, { checking: false });
   }
 
-  #observe(result: Result, newPass = false): boolean {
+  #observe(result: Result, receivedAt: number, newPass = false): boolean {
     const { key, name } = result.owner;
-    const now = Date.now();
+    const observedAt = result.observedAt ?? receivedAt;
+    const readAt = result.readAt ?? observedAt;
     const read = result.outcome === 'read' || result.outcome === 'partial';
     if (result.outcome === 'cutoff') return false;
     if (this.scanning && result.outcome === 'read') this.#manual.delete(key);
@@ -328,7 +329,7 @@ export class TopologyRefresh implements TopologyDiagnostics {
     const found = result.source === 'remote' && result.lookupState === 'found' &&
       'confirmedDiscovery' in result && result.confirmedDiscovery === true;
     if ((read || found) && !result.issues.includes('identity-conflict') && !result.issues.includes('unsafe-route')) {
-      this.#presence.confirm(key, result.source === 'local' ? 'local' : 'http', now);
+      this.#presence.confirm(key, result.source === 'local' ? 'local' : 'http', read ? readAt : result.discoveryAt ?? observedAt);
       if (result.source === 'remote' && result.lookupState === 'found' &&
         (this.#publishedRemote.has(key) || this.#publishedRemote.size < maxEnrichmentOwners)) {
         this.#publishedRemote.set(key, { owner: result.owner, lookupState: 'found',
@@ -350,7 +351,7 @@ export class TopologyRefresh implements TopologyDiagnostics {
       this.#routes.set(key, route);
       this.#work.set(key, this.checkHealth && route ? this.#health.configure(key, result) : new Set());
     }
-    this.#sync(key, { name, checking: false, lastAttempt: now, unavailable: !read, ...(read ? { lastRead: now } : {}) });
+    this.#sync(key, { name, checking: false, lastAttempt: observedAt, unavailable: !read, ...(read ? { lastRead: readAt } : {}) });
     if (this.scanning && this.checkHealth) {
       const kinds = this.#work.get(key);
       if (kinds?.size && read && route && membership.members.has(key) && this.#transport.isCurrent(result)) {
@@ -361,15 +362,15 @@ export class TopologyRefresh implements TopologyDiagnostics {
     return changed;
   }
 
-  #confirmInventory(batch: Batch) {
-    const now = Date.now();
-    if (batch.localSnapshot) for (const [key, name] of this.#ledger.localMembers) {
-      this.#presence.confirm(key, 'local', now);
+  #confirmInventory(localAt: number | undefined, discoveries: Iterable<RemoteDiscovery>, httpFallbackAt?: number) {
+    if (localAt !== undefined) for (const [key, name] of this.#ledger.localMembers) {
+      this.#presence.confirm(key, 'local', localAt);
       this.#sync(key, { name });
     }
-    for (const item of batch.discoveries) {
+    for (const item of discoveries) {
       if (this.#ledger.localMembers.has(item.owner.key) || (item.lookupState !== 'found' && !item.addressLimited)) continue;
-      this.#presence.confirm(item.owner.key, 'http', now);
+      const observedAt = item.observedAt === undefined ? httpFallbackAt : item.observedAt;
+      if (observedAt != null) this.#presence.confirm(item.owner.key, 'http', observedAt);
       this.#sync(item.owner.key, { name: item.owner.name });
     }
   }
@@ -460,9 +461,10 @@ export class TopologyRefresh implements TopologyDiagnostics {
     if (batch.finish && !batch.paused) this.#startupFinished = true;
     const revoked = new Set<string>();
     if (batch.finish) this.#revokeChangedRoutes(revoked);
-    this.#confirmInventory(batch);
+    const appliedAt = Date.now();
+    this.#confirmInventory(batch.localSnapshot ? batch.localSnapshotObservedAt ?? appliedAt : undefined, batch.discoveries, appliedAt);
     this.#addressChanges();
-    for (const result of batch.results) if (!this.#dirty.has(result.owner.key)) this.#observe(result);
+    for (const result of batch.results) if (!this.#dirty.has(result.owner.key)) this.#observe(result, appliedAt);
     if (revoked.size) this.#notify(revoked);
   }
 
@@ -551,11 +553,14 @@ export class TopologyRefresh implements TopologyDiagnostics {
       (result.outcome !== 'cutoff' && result.source === 'remote' && !next.localMembers.has(result.owner.key));
     const clearedHosts = new Set<string>();
     const withheld = new Set<string>();
+    let localInventoryAt: number | undefined;
     this.#notify();
     this.#pass = startFullRefresh(this.win, this.#shutdown.signal, (_graph, batch, tracker) => {
       if (generation !== this.#generation || this.#shutdown.signal.aborted) return;
+      const receivedAt = Date.now();
       next.accept(batch);
       if (batch.localSnapshot) {
+        localInventoryAt = batch.localSnapshotObservedAt;
         this.#pendingLocals = next.locals;
       }
       this.#transport.seed(batch);
@@ -587,7 +592,7 @@ export class TopologyRefresh implements TopologyDiagnostics {
           if (!accepted) { withheld.add(key); this.#invalidate(key); }
           else {
             next.stageRemovalExclusions(this.#ledger, result);
-            this.#observe(result, true);
+            this.#observe(result, receivedAt, true);
           }
           keys.add(key);
         }
@@ -601,7 +606,7 @@ export class TopologyRefresh implements TopologyDiagnostics {
           this.#ledger = next;
           this.#pendingLedger = undefined;
           this.#pendingLocals = undefined;
-          this.#confirmInventory({ ...batch, discoveries: [...next.advertised.values()], localSnapshot: { owners: [] } });
+          this.#confirmInventory(localInventoryAt, next.advertised.values());
           this.#finish();
           this.#report();
         } else this.#notify(keys);
@@ -669,9 +674,11 @@ export class TopologyRefresh implements TopologyDiagnostics {
     const previousLocal = this.#ledger.locals;
     let snapshot: Batch['localSnapshot'];
     let discoveries: readonly RemoteDiscovery[] = [];
+    let observedAt: number;
     try {
       const data = await this.#transport.inventory(kind, signal, true);
       if (signal.aborted) return false;
+      observedAt = Date.now();
       if ('owners' in data) { this.#ledger.local(data); snapshot = data; }
       else {
         const incoming = [...this.#ledger.http(data)];
@@ -698,7 +705,7 @@ export class TopologyRefresh implements TopologyDiagnostics {
     this.#outage = false;
     const complete = kind === 'http' ? inventory.state === 'complete' : inventory.local === 'known';
     if (complete || discoveries.length) {
-      this.#confirmInventory({ ...this.#batch([], discoveries), ...(snapshot ? { localSnapshot: snapshot } : {}) });
+      this.#confirmInventory(snapshot ? observedAt : undefined, discoveries, observedAt);
     }
     if (complete) this.#absences(epoch, kind);
     const changes = discoveries.filter(d => {
@@ -780,6 +787,9 @@ export class TopologyRefresh implements TopologyDiagnostics {
     try {
       const result = await this.#transport.read(owner, signal, background, true);
       if (!current()) return false;
+      // Rolling reads can also wait behind a layout lease. Keep the original
+      // result object for transport revision checks and retain its receipt here.
+      const receivedAt = Date.now();
       const revisions = this.#addressChanges(typeof result === 'string' ? undefined : key);
       this.output.addresses(this.#transport.destinations());
       if (revisions.size) this.#queue.setOwners(this.#work);
@@ -829,7 +839,7 @@ export class TopologyRefresh implements TopologyDiagnostics {
       this.#ledger.observations([result]);
       this.#settleSave(key, saveRevision, result.outcome === 'read' && result.source === 'local');
       this.#updateRemoval();
-      const reconfigured = this.#observe(result);
+      const reconfigured = this.#observe(result, receivedAt);
       if (changed || reconfigured) {
         const affected = this.#syncQueue(new Set(keys));
         this.#report();

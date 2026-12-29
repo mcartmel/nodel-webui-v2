@@ -32,7 +32,7 @@
   margin-block: 0 0.5rem;
 }
 
-[data-arrange-review] {
+.experiment-shell [data-arrange-review] {
   display: grid;
   flex: 1 1 auto;
   gap: 0.5rem;
@@ -41,12 +41,12 @@
   overscroll-behavior: contain;
 }
 
-[data-arrange-review][hidden],
-.arrange-miniatures[hidden] {
+.experiment-shell [data-arrange-review][hidden],
+.experiment-shell .arrange-miniatures[hidden] {
   display: none;
 }
 
-[data-arrange-review] > label {
+.experiment-shell [data-arrange-review] > label {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -55,18 +55,18 @@
   font-size: 0.8125rem;
 }
 
-[data-arrange-review] select {
+.experiment-shell [data-arrange-review] select {
   min-block-size: 2.25rem;
   color: rgb(var(--nodel-fg));
 }
 
-.arrange-miniatures {
+:where(.experiment-shell) .arrange-miniatures {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.5rem;
 }
 
-.arrange-miniatures figure {
+:where(.experiment-shell) .arrange-miniatures figure {
   min-inline-size: 0;
   margin: 0;
   padding: 0.45rem;
@@ -75,7 +75,7 @@
   background: rgb(var(--nodel-surface-raised));
 }
 
-.arrange-miniatures figcaption {
+:where(.experiment-shell) .arrange-miniatures figcaption {
   overflow: hidden;
   color: rgb(var(--nodel-fg));
   font-size: 0.8125rem;
@@ -84,7 +84,7 @@
   white-space: nowrap;
 }
 
-.arrange-miniatures canvas {
+:where(.experiment-shell) .arrange-miniatures canvas {
   display: block;
   inline-size: 100%;
   block-size: auto;
@@ -95,7 +95,7 @@
   color: rgb(var(--nodel-fg));
 }
 
-.arrange-stats {
+:where(.experiment-shell) .arrange-stats {
   display: grid;
   grid-template-columns: max-content minmax(1.5rem, 1fr) max-content minmax(1.5rem, 1fr) max-content minmax(1.5rem, 1fr);
   gap: 0.3rem 0.45rem;
@@ -107,26 +107,25 @@
   font-variant-numeric: tabular-nums;
 }
 
-.arrange-stats dt,
-.arrange-stats dd {
+:where(.experiment-shell) .arrange-stats :is(dt, dd) {
   min-inline-size: 0;
   margin: 0;
 }
 
-.arrange-count-label {
+:where(.experiment-shell) .arrange-count-label {
   font-weight: 550;
 }
 
-.arrange-count-value {
+:where(.experiment-shell) .arrange-count-value {
   color: rgb(var(--nodel-fg));
   text-align: end;
 }
 
-.arrange-comparison-label {
+:where(.experiment-shell) .arrange-comparison-label {
   grid-column: 1;
 }
 
-.arrange-comparison-value {
+:where(.experiment-shell) .arrange-comparison-value {
   grid-column: 2 / -1;
   color: rgb(var(--nodel-fg));
   text-align: end;
@@ -164,15 +163,15 @@
     max-block-size: calc(100dvh - 3.5rem);
   }
 
-  .arrange-miniatures {
+  :where(.experiment-shell) .arrange-miniatures {
     gap: 0.35rem;
   }
 
-  .arrange-miniatures figure {
+  :where(.experiment-shell) .arrange-miniatures figure {
     padding: 0.3rem;
   }
 
-  .arrange-stats {
+  :where(.experiment-shell) .arrange-stats {
     grid-template-columns: max-content minmax(1rem, 1fr) max-content minmax(1rem, 1fr) max-content minmax(1rem, 1fr);
     gap: 0.25rem 0.35rem;
     font-size: 0.75rem;

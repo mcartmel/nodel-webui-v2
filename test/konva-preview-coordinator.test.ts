@@ -96,6 +96,7 @@ function rememberedHarness({ budget = 1_500, shouldAttach = true, readCache, rea
   const { latch, released } = makeLatch(budget);
   const trace: string[] = [];
   const callbacks = {
+    awaitStartupReplacement: true,
     progress: vi.fn<PreviewCallbacks['progress']>(),
     painted: vi.fn<RememberedPreviewCallbacks['painted']>(() => { trace.push('painted'); }),
     settled: vi.fn<RememberedPreviewCallbacks['settled']>((empty) => { trace.push(`settled:${empty}`); }),
@@ -118,9 +119,10 @@ function rememberedHarness({ budget = 1_500, shouldAttach = true, readCache, rea
     mountCached: vi.fn<RememberedPreviewRenderer['mountCached']>((_historical, drawn) => {
       trace.push('mount-cache'); onDraw = drawn; return true;
     }),
-    catchUp: vi.fn<RememberedPreviewRenderer['catchUp']>((accepted) => {
+    catchUp: vi.fn<RememberedPreviewRenderer['catchUp']>((accepted, _status, options) => {
       trace.push('catch-up'); graph = accepted;
       nodesAtHandoff = [...accepted.nodes.keys()]; wiresAtHandoff = accepted.connections.size;
+      options.applied();
     }),
     addHistory: vi.fn<RememberedPreviewRenderer['addHistory']>(() => { trace.push('add-history'); }),
     patch: vi.fn<RememberedPreviewRenderer['patch']>((batch, options) => {
@@ -1064,6 +1066,78 @@ describe('remembered preview ordering contract', () => {
     test.run.cancel();
     expect(scan.permit(historical)).toBeUndefined();
   });
+  it.each([false, true])('revokes deferred cache handoff and discards its graph across reconnect (terminal: %s)', async terminal => {
+    const bulk = deferred<Response>();
+    let pass = 0;
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async input => {
+      if (input === '/REST') return response(localListing([++pass === 1 ? 'Obsolete' : 'Current']));
+      if (String(input).endsWith('/nodeURLs')) return !terminal && pass === 1 ? bulk.promise : response([]);
+      return response(emptyBindings);
+    }));
+    const test = rememberedHarness();
+    // Layout holds both the handoff and any subsequent patches, in order.
+    const release: Array<() => void> = [];
+    const attach = test.renderer.catchUp.getMockImplementation()!;
+    const patch = test.renderer.patch.getMockImplementation()!;
+    test.renderer.catchUp.mockImplementation((graph, status, options) => {
+      release.push(() => { if (options.isCurrent()) attach(graph, status, options); });
+    });
+    test.renderer.patch.mockImplementation((...args) => { release.push(() => patch(...args)); });
+    test.storage.resolve(savedMap);
+    await advance(1);
+    test.draw();
+    await advance(100);
+    const [old, status, stale] = test.renderer.catchUp.mock.calls[0]!;
+    expect(old.nodes.has(id('Obsolete'))).toBe(true);
+    expect(!!status.finish).toBe(terminal);
+    expect(test.callbacks.settled).not.toHaveBeenCalled();
+    test.run.freeze();
+    expect(stale.isCurrent()).toBe(true);
+    expect(test.run.offline()).toBe(true);
+    expect(stale.isCurrent()).toBe(false);
+    bulk.resolve(response([]));
+    test.run.resume();
+    await advance(500);
+    expect(test.renderer.mountCached).toHaveBeenCalledOnce();
+    const [fresh, , current] = test.renderer.catchUp.mock.calls[1]!;
+    expect(fresh).not.toBe(old);
+    expect([...fresh.nodes.keys()]).toEqual([id('Current')]);
+    expect(test.callbacks.progress.mock.lastCall![0]).toBe(fresh);
+    expect(stale.isCurrent()).toBe(false);
+    stale.applied();
+    expect(test.callbacks.settled).not.toHaveBeenCalled();
+    expect(current.isCurrent()).toBe(true);
+    for (const apply of release) apply();
+    expect(test.graph()).toBe(fresh);
+    expect(test.trace.filter(entry => entry === 'catch-up')).toHaveLength(1);
+    expect(test.callbacks.settled).toHaveBeenCalledExactlyOnceWith(false, 'settled');
+    expect(test.run.offline()).toBe(false);
+    test.run.cancel();
+  });
+
+  it('keeps a terminal cache handoff across visibility suspension and settles only after progress and apply', async () => {
+    const fetcher = vi.fn<typeof fetch>(async input => response(input === '/REST' ? localListing([]) : []));
+    vi.stubGlobal('fetch', fetcher);
+    const test = rememberedHarness();
+    test.renderer.catchUp.mockImplementation(() => {});
+    test.storage.resolve(savedMap);
+    await advance(1);
+    test.draw();
+    await advance(100);
+    expect(test.callbacks.progress.mock.lastCall![1].finish).toBe('complete');
+    expect(test.callbacks.settled).not.toHaveBeenCalled();
+    const options = test.renderer.catchUp.mock.calls[0]![2];
+    test.run.freeze();
+    // The canvas replays queued work before preview.resume().
+    expect(options.isCurrent()).toBe(true);
+    options.applied();
+    expect(test.callbacks.settled).not.toHaveBeenCalled();
+    test.run.resume();
+    expect(test.callbacks.settled).toHaveBeenCalledExactlyOnceWith(false, 'confirmed-empty');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    test.run.cancel();
+  });
+
   it('paints cache before either REST response, catches up already accepted wires once, then streams later batches', async () => {
     const local = deferred<Response>();
     const remote = deferred<Response>();
@@ -1192,7 +1266,7 @@ describe('remembered preview ordering contract', () => {
     expect(test.trace).toEqual(['mount-cache', 'catch-up']);
     expect(test.renderer.catchUp).toHaveBeenCalledExactlyOnceWith(test.graph(), expect.objectContaining({
       inventory: expect.objectContaining({ state, local: availability }), finish: 'complete'
-    }));
+    }), expect.objectContaining({ isCurrent: expect.any(Function), applied: expect.any(Function) }));
     expect(test.graph().nodes.size).toBe(0);
     test.draw();
     expect(test.trace).toEqual(['mount-cache', 'catch-up', 'painted', 'settled:false']);
@@ -1209,7 +1283,8 @@ describe('remembered preview ordering contract', () => {
     await advance(1);
     test.draw();
     expect(test.trace).toEqual(['settled:confirmed', 'mount-cache', 'catch-up', 'painted']);
-    expect(test.renderer.catchUp).toHaveBeenCalledExactlyOnceWith(test.graph(), expect.objectContaining({ finish: 'complete' }));
+    expect(test.renderer.catchUp).toHaveBeenCalledExactlyOnceWith(test.graph(), expect.objectContaining({ finish: 'complete' }),
+      expect.objectContaining({ isCurrent: expect.any(Function), applied: expect.any(Function) }));
   });
 
   it('does not release or fabricate cards from saved placements without observations', async () => {

@@ -15,6 +15,10 @@ const server = await createServer({ configFile: 'vite.konva.config.ts', mode: 'k
 async function checkLoadedHeader(page, width, labels) {
   const toggle = page.locator('[data-discovery-toggle]');
   const panel = page.locator('[data-discovery-panel]');
+  // Closing Discovery leaves the pointer on its hoverable summary. Leave it
+  // before resizing: the summary can cover the second toolbar row at 320px.
+  await page.mouse.move(8, 400);
+  await expect(page.locator('.canvas-control-tooltip-discovery')).toHaveCount(0);
   await page.setViewportSize({ width, height: 640 });
   await expect(page.locator('.view-controls > .selection-controls > [data-area-tool]')).toHaveCount(width >= 460 ? 1 : 0);
   await expect(page.locator('.view-controls > [data-zoom-tools]')).toHaveCount(width > 650 ? 1 : 0);
@@ -38,9 +42,11 @@ async function checkLoadedHeader(page, width, labels) {
     for (const control of [button, ...toolbar.querySelectorAll('button')]) {
       if (control.closest('[hidden]') || !control.getClientRects().length) continue;
       const { left, right, top, bottom } = control.getBoundingClientRect();
-      if (left < 0 || right > innerWidth || top < 0 || bottom > innerHeight) problems.push(`offscreen: ${control.outerHTML}`);
+      const name = control.getAttribute('aria-label') || control.textContent.trim();
+      if (left < 0 || right > innerWidth || top < 0 || bottom > innerHeight) problems.push(`offscreen: ${name}`);
       for (const [x, y] of [[left + 3, (top + bottom) / 2], [(left + right) / 2, (top + bottom) / 2], [right - 3, (top + bottom) / 2]]) {
-        if (!control.contains(document.elementFromPoint(x, y))) problems.push(`blocked at ${x},${y}: ${control.outerHTML}`);
+        const hit = document.elementFromPoint(x, y);
+        if (!control.contains(hit)) problems.push(`${name} blocked at ${x},${y} by ${hit?.localName} ${hit?.getAttribute('class')}`);
       }
     }
     for (const text of button.querySelectorAll('.discovery-toggle-count b')) {
@@ -236,12 +242,13 @@ try {
     try {
       await page.route('**/*', route => {
         const url = new URL(route.request().url());
-        if (url.origin !== origin) return route.abort();
+        if (url.origin !== origin || url.pathname.includes('/REST')) return route.abort();
         if (url.pathname !== '/discovery-busy-fixture') return route.continue();
         return route.fulfill({ contentType: 'text/html', body: `<!doctype html>
            <html data-topology-navigation-started>
+           <meta charset="UTF-8">
            <link rel="stylesheet" href="/src/styles.css">
-           <link rel="stylesheet" href="/src/experiments/konva-canvas/style.css">
+           <link rel="stylesheet" href="/src/experiments/konva-canvas/topology-map.css">
            <main class="experiment-shell"><header class="experiment-header">
              <button data-discovery-toggle></button><section class="nodel-panel" data-discovery-panel hidden></section>
            </header></main>

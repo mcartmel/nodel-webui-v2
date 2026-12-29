@@ -43,7 +43,7 @@ const flushArrangePreflight = async () => { await Promise.resolve(); await Promi
 const pointerEvent = (type: string, init: MouseEventInit) => new MouseEvent(type, init);
 
 async function rememberedShell(waitMs: number) {
-  const html = await readFile(resolve(process.cwd(), 'topology-canvas.html'), 'utf8');
+  const html = await readFile(resolve(process.cwd(), 'src/experiments/konva-canvas/topology-shell.html'), 'utf8');
   const markup = new DOMParser().parseFromString(html, 'text/html').body.innerHTML;
   const { doc, shell } = shellFor('?source=local', 1_000, 1_000, waitMs, markup);
   const generation = shell.generation;
@@ -64,7 +64,8 @@ async function rememberedShell(waitMs: number) {
     },
     failed: vi.fn()
   }, { timing, limiter: createEnrichmentLimiter(timing), readCache: () => cacheRead });
-  run.attach({ connected: () => false, mountLive: vi.fn(() => false), mountCached, catchUp: vi.fn(), addHistory: vi.fn(), patch: vi.fn() });
+  run.attach({ connected: () => false, mountLive: vi.fn(() => false), mountCached,
+    catchUp(_graph, _status, options) { options.applied(); }, addHistory: vi.fn(), patch: vi.fn() });
   return {
     shell, settled, mountCached, scanGate, finishScan, paint: () => onDraw?.(),
     publishCache: () => finishCache({ observations: { cards: [{ key: 'simple:saved', name: 'Saved', lastSeenAt: 42 }], assignments: [] } }),
@@ -121,7 +122,7 @@ describe('topology startup shell', () => {
   });
 
   it('authors layout files as a single unavailable action until the local session binds it', async () => {
-    const html = await readFile(resolve(process.cwd(), 'topology-canvas.html'), 'utf8');
+    const html = await readFile(resolve(process.cwd(), 'src/experiments/konva-canvas/topology-shell.html'), 'utf8');
     const doc = new DOMParser().parseFromString(html, 'text/html');
     const menu = doc.querySelector('[data-more-popover]')!;
     const action = menu.querySelector<HTMLButtonElement>('[data-layout-actions] [data-layout-files]')!;
@@ -145,7 +146,7 @@ describe('topology startup shell', () => {
   });
 
   it('leads with the live queue, separate from card counts, on hover and keyboard focus', async () => {
-    const html = await readFile(resolve(process.cwd(), 'topology-canvas.html'), 'utf8');
+    const html = await readFile(resolve(process.cwd(), 'src/experiments/konva-canvas/topology-shell.html'), 'utf8');
     const { doc, shell } = shellFor('?source=local', 1_000, 1_000, 0, new DOMParser().parseFromString(html, 'text/html').body.innerHTML);
     shell.release('deadline');
     const badge = doc.querySelector<HTMLElement>('[data-queue-badge]')!;
@@ -211,7 +212,7 @@ describe('topology startup shell', () => {
   });
 
   it('formats queue result figures and emits only one compact coverage warning', async () => {
-    const html = await readFile(resolve(process.cwd(), 'topology-canvas.html'), 'utf8');
+    const html = await readFile(resolve(process.cwd(), 'src/experiments/konva-canvas/topology-shell.html'), 'utf8');
     const { doc, shell } = shellFor('?source=local', 1_000, 1_000, 0, new DOMParser().parseFromString(html, 'text/html').body.innerHTML);
     shell.release('deadline');
     shell.update({ discovered: 0, shown: 0, inspected: 0, queue: { total: 1_234, pending: 123, read: 1_000, partial: 100,
@@ -227,7 +228,7 @@ describe('topology startup shell', () => {
   });
 
   it('hands accessible counts to their renderers without repeating scene figures', async () => {
-    const html = await readFile(resolve(process.cwd(), 'topology-canvas.html'), 'utf8');
+    const html = await readFile(resolve(process.cwd(), 'src/experiments/konva-canvas/topology-shell.html'), 'utf8');
     const { doc, shell } = shellFor('?source=local', 1_000, 1_000, 0, new DOMParser().parseFromString(html, 'text/html').body.innerHTML);
     const toggle = doc.querySelector('[data-discovery-toggle]')!;
     const accessible = doc.querySelector('[data-topology-accessible-summary]')!;

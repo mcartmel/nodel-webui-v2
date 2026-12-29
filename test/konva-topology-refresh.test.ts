@@ -2,10 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NodelRemoteBindings } from '../src/api/nodel-types';
 import { captureBindingInvalidation } from '../src/data/binding-invalidation';
 import { declaredBindings } from '../src/experiments/konva-canvas/declared-bindings';
+import { getPageEnrichmentLimiter } from '../src/experiments/konva-canvas/enrichment-limiter';
 import { maxEnrichmentOwners } from '../src/experiments/konva-canvas/enrichment-transport';
 import { applyUnmountedRefresh } from '../src/experiments/konva-canvas/local-enrichment-projection';
 import { buildLocalGraph, localGraphBindingId, localGraphExactAssignment, localGraphNodeId, localNodeKey, prepareRemoteOwnerInspection } from '../src/experiments/konva-canvas/local-graph';
-import type { LocalSnapshot } from '../src/experiments/konva-canvas/local-snapshot';
+import { readLocalInventory, type LocalSnapshot } from '../src/experiments/konva-canvas/local-snapshot';
 import { OwnerHealth } from '../src/experiments/konva-canvas/owner-health';
 import { resultKey } from '../src/experiments/konva-canvas/owner-reconciliation';
 import { startRememberedLocalPreview, type RememberedPreviewRenderer } from '../src/experiments/konva-canvas/preview-coordinator';
@@ -15,6 +16,7 @@ import { RememberedScanEvidence, startRememberedScanStream } from '../src/experi
 import { lastKnownAt, RememberedProjection } from '../src/experiments/konva-canvas/remembered-projection';
 import { RememberedViewState } from '../src/experiments/konva-canvas/remembered-view-state';
 import * as presenceStore from '../src/experiments/konva-canvas/remembered-presence-store';
+import { startRemoteEnrichment } from '../src/experiments/konva-canvas/remote-enrichment';
 import { TopologyRefresh } from '../src/experiments/konva-canvas/topology-refresh';
 
 type Output = ConstructorParameters<typeof TopologyRefresh>[4];
@@ -1164,6 +1166,154 @@ describe('TopologyRefresh session', () => {
     expect(page.applied.mock.calls.some(([batch]) => batch.retiredKeys?.has(peer.key))).toBe(true);
   });
 
+  function startScan(page: ReturnType<typeof harness>, pass: 'startup' | 'full refresh') {
+    if (pass === 'full refresh') { page.start([]); page.refresh.refresh(); return; }
+    return startRemoteEnrichment({
+      owners: [], readLocalInventory, addresses: page.refresh.addressSession, limiter: getPageEnrichmentLimiter(),
+      prepare: (owner, bindings) => prepareRemoteOwnerInspection(owner, bindings, new Map()),
+      apply(batch) {
+        page.refresh.initial(batch);
+        if (batch.finish) page.refresh.started();
+      }
+    });
+  }
+
+  it.each(['startup', 'full refresh'] as const)('retains distinct hidden inventory receipt times during %s', async pass => {
+    const locals = deferred<Response>();
+    const advertisements = deferred<Response>();
+    const localRead = `${origin}/nodes/Owner/REST/remote`;
+    const healthyRead = `${origin}/nodes/Healthy/REST/remote`;
+    const peerRead = 'https://peer.test/nodes/Peer/REST/remote';
+    const bulk = `${origin}/REST/nodeURLs`;
+    const page = harness({ fetch: async input => {
+      switch (String(input)) {
+        case '/REST': return locals.promise;
+        case bulk: return advertisements.promise;
+        case 'https://peer.test/REST': return Response.json({});
+        case healthyRead: return Response.json(atRest);
+        case localRead: case peerRead: return new Response(null, { status: 503 });
+        default: throw new Error(`Unexpected URL ${String(input)}`);
+      }
+    } });
+    const requests = () => page.fetcher.mock.calls.map(([input]) => String(input));
+    const scheduler = startScan(page, pass);
+    await advance(20);
+    expect(requests()).toEqual(['/REST', bulk]);
+
+    scheduler?.freeze();
+    page.freeze();
+    await advance(5_000);
+    const localReceipt = Date.now();
+    locals.resolve(inventory('Owner', 'Healthy'));
+    await advance(25_000);
+    const httpReceipt = Date.now();
+    advertisements.resolve(Response.json([{ node: 'Peer', address: 'https://peer.test/nodes/Peer/' }]));
+    await advance(120_000);
+    expect(requests()).toEqual(['/REST', bulk]);
+    expect(page.owner()).toBeUndefined();
+    expect(page.owner('Peer')).toBeUndefined();
+
+    const resumedAt = Date.now();
+    page.resume();
+    scheduler?.resume();
+    await advance(3_000);
+    expect(requests().filter(url => [localRead, peerRead, healthyRead].includes(url)).sort()).toEqual([localRead, peerRead, healthyRead].sort());
+    expect(requests().filter(url => url === '/REST' || url === bulk)).toEqual(['/REST', bulk]);
+    expect(page.refresh.scanning).toBe(false);
+    expect.soft(page.owner()).toMatchObject({ lastConfirmedAt: localReceipt, unavailable: true });
+    expect.soft(page.owner('Peer')).toMatchObject({ lastConfirmedAt: httpReceipt, unavailable: true });
+    expect(page.owner()?.lastAttempt).toBeGreaterThanOrEqual(resumedAt);
+    expect(page.owner('Peer')?.lastAttempt).toBeGreaterThanOrEqual(resumedAt);
+    // The retained inventory must not overwrite a later successful inspection.
+    const healthy = page.owner('Healthy');
+    expect(healthy?.lastRead).toBeGreaterThanOrEqual(resumedAt);
+    expect(healthy).toMatchObject({ lastConfirmedAt: healthy?.lastRead, unavailable: false });
+  });
+
+  it.each(['startup', 'full refresh'] as const)('records the exact sighting after a name-only bulk row despite a failed GET during %s', async pass => {
+    const exact = deferred<Response>();
+    const inspection = deferred<Response>();
+    const address = 'https://peer.test/nodes/Peer/';
+    const page = harness({ fetch: async input => {
+      switch (String(input)) {
+        case '/REST': return inventory('Owner');
+        case `${origin}/REST/nodeURLs`: return Response.json([{ node: 'Peer', address: null }]);
+        case `${origin}/nodes/Owner/REST/remote`: return Response.json(bindings('Peer', 'Play'));
+        case `${origin}/REST/nodeURLsForNode`: return exact.promise;
+        case 'https://peer.test/REST': return Response.json({});
+        case `${address}REST/remote`: return inspection.promise;
+        default: throw new Error(`Unexpected URL ${String(input)}`);
+      }
+    } });
+    startScan(page, pass);
+    await advance(500);
+    const requests = () => page.fetcher.mock.calls.map(([input]) => String(input));
+    expect(requests()).toContain(`${origin}/REST/nodeURLsForNode`);
+    expect(page.owner('Peer')?.lastConfirmedAt).toBeUndefined();
+    const receipt = Date.now();
+    exact.resolve(Response.json([{ node: 'Peer', address }]));
+    await advance(500);
+    expect(requests()).toContain(`${address}REST/remote`);
+    // Startup publishes deltas; full refresh stages inventory until commit.
+    expect(page.owner('Peer')?.lastConfirmedAt).toBe(pass === 'startup' ? receipt : undefined);
+    const failedAt = Date.now();
+    inspection.resolve(new Response(null, { status: 503 }));
+    await advance(500);
+    expect(page.refresh.scanning).toBe(false);
+    expect(page.owner('Peer')).toMatchObject({ lastConfirmedAt: receipt, lastAttempt: failedAt, unavailable: true });
+  });
+
+  it.each(['startup', 'full refresh', 'targeted'] as const)('keeps the selected GET receipt separate from a later failed alternative during %s', async pass => {
+    const first = deferred<Response>();
+    const second = deferred<Response>();
+    const rows = ['a', 'b'].map(host => ({ node: 'Peer', address: `https://${host}.test/nodes/Peer/` }));
+    const page = harness({ fetch: async input => {
+      switch (String(input)) {
+        case '/REST': return inventory();
+        case `${origin}/REST/nodeURLs`: case `${origin}/REST/nodeURLsForNode`: return Response.json(rows);
+        case 'https://a.test/REST': case 'https://b.test/REST': return Response.json({});
+        case 'https://a.test/nodes/Peer/REST/remote': return first.promise;
+        case 'https://b.test/nodes/Peer/REST/remote': return second.promise;
+        default: throw new Error(`Unexpected URL ${String(input)}`);
+      }
+    } });
+    if (pass === 'targeted') {
+      page.start([read('Owner', bindings('Peer', 'Go'))]);
+      page.refresh.refresh(key('Peer'));
+    } else startScan(page, pass);
+    const reads = () => page.fetcher.mock.calls.map(([input]) => String(input)).filter(url => url.endsWith('/remote'));
+    await advance(800);
+    expect(reads()).toEqual(['https://a.test/nodes/Peer/REST/remote']);
+    const readAt = Date.now();
+    first.resolve(Response.json(atRest));
+    await advance(800);
+    const failedAt = Date.now();
+    second.resolve(new Response(null, { status: 503 }));
+    await advance(500);
+    expect(reads()).toEqual(rows.map(row => `${row.address}REST/remote`));
+    expect(page.owner('Peer')).toMatchObject({ address: { selected: rows[0]!.address }, unavailable: false,
+      lastRead: readAt, lastConfirmedAt: readAt, lastAttempt: failedAt });
+  });
+
+  it('uses the exact lookup receipt for targeted presence when the later GET fails', async () => {
+    const exact = deferred<Response>();
+    const inspection = deferred<Response>();
+    const address = 'https://peer.test/nodes/Peer/';
+    const page = harness({ fetch: async input => String(input).endsWith('/nodeURLsForNode') ? exact.promise : inspection.promise });
+    page.start([read('Owner', bindings('Peer', 'Go'))]);
+    page.refresh.refresh(key('Peer'));
+    await advance(500);
+    const lookupAt = Date.now();
+    exact.resolve(Response.json([{ node: 'Peer', address }]));
+    await advance(500);
+    const failedAt = Date.now();
+    inspection.resolve(new Response(null, { status: 503 }));
+    await advance(500);
+    expect(page.fetcher.mock.calls.map(([input]) => String(input))).toEqual([`${origin}/REST/nodeURLsForNode`, `${address}REST/remote`]);
+    expect(page.owner('Peer')).toMatchObject({ lastConfirmedAt: lookupAt, lastAttempt: failedAt, unavailable: true });
+    expect(page.owner('Peer')?.lastRead).toBeUndefined();
+  });
+
   it('only advances presence on fresh discovery, not a failed read of a cached route', async () => {
     const page = harness();
     const peer = { name: 'Peer', key: key('Peer'), id: localGraphNodeId(key('Peer')) };
@@ -1708,6 +1858,95 @@ describe('TopologyRefresh session', () => {
     expect(page.refresh.scanning).toBe(false);
   });
 
+  it('keeps full-refresh owner receipt times across a two-minute freeze behind a layout lease', async () => {
+    const local = deferred<Response>();
+    const schema = deferred<Response>();
+    const peer = deferred<Response>();
+    const page = harness({ fetch: async url => {
+      switch (String(url)) {
+        case '/REST': return inventory('Owner');
+        case `${origin}/REST/nodeURLs`: return Response.json([{ node: 'Peer', address: 'https://peer.test/nodes/Peer/' }]);
+        case `${origin}/nodes/Owner/REST/remote`: return local.promise;
+        case `${origin}/nodes/Owner/REST/remote/schema`: return schema.promise;
+        case 'https://peer.test/REST': return Response.json({});
+        case 'https://peer.test/nodes/Peer/REST/remote': return peer.promise;
+        default: throw new Error(`Unexpected request ${String(url)}`);
+      }
+    } });
+    page.start([]);
+    page.holdLayout();
+    page.refresh.refresh();
+    await advance(500);
+    const readAt = Date.now();
+    local.resolve(Response.json(bindings('Owner', 'Play')));
+    await advance(200);
+    const failedAt = Date.now();
+    peer.resolve(new Response(null, { status: 503 }));
+    // A later optional schema response is not a new owner inspection.
+    schema.resolve(new Response(null, { status: 404 }));
+    await advance(200);
+    expect(page.publish.mock.lastCall?.[0].finish).toBe('complete');
+    expect(page.applied).not.toHaveBeenCalled();
+    page.freeze();
+    await advance(120_000);
+    page.resume();
+    expect(page.owner()).toBeUndefined();
+    page.releaseLayout();
+    expect(page.refresh.scanning).toBe(false);
+    expect.soft(page.owner()).toMatchObject({ lastConfirmedAt: readAt, lastAttempt: readAt, lastRead: readAt, unavailable: false });
+    expect.soft(page.owner('Peer')).toMatchObject({ lastConfirmedAt: startTime, lastAttempt: failedAt, unavailable: true });
+    expect(page.owner('Peer')?.lastRead).toBeUndefined();
+  });
+
+  it.each([
+    ['targeted', 'local'], ['targeted', 'remote'], ['rolling', 'local'], ['rolling', 'remote']
+  ] as const)('keeps the %s %s config receipt across an optional schema GET', async (mode, source) => {
+    const config = deferred<Response>();
+    const schema = deferred<Response>();
+    const rolling = mode === 'rolling';
+    const local = source === 'local';
+    const name = local ? 'Owner' : 'Peer';
+    const address = `${local ? origin : 'https://peer.test'}/nodes/${name}/`;
+    const page = harness({ background: rolling, fetch: async input => {
+      switch (String(input)) {
+        case `${origin}/REST/nodeURLsForNode`: return Response.json([{ node: name, address }]);
+        case `${address}REST/remote`: return config.promise;
+        case `${address}REST/remote/schema`: return schema.promise;
+        default: throw new Error(`Unexpected URL ${String(input)}`);
+      }
+    } });
+    page.start(local ? [] : [read('Owner', bindings('Peer', 'Go'))], snapshot('Owner'));
+    if (!rolling) page.refresh.refresh(key(name));
+    await advance(rolling && !local ? REFRESH_REQUEST_SPACING_MS + 500 : 500);
+    const readAt = Date.now();
+    config.resolve(Response.json(bindings(name, 'Start')));
+    await advance(rolling ? REFRESH_REQUEST_SPACING_MS : 900);
+    expect(page.fetcher.mock.calls.map(([input]) => String(input))).toEqual([
+      ...(local ? [] : [`${origin}/REST/nodeURLsForNode`]), `${address}REST/remote`, `${address}REST/remote/schema`
+    ]);
+    expect(page.publish).not.toHaveBeenCalled();
+    schema.resolve(new Response(null, { status: 404 }));
+    await advance(100);
+    expect(page.owner(name)).toMatchObject({ lastConfirmedAt: readAt, lastAttempt: readAt, lastRead: readAt, unavailable: false });
+  });
+
+  it('keeps a targeted owner read at receipt when layout publication is deferred', async () => {
+    const response = deferred<Response>();
+    const page = harness({ fetch: async () => response.promise });
+    page.start([read('Owner', bindings('Owner', 'Old'))]);
+    page.holdLayout();
+    page.refresh.refresh(ownerKey);
+    await advance(500);
+    const readAt = Date.now();
+    response.resolve(Response.json(atRest));
+    await advance(500);
+    expect(page.publish).toHaveBeenCalledOnce();
+    expect(page.owner()?.lastRead).toBe(startTime);
+    page.releaseLayout();
+    await advance(0);
+    expect(page.owner()).toMatchObject({ lastConfirmedAt: readAt, lastAttempt: readAt, lastRead: readAt, unavailable: false });
+  });
+
   it('freezes in-flight full discovery and resumes the same pass without publishing while hidden', async () => {
     const local = deferred<Response>();
     const page = harness({ fetch: async url => String(url) === '/REST' ? local.promise :
@@ -1761,12 +2000,13 @@ describe('TopologyRefresh session', () => {
     const current = page.owner('Current');
     expect(current).toBeDefined();
     page.changed.mockClear();
-    page.refresh.clearPresence();
+    const cleared = page.refresh.clearPresence();
     expect(page.owner()).toBeUndefined();
     expect(page.owner('Current')).toBe(current);
     expect(page.changed).toHaveBeenCalledExactlyOnceWith(new Set([ownerKey]));
-    page.refresh.clearPresence();
+    const repeated = page.refresh.clearPresence();
     expect(page.changed).toHaveBeenCalledTimes(1);
+    expect(await Promise.all([cleared, repeated])).toEqual([true, true]);
   });
 
   it('counts a complete omission even if the remembered presence read settles later', async () => {

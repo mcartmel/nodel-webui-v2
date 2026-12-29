@@ -46,7 +46,8 @@
       "elements.nodel-readout.attributes.notch-position: added",
       "elements.nodel-readout.attributes.ring-layout: added",
       "elements.nodel-shortcut: added",
-      "elements.nodel-toolbar.attributes.show-host-icon: added"
+      "elements.nodel-toolbar.attributes.show-host-icon: added",
+      "elements.nodel-topology: added"
     ],
     "informational": [
       "elements.nodel-icon.attributes.name.description: changed",
@@ -58,21 +59,21 @@
     "operational": []
   },
   "contractAnnotations": {
-    "elements": 51,
+    "elements": 52,
     "attributes": 487,
     "audiences": {
       "custom": 33,
-      "core": 15,
+      "core": 16,
       "internal": 3
     },
     "registrations": {
       "eager": 33,
-      "lazy": 15,
+      "lazy": 16,
       "auto-host": 3
     },
     "completion": {
       "recommended": 33,
-      "advanced": 15,
+      "advanced": 16,
       "hidden": 3
     },
     "consumption": {

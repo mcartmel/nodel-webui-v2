@@ -8,7 +8,6 @@ import type { SceneCounts } from './scene-counts';
 import { countScan, DiscoverySummaryModel, formatDiscoveryCount, scanIssue, scanOutcome, type DiscoverySummary, type ScanCounts, type ScanIssue, type ScanOutcome } from './discovery-summary';
 import { createDiscoveryIssues, type DiscoveryFailureFilter, type DiscoveryFilterState, type DiscoveryIssueFilter } from './discovery-issues';
 import '../../components/nodel-collapse';
-import './discovery-panel.css';
 
 type Counts = ScanCounts;
 export type { DiscoveryIssueFilter, DiscoveryFailureFilter, DiscoveryFilterState } from './discovery-issues';

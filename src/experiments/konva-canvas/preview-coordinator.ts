@@ -81,8 +81,9 @@ export interface RememberedPreviewRenderer extends Pick<PreviewRenderer, 'connec
   /** One provisional mount from observations, without a live graph or scheduler input. */
   mountCached(cache: PreviewCache & { readonly observations: PreviewObservations }, drawn: () => void): boolean;
   /** Diff the accepted live graph into existing shapes, including when the scan finished empty.
-   * The graph already includes all batches through this status. Never replay those batches. */
-  catchUp(graph: LocalGraph, status: PreviewScanStatus): void;
+   * The graph already includes all batches through this status. Never replay those batches.
+   * Check ownership on replay and acknowledge only after attaching the graph. */
+  catchUp(graph: LocalGraph, status: PreviewScanStatus, options: Required<PreviewPatchOptions>): void;
   /** Add only missing history and pending placements in place; live evidence and mounted geometry win. */
   addHistory(history: { readonly observations?: PreviewObservations;
     readonly pendingCards?: ReadonlyMap<string, SessionCardPosition> }): void;
@@ -92,7 +93,7 @@ export interface RememberedPreviewRenderer extends Pick<PreviewRenderer, 'connec
 }
 
 export interface PreviewCallbacks {
-  /** The session's renderer acknowledges a deferred replacement's final patch. */
+  /** The session's renderer acknowledges a deferred startup/replacement final patch. */
   awaitStartupReplacement?: boolean;
   /** Make local save invalidation possible before the first progress frame. */
   startupLocals?(snapshot: LocalSnapshot): void;
@@ -249,7 +250,9 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
   let renderer: PreviewRenderer | RememberedPreviewRenderer | undefined;
   let mounted: PreviewPaintSource | undefined;
   let mounting = false;
-  let liveOwnedByRenderer = false;
+  // During handoff, patches queue behind catchUp but the graph is not yet part
+  // of the retained scene. Only an applied graph can survive a transport restart.
+  let liveOwner: 'coordinator' | 'handoff' | 'renderer' = 'coordinator';
   let drawReady = false;
   let painted = false;
   let settled = false;
@@ -261,6 +264,8 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
   let cacheFailed = false;
   const limiter = schedulerOptions.limiter ?? (schedulerOptions.timing && createEnrichmentLimiter(schedulerOptions.timing));
   let restart = false;
+  // A completed pass may be revoked without launching a replacement.
+  let runRevoked = false;
   let outstanding = 0;
   let resolveIdle!: () => void;
   const idle = new Promise<void>(resolve => { resolveIdle = resolve; });
@@ -274,7 +279,7 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
   function settle() {
     // Never announce an empty canvas while usable history is mounting or waiting for a renderer.
     // A pending read alone is not usable history and must not delay terminal live-only states.
-    if (controller.signal.aborted || frozen || pendingTerminalApply || !last?.finish || mounting ||
+    if (controller.signal.aborted || frozen || liveOwner === 'handoff' || pendingTerminalApply || !last?.finish || mounting ||
       (!painted && (mounted || graph.nodes.size || cache?.observations?.cards.length))) return;
     if (renderer) removal?.evidence.publish(apply => removal.afterLayout(() => {
       try { apply(); } catch { fail(); }
@@ -309,7 +314,7 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
     try {
       if (!install()) { fail(); return false; }
       mounted = source;
-      liveOwnedByRenderer = source === 'live';
+      if (source === 'live') liveOwner = 'renderer';
       return true;
     } finally { mounting = false; }
   }
@@ -345,9 +350,18 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
         }
       }
       if (controller.signal.aborted || frozen || !mounted) return;
-      if ('mountLive' in view && !liveOwnedByRenderer && last && (graph.nodes.size || last.finish)) {
-        liveOwnedByRenderer = true;
-        view.catchUp(graph, last);
+      if ('mountLive' in view && liveOwner === 'coordinator' && !runRevoked && last && (graph.nodes.size || last.finish)) {
+        const pass = run;
+        liveOwner = 'handoff';
+        const isCurrent = () => liveOwner === 'handoff' && currentPass(pass);
+        let returned = false;
+        view.catchUp(graph, last, { isCurrent, applied() {
+          if (!isCurrent()) return;
+          liveOwner = 'renderer';
+          // Synchronous application still owes this batch's progress callback.
+          if (returned) try { settle(); } catch { fail(); }
+        } });
+        returned = true;
       }
       if (controller.signal.aborted || frozen) return;
       if ('mountLive' in view && cache) {
@@ -378,12 +392,16 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
     else callbacks.progress(graph, batch);
   }
 
+  function currentPass(pass: ReturnType<typeof launch>) {
+    return !controller.signal.aborted && !runRevoked && pass === run;
+  }
+
   function launch(): ReturnType<typeof startRemoteEnrichment<LocalGraph>> {
     const withheld = { pending: 0, read: 0, partial: 0, unsuccessful: 0, unreachable: 0,
       unresolved: 0, invalid: 0, lookupFailed: 0, noRoute: 0 };
     // Only a mounted scene must survive a restart. Its old local cards must
     // not suppress follow-ups: this scheduler knows its own fresh local keys.
-    const replace = liveOwnedByRenderer;
+    const replace = liveOwner === 'renderer';
     const inventory = replace ? new Map<string, LocalGraphNode>() : graph.nodes;
     // A reconnect keeps the mounted graph, including cards from the cancelled
     // pass. Project fresh accepted deltas for Discovery only, never for routing,
@@ -437,24 +455,23 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
               outcomes: discoveryMembership.presentationOutcomes, issues: discoveryMembership.issues };
           }
           let progressDelivered = false;
-          if (liveOwnedByRenderer && (replace || batch[addressSession])) {
+          if (liveOwner !== 'coordinator') {
             const patch = { ...batch, ...(replace ? { refresh: true } : {}) };
-            const waitForApplied = replace && batch.finish && (callbacks.awaitStartupReplacement || removal);
+            const waitForApplied = batch.finish && (callbacks.awaitStartupReplacement || (replace && removal));
             if (waitForApplied) pendingTerminalApply = batch;
             renderer!.patch(patch, { isCurrent: () => {
-              if (controller.signal.aborted || restart || pass !== run) return false;
+              if (!currentPass(pass)) return false;
               const addresses = batch[addressSession];
               if (addresses) patch.results = batch.results.filter(result => addresses.accepts(result));
               return true;
             }, ...(waitForApplied ? { applied() {
-              if (pendingTerminalApply !== batch || controller.signal.aborted || restart || pass !== run) return;
+              if (pendingTerminalApply !== batch || !currentPass(pass)) return;
               pendingTerminalApply = undefined;
               // Do not report settlement ahead of the synchronous progress
               // callback that supplies this inventory to TopologyRefresh.
               if (progressDelivered) try { settle(); } catch { fail(); }
             } } : {}) });
-          } else if (liveOwnedByRenderer) renderer!.patch(batch);
-          else {
+          } else {
             if (batch.localSnapshot) mergePreviewLocalInventory(graph, batch.localSnapshot);
             for (const discovery of batch.discoveries) applyRemoteDiscovery(graph, discovery);
             for (const result of batch.results) applyPreviewOwnerResult(graph, result);
@@ -525,13 +542,14 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
     },
     freeze() { frozen = true; rememberedStartup?.suspend(true); run.freeze(); },
     offline() {
-      if (controller.signal.aborted || restart) return false;
+      if (controller.signal.aborted || runRevoked) return false;
+      runRevoked = true;
       frozen = true;
       rememberedStartup?.suspend(true);
       // Cancellation revokes even a completed scan's live navigation view.
       // Only an unfinished or not-yet-applied scan needs another pass;
       // visibility alone never does.
-      restart = !last?.finish || !!pendingTerminalApply || !!removal?.evidence.awaitingPublication;
+      restart = !last?.finish || liveOwner === 'handoff' || !!pendingTerminalApply || !!removal?.evidence.awaitingPublication;
       removal?.evidence.invalidate();
       run.cancel();
       if (restart) {
@@ -540,7 +558,10 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
         lastDiscoveryScope = undefined;
         pendingTerminalApply = undefined;
         rememberedStartup?.restart();
-        if (!liveOwnedByRenderer) graph = buildLocalGraph({ locals: [] });
+        if (liveOwner !== 'renderer') {
+          liveOwner = 'coordinator';
+          graph = buildLocalGraph({ locals: [] });
+        }
       } else if (removal) rememberedStartup?.restart(); // Strict permits must not revive after a cancelled transport.
       return restart;
     },
@@ -550,6 +571,7 @@ function coordinatePreview<View extends PreviewRenderer | RememberedPreviewRende
       if (restart) {
         restart = false;
         run = launch();
+        runRevoked = false;
       } else run.resume();
       if (!controller.signal.aborted) rememberedStartup?.suspend(false);
       evaluate();

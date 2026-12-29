@@ -43,6 +43,9 @@ try {
       if (/\/REST$/i.test(url.pathname)) {
         return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ nodes: { 'TestNode': { name: 'TestNode' } } }) });
       }
+      if (/\/REST\/nodeURLs$/i.test(url.pathname)) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: '[]' });
+      }
       return route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
     }
     return route.continue();
@@ -72,21 +75,12 @@ try {
     claimNodelPageActive(page, app);
     page.setAttribute('hidden', '');
 
-    const templateResponse = await fetch('/topology-canvas.html');
-    if (!templateResponse.ok) throw new Error(`topology-canvas.html returned ${templateResponse.status}`);
-    const inert = new DOMParser().parseFromString(await templateResponse.text(), 'text/html');
-    const subtree = inert.querySelector('main.experiment-shell');
-    if (!subtree) throw new Error('topology-canvas.html has no main experiment-shell');
-    const root = document.importNode(subtree, true);
+    const root = document.createElement('div');
     root.classList.add('host-harness-root');
     root.style.height = '640px';
     page.append(root);
 
-    for (const href of ['/src/styles.css', '/src/experiments/konva-canvas/style.css']) {
-      const link = document.createElement('link');
-      link.rel = 'stylesheet'; link.href = href; document.head.append(link);
-    }
-    history.replaceState(null, '', '/topology-canvas.html?source=local');
+    history.replaceState(null, '', '/topology-canvas.html?source=synthetic&nodes=450');
     localStorage.setItem('nodel.topology-canvas.layout.v1:/topology-canvas.html', 'isolated-existing-page');
     localStorage.setItem('nodel.topology-canvas.layout.v1:/nodes.html', 'do-not-import');
     window.topologyHarness = { app, page, root, claimNodelPageActive };
@@ -98,11 +92,12 @@ try {
   await page.evaluate(async () => {
     const { root } = window.topologyHarness;
     const host = await import('/src/experiments/konva-canvas/topology-host.ts');
-    window.topologyHarness.mount = host.mountTopology(root, { source: 'local' });
+    window.topologyHarness.mount = host.mountTopology(root);
   });
   const localRestBeforeActivation = restRequests.length;
   await page.waitForTimeout(250);
   assert.equal(restRequests.length, localRestBeforeActivation, `inactive mounted host starts no Nodel REST reads: ${JSON.stringify(restRequests)}`);
+  assert.equal(await page.locator('.host-harness-root .experiment-shell, link[data-topology-stylesheet]').count(), 0, 'inactive host does not mount markup or style');
   assert.equal(await page.locator('.host-harness-root .konvajs-content, .host-harness-root .canvas-stage').count(), 0, 'inactive mounted host creates no renderer canvas');
   assert.equal(konvaModuleRequests.length, 0, `inactive host does not request Konva modules: ${JSON.stringify(konvaModuleRequests)}`);
   assert.equal(await page.evaluate(() => window.topologyHarness.mount.storagePathname), '/topology-canvas.html', 'host storage scope is its own pathname');
@@ -126,11 +121,18 @@ try {
   }
   await page.waitForFunction(() => window.topologyHarness.root.querySelector('.canvas-stage'), null, { timeout: 10_000 });
   await page.waitForFunction(() => window.topologyHarness.root.querySelector('.canvas-stage')?.getAttribute('tabindex') !== null);
+  const stage = page.locator('.host-harness-root .canvas-stage');
+  await stage.evaluate(element => { element.setAttribute('data-retained-stage', ''); });
   assert.ok(restRequests.some(request => request.path === '/REST'), 'activation starts local inventory discovery');
   assert.ok(restRequests.some(request => /\/REST\/remote$/.test(request.path)), 'activation starts assignment discovery');
   await Promise.race([remoteRequestStarted, new Promise((_, reject) => setTimeout(() => reject(new Error('assignment discovery did not become pending')), 10_000))]);
 
   const beforeSuspension = restRequests.length;
+  // The real Locals tab shares GET /REST with topology. Count the one-shot
+  // POST here; the unit harness separately asserts both inventory leases.
+  const topologyInventories = () => restRequests.filter(request => request.path === '/REST/nodeURLs' && request.method === 'POST').length;
+  const beforeInventories = topologyInventories();
+  assert.equal(beforeInventories, 1, 'activation starts one HTTP topology inventory');
   await page.evaluate(() => {
     const { page } = window.topologyHarness;
     page.setAttribute('hidden', '');
@@ -150,8 +152,9 @@ try {
   await page.keyboard.press('ArrowRight');
   await page.waitForTimeout(100);
   assert.equal(await page.locator('.host-harness-root .canvas-stage').count(), pausedStageCount, 'inactive keyboard input does not create another renderer');
-  assert.equal(await page.locator('.host-harness-root .canvas-binding-chooser').isVisible(), false, 'inactive shortcuts do not open binding UI');
-  assert.equal(await page.locator('.host-harness-root .canvas-stage').count(), 0, 'unfinished renderer is disposed when discovery is interrupted');
+  assert.equal(await page.locator('.host-harness-root #topology-binding-chooser').isVisible(), false, 'inactive shortcuts do not open binding UI');
+  assert.equal(pausedStageCount, 1, 'unfinished canvas is retained while discovery is interrupted');
+  await expect(stage).toHaveAttribute('data-retained-stage', '');
 
   // Restore active-page ownership, ensure theme tokens follow the actual document theme, and resume.
   await page.evaluate(() => {
@@ -166,15 +169,14 @@ try {
   await page.waitForTimeout(350);
   const activeStageCount = await page.locator('.host-harness-root .canvas-stage').count();
   assert.equal(activeStageCount, 1, 'resume reuses the single renderer');
-  assert.equal(await page.locator('.host-harness-root .canvas-stage').count(), 1, 'resume does not duplicate renderer markup');
-  assert.notEqual(await page.locator('.host-harness-root').evaluate(element => getComputedStyle(element).getPropertyValue('--topology-canvas').trim()), '', 'theme token is available on host root');
-  assert.ok(await page.locator('.host-harness-root').evaluate(element => getComputedStyle(element).getPropertyValue('--topology-canvas').trim().includes('17 21 27')), 'dark theme token synchronizes to host');
+  await expect(stage).toHaveAttribute('data-retained-stage', '');
+  assert.equal(topologyInventories(), beforeInventories, 'resume does not repeat the one-shot topology inventory');
+  assert.ok(remoteRequestCount > abortedRemoteRequestCount, 'resume requeues interrupted owner work');
+  assert.ok(await page.locator('.host-harness-root .experiment-shell').evaluate(element => getComputedStyle(element).getPropertyValue('--topology-canvas').trim().includes('17 21 27')), 'dark theme token synchronizes to host');
 
   // A settled host retains its scene and Map key, but not a top-layer shortcut modal.
   const root = page.locator('.host-harness-root');
   await expect(root.locator('[data-fixture-summary]')).toContainText('scheduler settled', { timeout: 15_000 });
-  const stage = root.locator('.canvas-stage');
-  await stage.evaluate(element => { element.setAttribute('data-retained-stage', ''); });
   const key = root.getByRole('button', { name: 'Map key' });
   const more = root.getByRole('button', { name: 'More', exact: true });
   const shortcuts = root.getByRole('button', { name: 'Keyboard shortcuts' });
@@ -221,7 +223,7 @@ try {
   await page.evaluate(async () => {
     const { root } = window.topologyHarness;
     const { mountTopology } = await import('/src/experiments/konva-canvas/topology-host.ts');
-    window.topologyHarness.mount = mountTopology(root, { source: 'local' });
+    window.topologyHarness.mount = mountTopology(root);
     if (!root.hasAttribute('inert')) throw new Error('remounted inactive page did not remain inert');
     window.topologyHarness.page.removeAttribute('hidden');
     window.topologyHarness.mount.activate();

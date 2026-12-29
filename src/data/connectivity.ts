@@ -14,6 +14,7 @@ type ConnectivityListener = (state: NodelConnectivityState) => void;
 const probeTimeoutMs = 3000;
 const retryDelaysMs = [1000, 2000, 5000];
 const listeners = new Set<ConnectivityListener>();
+const passiveListeners = new Set<ConnectivityListener>();
 
 let started = false;
 let state: NodelConnectivityState = { offline: false, reason: '', retryAttempt: 0 };
@@ -55,15 +56,17 @@ function emit(next: NodelConnectivityState) {
     return;
   }
   state = next;
-  for (const listener of [...listeners]) {
-    if (!listeners.has(listener)) {
-      continue;
-    }
-    try {
-      listener({ ...state });
-    } catch (error) {
-      window.dispatchEvent(new CustomEvent('nodel-connectivity-listener-error', { detail: { error } }));
-    }
+  // Consumers retaining capabilities can revoke them before visibility resumes.
+  for (const group of [passiveListeners, listeners]) {
+    for (const listener of [...group]) if (group.has(listener)) notify(listener);
+  }
+}
+
+function notify(listener: ConnectivityListener) {
+  try {
+    listener({ ...state });
+  } catch (error) {
+    window.dispatchEvent(new CustomEvent('nodel-connectivity-listener-error', { detail: { error } }));
   }
 }
 
@@ -177,17 +180,13 @@ function stop() {
   window.removeEventListener('online', handleBrowserOnline);
   cancelActiveProbe();
   clearRetryTimer();
-  state = { offline: false, reason: '', retryAttempt: 0 };
+  emit({ offline: false, reason: '', retryAttempt: 0 });
 }
 
 export function subscribeConnectivity(listener: ConnectivityListener) {
   start();
   listeners.add(listener);
-  try {
-    listener({ ...state });
-  } catch (error) {
-    window.dispatchEvent(new CustomEvent('nodel-connectivity-listener-error', { detail: { error } }));
-  }
+  notify(listener);
   return {
     dispose() {
       listeners.delete(listener);
@@ -196,6 +195,13 @@ export function subscribeConnectivity(listener: ConnectivityListener) {
       }
     }
   };
+}
+
+/** Observe connectivity already monitored by the app without owning any probes. */
+export function observeConnectivity(listener: ConnectivityListener): () => void {
+  passiveListeners.add(listener);
+  notify(listener);
+  return () => { passiveListeners.delete(listener); };
 }
 
 export function reportConnectivityFailure(input: RequestInfo | URL, error: unknown, signal?: AbortSignal | null) {

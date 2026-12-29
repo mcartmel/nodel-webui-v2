@@ -29,14 +29,14 @@ try {
     async function mount(tool) {
       await page.goto(`${origin}/topology-canvas.html?source=synthetic`);
       await page.evaluate(async () => {
-        const { fixtureNodes, fixtureEdges } = await import('/src/experiments/konva-canvas/fixture.ts');
+        const { fixtureNodes, fixtureEdges } = await import('/src/experiments/konva-canvas/demo.ts');
         const card = (id, x, y) => ({ id, name: id, x, y, width: 218, ports: [] });
         fixtureNodes.splice(0, Infinity, card('moving', 100, 100), card('stationary-x', 182, 100),
           card('stationary-y', 100, 300), card('group-member', 100, 250));
         fixtureEdges.splice(0, Infinity);
         const { bindCanvasToolbar } = await import('/src/experiments/konva-canvas/canvas-toolbar.ts');
         bindCanvasToolbar(document.querySelector('.experiment-shell'));
-        const { mountSynthetic } = await import('/src/experiments/konva-canvas/main.ts');
+        const { mountSynthetic } = await import('/src/experiments/konva-canvas/test-adapter.ts');
         if (!mountSynthetic()) throw new Error('Standalone alignment fixture did not mount');
       });
       await page.waitForFunction(() => window.Konva?.stages?.[0]?.findOne('#moving') &&
@@ -172,13 +172,13 @@ try {
     assert.equal(await hasInk(), false, `DPR ${dpr}: guide ink is transient after drop`);
     await page.reload();
     await page.evaluate(async () => {
-      const { fixtureNodes, fixtureEdges } = await import('/src/experiments/konva-canvas/fixture.ts');
+      const { fixtureNodes, fixtureEdges } = await import('/src/experiments/konva-canvas/demo.ts');
       const card = (id, x, y) => ({ id, name: id, x, y, width: 218, ports: [] });
       fixtureNodes.splice(0, Infinity, card('moving', 100, 100), card('stationary-x', 182, 100), card('stationary-y', 100, 300), card('group-member', 100, 250));
       fixtureEdges.splice(0, Infinity);
       const { bindCanvasToolbar } = await import('/src/experiments/konva-canvas/canvas-toolbar.ts');
       bindCanvasToolbar(document.querySelector('.experiment-shell'));
-      const { mountSynthetic } = await import('/src/experiments/konva-canvas/main.ts');
+      const { mountSynthetic } = await import('/src/experiments/konva-canvas/test-adapter.ts');
       if (!mountSynthetic()) throw new Error('Standalone alignment reload fixture did not mount');
     });
     await page.waitForFunction(() => window.Konva?.stages?.[0]?.findOne('#moving'));

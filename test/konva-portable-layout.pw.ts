@@ -62,9 +62,10 @@ async function installFixture(page: Page, areas: LayoutArea[] = []): Promise<voi
     status: 200,
     contentType: 'text/html',
     body: `<!doctype html><html lang="en" data-theme="light"><head>
+      <meta charset="UTF-8">
       <meta name="viewport" content="width=device-width, initial-scale=1">
       <link rel="stylesheet" href="/src/styles.css">
-      <link rel="stylesheet" href="/src/experiments/konva-canvas/style.css">
+      <link rel="stylesheet" href="/src/experiments/konva-canvas/topology-map.css">
       </head><body><main class="experiment-shell"><div class="experiment-header"><div class="view-controls">
       <button type="button" data-more-tools aria-expanded="false">More</button>
       <section class="view-popover" data-more-popover hidden><div data-layout-actions>

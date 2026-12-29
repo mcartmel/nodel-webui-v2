@@ -1,5 +1,4 @@
 import type { LayoutProposal, LayoutReplayCard } from './layout-proposal';
-import './arrange-preview.css';
 
 function bounds(cards: ReadonlyMap<string, LayoutReplayCard>) {
   let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;

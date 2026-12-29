@@ -1,9 +1,8 @@
 import Konva from 'konva';
-import './style.css';
 import { getStoredTheme, getSystemThemeMediaQuery, isNodelTheme, storeTheme, THEME_STORAGE_KEY, type NodelTheme } from '../../theme/theme';
 import {
-  CARD_HEADER_HEIGHT, FIXTURE_NODE_COUNTS, OVERFLOW_RAIL_HEIGHT, OVERFLOW_ROLE_HIT_HEIGHT, OVERFLOW_SOCKET_RADIUS, PORT_ROW_HEIGHT, cardHeight, createFixture, type curveArrow, hasRouteSocket, overflowSocketOffset, portRowCenter,
-  portPoint, type Curve, type FixtureEdge, type FixtureNode, type FixtureNodeCount, type Point, type PortSide
+  CARD_HEADER_HEIGHT, OVERFLOW_RAIL_HEIGHT, OVERFLOW_ROLE_HIT_HEIGHT, OVERFLOW_SOCKET_RADIUS, PORT_ROW_HEIGHT, cardHeight, type curveArrow, hasRouteSocket, overflowSocketOffset, portRowCenter,
+  portPoint, type Curve, type FixtureEdge, type FixtureNode, type Point, type PortSide
 } from './fixture';
 import { buildLocalGraph, type LocalGraph } from './local-graph';
 import { createHostImageCache } from './host-image-cache';
@@ -41,11 +40,11 @@ import { inspectionPan } from './inspection-camera';
 import { assignmentDiagnosticKey, type OwnerDiagnostics, type TopologyDiagnostics, type WiringSample } from './topology-diagnostics';
 import { bindingRuntimeFault, hostPresentation, inspectionPresentation, mapKeyCopy, mapKeyGroups, presencePresentation, socketPresentation, wireColourRole, wireOpacity, wirePaintPattern, wirePresentationKey, wireStates, wireVisualKey, type MapKeySample } from './topology-presentation';
 import { mountMapKey, type MapKeyController } from './map-key-controller';
+import { positionCanvasPopover } from './canvas-toolbar';
 
 import { BindingChooser, bindingChoices, bindingEndpointMatches, bindingIdentity, currentBinding, type ChooserContext, type FootprintResizeRequest } from './binding-chooser';
 import { PORT_WHEEL_BURST_QUIET_MS, portWheelStep, type PortWindowMode } from './port-wheel';
 import { EdgeNavigation } from './edge-navigation';
-import './binding-chooser.css';
 import { localTopologyProgressSummary } from './local-projection';
 import { rememberedCardId, REMEMBERED_PIN_RESERVE_HEIGHT, RememberedOccupancy, RememberedProjection, type RememberedRefreshCut } from './remembered-projection';
 import type { RememberedViewState } from './remembered-view-state';
@@ -80,7 +79,7 @@ const rendererEvents = new AbortController();
 const host = root.matches('#diagram') ? root : root.querySelector<HTMLElement>('#diagram');
 const failure = host?.querySelector<HTMLElement>('.canvas-failure');
 const summary = root.querySelector<HTMLElement>('[data-fixture-summary]');
-const query = new URLSearchParams(window.location.search);
+const query = hosted ? new URLSearchParams() : new URLSearchParams(window.location.search);
 let currentLayoutPolicy: LayoutPolicy;
 let directStyle: DirectStyle = 'curved';
 let connectionFocusCards = new Set<string>();
@@ -94,8 +93,6 @@ stageHost.setAttribute('role', 'img');
 const diagramLabel = localMode ? 'Topology diagram. Arrow keys select a card; [ and ] inspect its port names; Space traces the inspected port; Enter opens the selected node in a new tab; P opens ports and bindings.' : 'Room network diagram.';
 stageHost.setAttribute('aria-label', diagramLabel);
 let colors: ReturnType<typeof readColors>;
-const requestedNodeCount = Number(query.get('nodes'));
-const nodeCount: FixtureNodeCount = FIXTURE_NODE_COUNTS.includes(requestedNodeCount as FixtureNodeCount) ? requestedNodeCount as FixtureNodeCount : 9;
 const localFraming = localMode ? new LocalFraming() : undefined;
 const wirePicking = new WirePicking();
 let previewFrozen = false;
@@ -128,6 +125,7 @@ let destroyStage: (() => void) | undefined;
 let disposeView: (() => void) | undefined;
 let freezeView: ((frozen: boolean) => void) | undefined;
 let resizeObserver: ResizeObserver | undefined;
+let dismissViewPopover: (() => void) | undefined;
 const frozenPublications: Array<() => void> = [];
 
 function deferWhileFrozen(publish: () => void): boolean {
@@ -1351,18 +1349,15 @@ function initializeTheme(): void {
     const closePopover = (restoreFocus = false) => {
       popover.hidden = true;
       viewButton.setAttribute('aria-expanded', 'false');
-      if (restoreFocus) viewButton.focus();
+      if (restoreFocus) viewButton.focus({ preventScroll: true });
     };
+    dismissViewPopover = closePopover;
     const isViewFocus = (target: EventTarget | null) => target instanceof Element && !!target.closest('.view-preferences');
-    const position = () => {
-      if (popover.hidden) return;
-      const bounds = viewButton.getBoundingClientRect();
-      const { width, height } = popover.getBoundingClientRect();
-      popover.style.left = `${Math.max(12, Math.min(bounds.right - width, window.innerWidth - width - 12))}px`;
-      popover.style.top = `${Math.max(12, Math.min(bounds.bottom + 7, window.innerHeight - height - 12))}px`;
-    };
+    const position = () => positionCanvasPopover(root, viewButton, popover);
     const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(position);
     resize?.observe(popover);
+    root.querySelectorAll('.experiment-shell, .view-controls, [data-discovery-toggle]').forEach(element => resize?.observe(element));
+    resize?.observe(root);
     signal.addEventListener('abort', () => resize?.disconnect(), { once: true });
     viewButton.addEventListener('click', () => {
       const open = popover.hidden;
@@ -1370,7 +1365,7 @@ function initializeTheme(): void {
       viewButton.setAttribute('aria-expanded', String(open));
       if (open) {
         position();
-        popover.querySelector<HTMLElement>('input:checked, select')?.focus();
+        [...popover.querySelectorAll<HTMLElement>('input:checked, select')].find(control => control.getClientRects().length > 0)?.focus();
       }
     }, { signal });
     root.addEventListener('keydown', event => {
@@ -1385,8 +1380,9 @@ function initializeTheme(): void {
     }, { signal });
     document.addEventListener('pointerdown', event => {
       if (!popover.hidden && event.target instanceof Node && !popover.contains(event.target) && !viewButton.contains(event.target)) closePopover();
-    }, { signal });
+    }, { signal, capture: true });
     window.addEventListener('resize', position, { signal });
+    document.addEventListener('scroll', position, { signal, passive: true });
   }
   if (viewButton) viewButton.disabled = false;
   if (hosted) {
@@ -5322,6 +5318,7 @@ function syncFrozen(): void {
   }
   for (const layer of [areas?.layer, wireLayer, cardLayer, traceLayer]) layer?.setFrozen(frozen);
   if (frozen) {
+    dismissViewPopover?.();
     if (layoutLease) { layoutLease.invalid = true; layoutLease.cancelWork?.(); }
     resizeObserver?.disconnect();
     quiesceInput();
@@ -5454,7 +5451,7 @@ function initialize(): boolean {
     stage.on('scaleXChange', scheduleViewPaint);
     edgeNavigation = new EdgeNavigation({
       container: host,
-      enabled: query.get('testEdgeNavigation') !== 'off',
+      enabled: hosted || query.get('testEdgeNavigation') !== 'off',
       focusFallback: () => stageHost,
       cards: () => nodes.filter(node => cardGroups.has(node.id)).map(node => ({ id: node.id, x: node.x, y: node.y, width: node.width, height: cardHeight(node) })),
       navigate: (center, scale) => {
@@ -6455,14 +6452,15 @@ async function createLocalRenderer(shell: TopologyStartupShell) {
           }, options);
           return;
         }
-        if (!active() || deferWhileFrozen(() => renderer.patch(batch))) return;
-        if (replayAfterLayout(() => renderer.patch(batch))) return;
+        const replay = () => renderer.patch(batch, options);
+        if (!active() || deferWhileFrozen(replay) || replayAfterLayout(replay) || options?.isCurrent?.() === false) return;
         if (live) {
           const cardCount = nodes.length;
           applyEnrichment(batch, live);
           if (nodes.length > cardCount) markPlacementDirty();
         }
         scheduleReveal();
+        options?.applied?.();
       }
     } satisfies PreviewRenderer;
     return {
@@ -6486,7 +6484,7 @@ async function createLocalRenderer(shell: TopologyStartupShell) {
 function createRememberedLocalRenderer(shell: TopologyStartupShell, state: RememberedViewState,
   scan: SavedScan, takeEvidence: () => Iterable<RememberedOwnerEvidence>) {
   const generation = shell.generation;
-  const active = () => !pageDisposed && generation === shell.generation;
+  const active = () => !pageDisposed && ownsStoragePath() && generation === shell.generation;
   if (!active()) throw new DOMException('The renderer mount is no longer current.', 'AbortError');
   if (stage || startupShell) throw new Error('This canvas renderer already owns a scene or preview.');
   startupShell = shell;
@@ -6499,6 +6497,7 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
   const occupancy = rememberedOccupancy = new RememberedOccupancy(readablePortsEnabled ? footprintObstructionChanged : undefined);
   pendingAnchorOverlaps = (card, height) => occupancy.pendingOverlaps(card, height);
   let paintConfirmed = false;
+  let deferInitialLiveDrain = false;
   let frame: number | undefined;
   let last: RemoteEnrichmentBatch<LocalGraph> | undefined;
   let liveSummary = '';
@@ -6506,10 +6505,11 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
   let installed = false;
   let cleared = false;
   let mutation = false;
+  let visibilityEpoch = 0;
+  let savedMapPublication: (() => void) | undefined;
   let mountRefreshed: PreviewRefreshMount = install => install(painted);
   const refresh = createRefreshPublication(active, () => mutation);
-  // Hosts retire unfinished sessions on suspension. Until readback supplies
-  // a journal revision, only a retained standalone view can buffer edits.
+  // The host needs a journal revision before enabling device-map edits.
   const waitingForLayout = () => hosted && state.loading;
   guardedMapEdit = (intent = 'layout') => mutation || (intent === 'layout' && waitingForLayout());
   let ordinal = 0;
@@ -6646,6 +6646,13 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
   let confirmAction: (() => Promise<void>) | undefined;
   dialog.addEventListener('close', () => { if (!dialog.open) confirmAction = undefined; }, { signal });
   let actionMessage = '';
+  function publishSavedMapResult(apply: () => void) {
+    if (!active()) return;
+    // The storage operation is already committed (or rejected). Keep its
+    // result private while frozen; reconcile the retained scene on return.
+    if (previewFrozen) savedMapPublication = apply;
+    else apply();
+  }
   const savedMapBusy = () => !active() || previewFrozen || state.loading || !!mutation || !!layoutLease ||
     canvasGestureBusy() || !!canvasInput?.hasPress();
   retrySave.addEventListener('click', () => {
@@ -6658,7 +6665,13 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
     confirmAction = undefined;
     dialog.close();
     mutation = true;
-    void run().finally(() => { mutation = false; report(); resumeFootprintWork(); publishRouteStatus(); });
+    void run().finally(() => {
+      mutation = false;
+      if (!active() || previewFrozen) return;
+      report();
+      resumeFootprintWork();
+      publishRouteStatus();
+    });
   }, { signal });
   const ask = (copy: string | (() => string), label: string, act: () => Promise<void>) => {
     if (savedMapBusy() || root.querySelector('dialog[open]')) return;
@@ -6674,8 +6687,13 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
     ask('Clear this topology page’s saved cards, wires, areas, layout, pins and camera from this browser profile? Export the layout first if you might need it. No Nodel nodes or configuration will be changed.',
       'Clear device map', async () => {
         const result = await state.clear();
-        if (!active()) return;
+        // Complete device-local deletion even if the scene cannot accept an
+        // update (including if this renderer retired after the IDB commit).
         if (result.status === 'committed') {
+          void checkPresenceCleanup(diagnostics?.clearPresence?.() ?? removePresenceRows(Date.now()));
+        }
+        publishSavedMapResult(() => {
+          if (result.status !== 'committed') { actionMessage = 'The device map was not cleared.'; return; }
           invalidateCardMovement();
           cleared = true;
           refreshAreas();
@@ -6687,39 +6705,46 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
           }
           drain(false);
           removeSceneCards(new Set(removed));
-          diagnostics?.clearPresence?.();
           schedule();
           // Keep the live view usable, but do not repopulate disk in this generation.
           actionMessage = 'Device map cleared. New work in this open view is not saved; reload to start a new saved map.';
-        } else actionMessage = 'The device map was not cleared.';
+        });
       });
   }, { signal });
   const removeSelection = root.querySelector<HTMLButtonElement>('[data-remove-saved-selection]');
-  async function forgetPresence(keys: ReadonlySet<string>, cutoff: number) {
+  let presenceCleanupFailed = false;
+  function removePresenceRows(cutoff: number, keys?: ReadonlySet<string>) {
+    // Startup-only and retired views have no observer but still own the
+    // deletion in the original pathname's durable history.
+    return import('./remembered-presence-store').then(async ({ openRememberedPresenceStore }) => {
+      await openRememberedPresenceStore(window, storagePathname).remove(cutoff, keys);
+      return true;
+    });
+  }
+  async function checkPresenceCleanup(cleanup: Promise<boolean>) {
+    if (await cleanup.catch(() => false)) return;
+    presenceCleanupFailed = true;
+    report();
+  }
+  function forgetPresence(keys: ReadonlySet<string>, cutoff: number) {
     if (!keys.size) return;
-    const cleanup = diagnostics ? diagnostics.forgetPresenceMany?.(keys, cutoff)
-      : import('./remembered-presence-store').then(async ({ openRememberedPresenceStore }) => {
-        // Startup-only views have no presence observer, but still share its durable history.
-        await openRememberedPresenceStore(window, storagePathname).remove(cutoff, keys);
-        return true;
-      });
-    if (!cleanup) for (const key of keys) diagnostics?.forgetPresence?.(key);
-    const warning = ' Some saved presence history could not be cleared.';
-    if (cleanup && !await cleanup.catch(() => false) && active() && !actionMessage.includes(warning)) {
-      actionMessage += warning;
-      report();
+    const cleanup = diagnostics?.forgetPresenceMany?.(keys, cutoff);
+    if (cleanup) void checkPresenceCleanup(cleanup);
+    else {
+      for (const key of keys) diagnostics?.forgetPresence?.(key);
+      void checkPresenceCleanup(removePresenceRows(cutoff, keys));
     }
   }
 
   let reconciliationQueued = false;
   function reconcileAfterPublication() {
-    if (!project.hasProvisionalRemovals || reconciliationQueued || !refresh.ready()) return;
+    if (previewFrozen || !project.hasProvisionalRemovals || reconciliationQueued || !refresh.ready()) return;
     reconciliationQueued = true;
     // Both applied() and a failed isCurrent() resolve the coordinator's
     // publication promise. Let its finally release pending references first.
     queueMicrotask(() => {
       reconciliationQueued = false;
-      if (!refresh.ready()) return;
+      if (previewFrozen || !refresh.ready()) return;
       const rejected = project.reconcileForgotten(key => !!scan.protected?.(key));
       if (!rejected.size) return;
       ++graphRevision;
@@ -6787,27 +6812,37 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
     ask(() => renderRemovalReview(prompt, names, unconfirmed, ids.size - keys.size), 'Remove from saved map', async () => {
       if (!check()) { actionMessage = stale; return; }
       const previousFocus = document.activeElement;
+      const epoch = visibilityEpoch;
       const cutoff = Date.now();
       const result = await state.forgetMany(permit);
-      if (!active()) return;
-      if (result.status !== 'committed') {
-        actionMessage = result.status === 'obsolete' ? stale : result.status === 'conflict'
-          ? 'Nothing removed. Reload the map to see the latest saved changes.' : 'Nothing removed. Check browser storage and retry.';
-        return;
+      if (result.status === 'committed') {
+        // Only the durable rows from the reviewed cut are removed. Positive
+        // evidence received after the cut can still be shown and checkpointed.
+        // The diagnostic observer protects rediscovered owners in memory;
+        // still fence their old durable rows without waiting on reconciliation.
+        const protectedKeys = new Set([...keys].filter(key => !!diagnostics?.forgetPresenceMany && scan.protected?.(key)));
+        forgetPresence(new Set([...keys].filter(key => !protectedKeys.has(key))), cutoff);
+        if (protectedKeys.size) void checkPresenceCleanup(removePresenceRows(cutoff, protectedKeys));
       }
-      ++graphRevision;
-      // IDB completion can race a fresh advertisement or binding. The renderer
-      // queues those patches while committing; don't detach their cards first.
-      const rediscovered = new Set([...keys].filter(key => scan.protected?.(key)));
-      const forgotten = project.forgetMany(keys, rediscovered, cutoff);
-      syncPendingPins();
-      drain(false);
-      removeSceneCards(new Set(Array.from(forgotten, rememberedCardId)), new Set(Array.from(keys, rememberedCardId)));
-      actionMessage = keys.size === 1 ? `${names[0]} removed from the saved map.` : `${keys.size} cards removed from the saved map.`;
-      if (forgotten.size < keys.size && !project.hasProvisionalRemovals) actionMessage += ' Rediscovered nodes remain visible.';
-      const focused = document.activeElement;
-      if (!previewFrozen && (focused === previousFocus || focused === document.body)) stageHost.focus({ preventScroll: true });
-      await forgetPresence(forgotten, cutoff);
+      publishSavedMapResult(() => {
+        if (result.status !== 'committed') {
+          actionMessage = result.status === 'obsolete' ? stale : result.status === 'conflict'
+            ? 'Nothing removed. Reload the map to see the latest saved changes.' : 'Nothing removed. Check browser storage and retry.';
+          return;
+        }
+        ++graphRevision;
+        // IDB completion can race a fresh advertisement or binding. Use the
+        // latest protection at publication, not the old review's evidence.
+        const rediscovered = new Set([...keys].filter(key => scan.protected?.(key)));
+        const forgotten = project.forgetMany(keys, rediscovered, cutoff);
+        syncPendingPins();
+        drain(false);
+        removeSceneCards(new Set(Array.from(forgotten, rememberedCardId)), new Set(Array.from(keys, rememberedCardId)));
+        actionMessage = keys.size === 1 ? `${names[0]} removed from the saved map.` : `${keys.size} cards removed from the saved map.`;
+        if (forgotten.size < keys.size && !project.hasProvisionalRemovals) actionMessage += ' Rediscovered nodes remain visible.';
+        const focused = document.activeElement;
+        if (epoch === visibilityEpoch && (focused === previousFocus || focused === document.body)) stageHost.focus({ preventScroll: true });
+      });
     });
   }
   requestForget = node => reviewRemoval(new Set([node.id]), false);
@@ -6823,7 +6858,8 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
     retrySave.hidden = !state.canRetry || cleared;
     const loadingMessage = hosted ? 'Layout edits are paused while the saved layout is checked.'
       : 'Layout edits will be saved after the saved layout is checked.';
-    const text = [actionMessage, saved, installed && state.loading ? loadingMessage : ''].filter(Boolean).join(' ');
+    const text = [actionMessage, presenceCleanupFailed && 'Some saved presence history could not be cleared.',
+      saved, installed && state.loading ? loadingMessage : ''].filter(Boolean).join(' ');
     if (message.textContent !== text) message.textContent = text;
     message.hidden = !text;
     const counts = last?.counts, inventory = last?.inventory;
@@ -6920,7 +6956,7 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
   }
 
   const schedule = () => {
-    if (!installed || !active() || previewFrozen || layoutLease || resizeHandoff || frame !== undefined || !project.pending) return;
+    if (!installed || (deferInitialLiveDrain && !paintConfirmed) || !active() || previewFrozen || layoutLease || resizeHandoff || frame !== undefined || !project.pending) return;
     frame = window.requestAnimationFrame(() => {
       frame = undefined;
       if (!active() || previewFrozen || resizeHandoff) return;
@@ -6934,6 +6970,7 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
     if (readablePortsEnabled) schedule();
   };
   const refreshHistory = (onlyChanged = false, ids: Iterable<string> = historyIds) => {
+    if (!active() || previewFrozen) return;
     const changed = new Set<string>();
     for (const id of ids) {
       if (!historyIds.has(id)) continue;
@@ -6952,8 +6989,8 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
   const stopSavedRemoval = scan.subscribe?.(() => { reconcileAfterPublication(); refreshHistory(true); });
   const syncPendingPins = () => occupancy.syncPendingPins(state.pending, readablePortsEnabled,
     key => readablePortsEnabled ? project.pendingPinHeight(key) : REMEMBERED_PIN_RESERVE_HEIGHT);
-  state.onLayoutLoaded((mountedPins, previousPin) => {
-    if (!active()) return;
+  const applyLoadedLayout: Parameters<RememberedViewState['onLayoutLoaded']>[0] = (mountedPins, previousPin) => {
+    if (!active() || deferWhileFrozen(() => applyLoadedLayout(mountedPins, previousPin))) return;
     refreshAreas();
     // This is baseline reconciliation, not an operator layout edit; do not
     // move mounted cards, touch camera state, or enqueue a layout write.
@@ -6968,7 +7005,8 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
       if (nodeById.has(id)) pendingFootprints.add(id);
     }
     resumeFootprintWork();
-  });
+  };
+  state.onLayoutLoaded(applyLoadedLayout);
   syncPendingPins();
   state.onChange(() => {
     if (!active() || previewFrozen) return;
@@ -6984,8 +7022,11 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
     // A large unwired inventory need not create hundreds of Konva groups and
     // hit canvases before displaying anything. The projection retains the full
     // membership and its deterministic positions for subsequent frame drains.
-    // Restore and connected-pair framing still operate on their entire cut.
-    const batchInventory = !cached && !state.loading && !state.pending.size && !initialSessionCamera &&
+    // An unresolved storage read is not a restore: late layout reconciles
+    // mounted pins without moving cards and reserves saved poses for cards
+    // still in the queue. Already-known layout and connected framing retain
+    // their existing initial cut.
+    const batchInventory = !cached && !state.pending.size && !initialSessionCamera &&
       !graph?.connections.size && (graph?.nodes.size ?? 0) > 40;
     const place = cached ? placeAfterMount : placeFirst;
     const start = project.take(height, place, cached ? 8 : batchInventory ? 16 : Number.MAX_SAFE_INTEGER, cached ? 32 : Number.MAX_SAFE_INTEGER, !cached);
@@ -7004,6 +7045,9 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
     for (const card of first.cards) prepareCard(card);
     if (!installGraph([...first.cards], initialEdges, active)) return false;
     installed = true;
+    // History publication or visibility replay can also call schedule().
+    // Keep this cut bounded until the initial batch is actually presented.
+    deferInitialLiveDrain = batchInventory;
     if ((import.meta as ImportMeta & { env: { MODE: string } }).env.MODE === 'konva-preview-test') {
       const incident = new Set(initialEdges.flatMap(edge => [edge.from.nodeId, edge.to.nodeId]));
       performance.mark('topology:initial-membership', { detail: { cards: first.cards.length, wires: initialEdges.length,
@@ -7056,15 +7100,17 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
       project.observeFirstHistory(cache.observations, 8);
       return mount(drawn, true);
     },
-    catchUp(liveGraph, status) {
-      if (!active() || deferWhileFrozen(() => renderer.catchUp(liveGraph, status))) return;
+    catchUp(liveGraph, status, options) {
+      const replay = () => renderer.catchUp(liveGraph, status, options);
+      if (!active() || !options.isCurrent() || deferWhileFrozen(replay)) return;
       ++graphRevision;
-      if (replayAfterLayout(() => renderer.catchUp(liveGraph, status))) return;
+      if (replayAfterLayout(replay)) return;
       graph = liveGraph;
       priorityViewport = undefined;
       project.attach(liveGraph, takeEvidence(), Date.now());
       syncPendingPins();
       if (paintConfirmed) schedule();
+      options.applied();
     },
     addHistory(history) {
       if (!active() || deferWhileFrozen(() => renderer.addHistory(history))) return;
@@ -7107,13 +7153,15 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
         reconcileAfterPublication();
         return;
       }
-      if (!active() || deferWhileFrozen(() => renderer.patch(batch))) return;
+      const replay = () => renderer.patch(batch, options);
+      if (!active() || deferWhileFrozen(replay) || options?.isCurrent?.() === false) return;
       if (batch.localSnapshot || batch.discoveries.length || batch.results.length) ++graphRevision;
-      if (replayAfterLayout(() => renderer.patch(batch))) return;
+      if (replayAfterLayout(replay)) return;
       priorityViewport = undefined;
       project.patch(batch, Date.now());
       syncPendingPins();
       if (paintConfirmed) schedule();
+      options?.applied?.();
     }
   } satisfies RememberedPreviewRenderer;
   const revealAll = () => {
@@ -7209,13 +7257,18 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
     if (frozen && !hosted) state.flush(active);
     state.setFrozen(frozen);
     if (frozen) {
+      visibilityEpoch += 1;
       if (frame !== undefined) window.cancelAnimationFrame(frame);
       frame = undefined;
       if (dialog.open) dialog.close();
       confirmAction = undefined;
     } else {
+      const publish = savedMapPublication;
+      savedMapPublication = undefined;
+      if (active()) publish?.();
       if (state.conflicted && !readablePortsEnabled) invalidateCardMovement();
       refreshHistory();
+      reconcileAfterPublication();
       schedule();
       report();
     }
@@ -7296,14 +7349,13 @@ function createRememberedLocalRenderer(shell: TopologyStartupShell, state: Remem
   };
 }
 
-function mountSynthetic(active = () => true) {
+function mountGraph(nextNodes: FixtureNode[], nextEdges: FixtureEdge[], active = () => true) {
   if (pageDisposed || stage || startupShell || !active()) return false;
-  const fixture = createFixture(nodeCount);
-  if (readablePortsEnabled && fixture.nodes.some(node => node.footprint)) rememberedOccupancy = new RememberedOccupancy(footprintObstructionChanged);
-  return installGraph(fixture.nodes, fixture.edges, active);
+  if (readablePortsEnabled && nextNodes.some(node => node.footprint)) rememberedOccupancy = new RememberedOccupancy(footprintObstructionChanged);
+  return installGraph(nextNodes, nextEdges, active);
 }
 
-const api = { createLocalRenderer, createRememberedLocalRenderer, mountSynthetic, ownerInView, locateDiscoveryNode, replayAfterLayout, setNodeDestinations, bindDiagnostics, inspectFault,
+const api = { createLocalRenderer, createRememberedLocalRenderer, mountGraph, ownerInView, locateDiscoveryNode, replayAfterLayout, setNodeDestinations, bindDiagnostics, inspectFault,
   wireRoutingStatus, observeCardMovement, canReplayCardMovement, replayCardMovement, resizeCardPorts,
   suspend, resume, dispose };
 return api;
@@ -7315,7 +7367,7 @@ const getStandalone = () => standalone ??= createCanvasRenderer(document.documen
 
 export const createLocalRenderer: CanvasRenderer['createLocalRenderer'] = (...args) => getStandalone().createLocalRenderer(...args);
 export const createRememberedLocalRenderer: CanvasRenderer['createRememberedLocalRenderer'] = (...args) => getStandalone().createRememberedLocalRenderer(...args);
-export const mountSynthetic: CanvasRenderer['mountSynthetic'] = (...args) => getStandalone().mountSynthetic(...args);
+export const mountGraph: CanvasRenderer['mountGraph'] = (...args) => getStandalone().mountGraph(...args);
 export const wireRoutingStatus: CanvasRenderer['wireRoutingStatus'] = () => getStandalone().wireRoutingStatus();
 export const observeCardMovement: CanvasRenderer['observeCardMovement'] = (...args) => getStandalone().observeCardMovement(...args);
 export const canReplayCardMovement: CanvasRenderer['canReplayCardMovement'] = (...args) => getStandalone().canReplayCardMovement(...args);

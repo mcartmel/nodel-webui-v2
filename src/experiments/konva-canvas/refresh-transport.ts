@@ -45,7 +45,7 @@ type StatusKind = 'action' | 'event';
 type Endpoint = 'remote' | 'remoteActions' | 'remoteEvents';
 type Source = 'local' | 'remote';
 type DiscoveryConfirmation = { readonly confirmedDiscovery?: true };
-type ResultFields = Pick<RemoteEnrichmentResult<LocalGraph>, 'lookupState' | 'issues' | 'hostEvidence'> & DiscoveryConfirmation;
+type ResultFields = Pick<RemoteEnrichmentResult<LocalGraph>, 'lookupState' | 'issues' | 'hostEvidence' | 'discoveryAt'> & DiscoveryConfirmation;
 interface Address {
   readonly base: string;
   readonly source: Source;
@@ -151,7 +151,7 @@ export class RefreshTransport {
   readonly #rolling = new WeakSet<Evaluation>();
   readonly #lastTrial = new Map<string, number>();
   // A sighting belongs to the exact candidate revision, not to a staged body.
-  #freshExact = new WeakSet<Evaluation['set']>();
+  #freshExact = new WeakMap<Evaluation['set'], number>();
   readonly #sleeping = new Set<string>();
   readonly #running = new Map<string, { controller: AbortController; promise: Promise<Step>; subscribers: number }>();
   readonly #revisions = new WeakMap<Result, () => boolean>();
@@ -349,7 +349,7 @@ export class RefreshTransport {
     this.#running.clear();
     this.#pending.clear();
     this.#schemas.clear();
-    this.#freshExact = new WeakSet();
+    this.#freshExact = new WeakMap();
     this.#sleeping.clear();
     this.#localRequest = this.#httpRequest = 0;
     this.#seedAllowed = true;
@@ -527,11 +527,12 @@ export class RefreshTransport {
       try {
         const lookup = await this.#physical(signal, epoch, background, inner => session.lookup(owner, inner),
           { origin: this.#page.origin, ownerKey: key, current });
+        const discoveryAt = Date.now();
         active(signal, epoch, current);
         if (lookup.limited) this.#revokeSeed(context);
         job = session.begin(owner);
         if (job.set.routes.length) {
-          if (lookup.advertised && !lookup.limited) this.#freshExact.add(job.set);
+          if (lookup.advertised && !lookup.limited) this.#freshExact.set(job.set, discoveryAt);
           // Admit at the same point as bulk candidates, only when runnable.
           return 'continue';
         }
@@ -573,9 +574,10 @@ export class RefreshTransport {
       }
       return 'deferred';
     }
+    const discoveryAt = this.#freshExact.get(revision);
     const fields: ResultFields = {
       lookupState: job.set.routes.length ? 'found' : job.set.issues.length ? 'blocked' : job.set.status.state === 'incomplete' ? 'invalid' : 'no-route',
-      issues: job.set.issues, ...(this.#freshExact.has(revision) ? { confirmedDiscovery: true } : {})
+      issues: job.set.issues, ...(discoveryAt !== undefined ? { confirmedDiscovery: true, discoveryAt } : {})
     };
     let partial: NodelRemoteBindings | undefined;
     if (next) {
@@ -622,7 +624,9 @@ export class RefreshTransport {
     // The candidate limit keeps route authority revoked, but no bindings read
     // happened. Do not publish a failed owner observation for it.
     if (decision.state === 'incomplete' && decision.reason === 'address-limit') return 'incomplete';
-    const common = { owner, source: 'remote' as const, ...fields, attempts: job.attempts, hostEvidence: session.host(key) };
+    const common = { owner, source: 'remote' as const, ...fields, attempts: job.attempts, hostEvidence: session.host(key),
+      ...(job.observedAt !== undefined ? { observedAt: job.observedAt } : {}),
+      ...(job.readAt !== undefined ? { readAt: job.readAt } : {}) };
     const bindings = decision.state === 'selected' ? decision.bindings : decision.reason === 'partial' ? partial : undefined;
     if (bindings) return this.#project(key, bindings, background, epoch, current, filtered => {
       const prepared = prepareRemoteOwnerInspection(owner, filtered);
@@ -684,6 +688,7 @@ export class RefreshTransport {
     try {
       address = this.#address(owner, signal, epoch);
       const bindings = await this.#get(address, owner.key, 'remote', signal, epoch, background);
+      const observedAt = Date.now();
       const actions = isRecord(bindings.actions);
       const events = isRecord(bindings.events);
       preparation = true;
@@ -691,7 +696,7 @@ export class RefreshTransport {
       return this.#project(owner.key, bindings, background, epoch, current, filtered => {
         const result = prepareRemoteOwnerInspection(owner, filtered);
         const outcome = actions && events ? result.outcome : 'partial';
-        return { owner, source, ...fields, attempts: [], ...result, outcome };
+        return { owner, source, observedAt, ...fields, attempts: [], ...result, outcome };
       });
     } catch (error) {
       active(signal, epoch, address?.current);

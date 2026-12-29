@@ -30,7 +30,6 @@ import { faNetworkWired } from '@fortawesome/free-solid-svg-icons/faNetworkWired
 import { faTriangleExclamation } from '@fortawesome/free-solid-svg-icons/faTriangleExclamation';
 import { faLink } from '@fortawesome/free-solid-svg-icons/faLink';
 import { faXmark } from '@fortawesome/free-solid-svg-icons/faXmark';
-import './canvas-controls.css';
 
 export type CanvasIcon =
   | 'pan' | 'select' | 'undo' | 'refresh' | 'minus' | 'plus' | 'fit' | 'view' | 'arrange' | 'more'

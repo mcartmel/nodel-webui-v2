@@ -27,7 +27,7 @@ It has an additional Þ/þ row that is not in CIRCLE's revision or in Nodel.
 The project's MIT copyright and license notice is retained in
 CodeIgniter-MIT.txt in this directory. No PHP or C# functions are incorporated.
 
-Comparator code: src/features/topology/topology-simple-name.ts
+Comparator code: src/experiments/konva-canvas/local-simple-name.ts
 ---------------------------------------------------------------
 The comparator adapts Nodel.reduce and SimpleName.flatten into a single UTF-16
 pass. The Java compatibility reference is museumsvictoria/nodel, revision

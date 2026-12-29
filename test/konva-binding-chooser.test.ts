@@ -451,7 +451,7 @@ describe('Konva overflow binding chooser', () => {
   });
 
   it('keeps direct-style and visibility controls but removes legacy routing controls from the page', () => {
-    const page = readFileSync('topology-canvas.html', 'utf8');
+    const page = readFileSync('src/experiments/konva-canvas/topology-shell.html', 'utf8');
     expect(page).toContain('data-direct-style');
     expect(page).toContain('data-wire-visibility-choice');
     expect(page).not.toContain('data-connection-focus');

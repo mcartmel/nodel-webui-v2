@@ -5,6 +5,41 @@ interface CanvasToolbarBinding {
   dispose(): void;
 }
 
+function toolbarBounds(root: HTMLElement): DOMRect[] {
+  return [...root.querySelectorAll<HTMLElement>('.view-controls, [data-discovery-toggle]')]
+    .filter(element => element.getClientRects().length > 0)
+    .map(element => element.getBoundingClientRect());
+}
+
+/** Keep the disclosure scrollport on one side of the toolbar, never over its controls. */
+export function positionCanvasPopover(root: HTMLElement, trigger: HTMLElement, panel: HTMLElement): void {
+  const view = root.ownerDocument.defaultView;
+  if (panel.hidden || !view || !trigger.getClientRects().length) return;
+  const surface = root.closest('.experiment-shell') ?? root.querySelector('.experiment-shell') ?? root;
+  const host = surface.getBoundingClientRect();
+  const anchor = trigger.getBoundingClientRect();
+  const rows = toolbarBounds(root);
+  // Rectangles are in viewport coordinates, while a fixed element's CSS lengths
+  // are local to its effective CSS zoom (normally 1, including browser page zoom).
+  const zoom = panel.currentCSSZoom || 1;
+  const inset = 8 * zoom;
+  const gap = 6 * zoom;
+  const minX = Math.max(0, host.left) + inset;
+  const maxX = Math.min(root.ownerDocument.documentElement.clientWidth, host.right) - inset;
+  const minY = Math.max(0, host.top) + inset;
+  const maxY = Math.min(view.innerHeight, host.bottom) - inset;
+  const below = Math.max(minY, Math.max(anchor.bottom, ...rows.map(row => row.bottom)) + gap);
+  const above = Math.min(maxY, Math.min(anchor.top, ...rows.map(row => row.top)) - gap);
+  // Prefer below on a tie. When neither side fits the contents, the larger
+  // side becomes a scrollport; clamping a full-height panel would cover its toggle.
+  const placeBelow = maxY - below >= above - minY;
+  panel.style.maxWidth = `${Math.max(0, maxX - minX) / zoom}px`;
+  panel.style.maxHeight = `${Math.max(0, placeBelow ? maxY - below : above - minY) / zoom}px`;
+  const { width, height } = panel.getBoundingClientRect();
+  panel.style.left = `${Math.max(minX, Math.min(anchor.right - width, maxX - width)) / zoom}px`;
+  panel.style.top = `${(placeBelow ? below : above - height) / zoom}px`;
+}
+
 /** DOM ownership is local to a single canvas, including the responsive menu. */
 export function bindCanvasToolbar(root: HTMLElement): CanvasToolbarBinding {
   const lifetime = new AbortController();
@@ -129,17 +164,17 @@ export function bindCanvasToolbar(root: HTMLElement): CanvasToolbarBinding {
     if (zoom && compact && anchor && collapseZoom !== compact.contains(zoom)) {
       moveTool(zoom, () => collapseZoom ? compact.prepend(zoom) : anchor.before(zoom));
     }
-    if (more && menu && !menu.hidden) {
-      const bounds = more.getBoundingClientRect();
-      const view = root.ownerDocument.defaultView;
-      if (!view) return;
-      menu.style.maxHeight = `${Math.max(120, view.innerHeight - 16)}px`;
-      menu.style.top = `${Math.max(8, Math.min(bounds.bottom + 6, view.innerHeight - menu.offsetHeight - 8))}px`;
-      menu.style.left = `${Math.max(8, Math.min(bounds.right - menu.offsetWidth, view.innerWidth - menu.offsetWidth - 8))}px`;
-    }
+    const surface = root.matches('.experiment-shell') ? root : root.querySelector<HTMLElement>('.experiment-shell') ?? root;
+    const toolbarBottom = Math.max(0, ...toolbarBounds(root).map(row => row.bottom));
+    const inset = (toolbarBottom - surface.getBoundingClientRect().top) / (surface.currentCSSZoom || 1) + 8;
+    root.style.setProperty('--map-toolbar-bottom', `${Math.max(0, inset)}px`);
+    if (more && menu) positionCanvasPopover(root, more, menu);
   };
   const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(layout);
   resize?.observe(root);
+  root.querySelectorAll('.view-controls, [data-discovery-toggle]').forEach(element => resize?.observe(element));
+  root.ownerDocument.defaultView?.addEventListener('resize', layout, { signal });
+  root.ownerDocument.addEventListener('scroll', layout, { signal, passive: true });
   if (menu && more) {
     const doc = root.ownerDocument;
     let lastFocus = doc.activeElement;
@@ -177,7 +212,7 @@ export function bindCanvasToolbar(root: HTMLElement): CanvasToolbarBinding {
       if (rememberedDialog()?.open || rememberedDialogFocusActive) return;
       if (event.target instanceof Node && !menu.contains(event.target) && !more.contains(event.target)) close();
     };
-    root.addEventListener('pointerdown', outside, { signal, capture: true });
+    doc.addEventListener('pointerdown', outside, { signal, capture: true });
     root.addEventListener('focusin', event => {
       const target = event.target;
       if (target instanceof HTMLElement && menu.contains(target)) lastMenuFocus = target;
@@ -224,6 +259,13 @@ export function bindCanvasToolbar(root: HTMLElement): CanvasToolbarBinding {
     shortcutsDialog.close();
     blurCanvasFocus();
   };
+  const suspend = () => {
+    lastMenuFocus = rememberedDialogFocus = undefined;
+    rememberedDialogFocusActive = false;
+    close();
+    clearHints.hide();
+    dismissShortcuts();
+  };
   if (shortcuts && shortcutsDialog) {
     shortcuts.addEventListener('click', () => {
       if (shortcutsDialog.open) return;
@@ -244,13 +286,12 @@ export function bindCanvasToolbar(root: HTMLElement): CanvasToolbarBinding {
   }
   layout();
   return {
-    suspend: dismissShortcuts,
+    suspend,
     dispose() {
-      dismissShortcuts();
+      suspend();
       lifetime.abort();
       actionsObserver?.disconnect();
       resize?.disconnect();
-      close();
       clearHints();
     }
   };

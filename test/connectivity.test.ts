@@ -1,5 +1,6 @@
 import {
   fetchWithConnectivity,
+  observeConnectivity,
   reportConnectivityFailure,
   reportConnectivityResponse,
   subscribeConnectivity,
@@ -49,6 +50,59 @@ describe('connectivity coordinator', () => {
     vi.advanceTimersByTime(60_000);
 
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('does not own browser listeners or probes when only passive observers are present', () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const observer = vi.fn();
+    const disposeObserver = observeConnectivity(observer);
+    try {
+      setOnline(false);
+      window.dispatchEvent(new Event('offline'));
+      vi.advanceTimersByTime(60_000);
+      setOnline(true);
+      window.dispatchEvent(new Event('online'));
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(observer.mock.calls).toEqual([[{ offline: false, reason: '', retryAttempt: 0 }]]);
+    } finally {
+      disposeObserver();
+    }
+  });
+
+  it('notifies passive observers ahead of active owners and resets them when the last owner leaves', () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const notifications: string[] = [];
+    const observer = vi.fn((_state: NodelConnectivityState) => { notifications.push('passive'); });
+    const owner = vi.fn((_state: NodelConnectivityState) => { notifications.push('active'); });
+    const disposeObserver = observeConnectivity(observer);
+    try {
+      subscription = subscribeConnectivity(owner);
+      observer.mockClear();
+      owner.mockClear();
+      notifications.length = 0;
+      setOnline(false);
+      window.dispatchEvent(new Event('offline'));
+
+      expect(observer.mock.calls).toEqual(owner.mock.calls);
+      expect(observer).toHaveBeenLastCalledWith({ offline: true, reason: 'browser', retryAttempt: 1 });
+      expect(notifications).toEqual(['passive', 'active', 'passive', 'active']);
+
+      subscription.dispose();
+      subscription = null;
+      expect(observer).toHaveBeenLastCalledWith({ offline: false, reason: '', retryAttempt: 0 });
+      vi.advanceTimersByTime(60_000);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      disposeObserver();
+      observer.mockClear();
+      subscription = subscribeConnectivity(owner);
+      expect(observer).not.toHaveBeenCalled();
+    } finally {
+      disposeObserver();
+    }
   });
 
   it('enters browser-offline state immediately and requires a successful online probe', async () => {

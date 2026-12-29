@@ -45,7 +45,8 @@ try {
   async function mount(tool = 'pan', { blocked = false, tall = false } = {}) {
     await page.goto(`${origin}/topology-canvas.html?source=synthetic`);
     await page.evaluate(async ({ blocked, tall }) => {
-      const { fixtureNodes, fixtureEdges, NODE_WIDTH } = await import('/src/experiments/konva-canvas/fixture.ts');
+      const { fixtureNodes, fixtureEdges } = await import('/src/experiments/konva-canvas/demo.ts');
+      const { NODE_WIDTH } = await import('/src/experiments/konva-canvas/fixture.ts');
       const { CardFootprint, footprintHeight } = await import('/src/experiments/konva-canvas/card-footprint.ts');
       const make = (id, x, y, left, right, initial = 10) => {
         const ports = ['left', 'right'].flatMap((side, i) => Array.from({ length: i ? right : left }, (_, j) => ({
@@ -61,7 +62,7 @@ try {
         ...Array.from({ length: 6 }, (_, i) => make(`unused-${i}`, 1900, i * 250, 0, 0)));
       fixtureEdges.splice(0, Infinity, { id: 'tracked', from: { nodeId: 'reference', portId: `right-${tall ? 130 : 22}` }, to: { nodeId: 'peer', portId: 'left-0' } });
       document.querySelector('[data-topology-scrim]').hidden = true;
-      window.resizeTest = await import('/src/experiments/konva-canvas/main.ts');
+      window.resizeTest = await import('/src/experiments/konva-canvas/test-adapter.ts');
       if (!window.resizeTest.mountSynthetic()) throw Error('Unable to mount resize fixture');
     }, { blocked, tall });
     await ready();

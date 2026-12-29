@@ -32,6 +32,12 @@ export interface PreparedEnrichment<T> {
 type OwnerOutcome<T> = PreparedEnrichment<T> | { readonly outcome: 'unsuccessful'; readonly reason: RemoteEnrichmentFailure };
 export type RemoteEnrichmentResult<T> = {
   readonly owner: RemoteEnrichmentOwner;
+  /** Unix milliseconds when the latest owner attempt settled, before deferred publication. */
+  readonly observedAt?: number;
+  /** Receipt of the selected config when it predates the final attempt. */
+  readonly readAt?: number;
+  /** Receipt of a fresh exact lookup; does not itself grant presence or a route. */
+  readonly discoveryAt?: number;
   readonly lookupState: RemoteEnrichmentLookupState;
   readonly issues: readonly PolicyIssue[];
   readonly attempts: readonly AttemptFailure[];
@@ -41,6 +47,8 @@ export type RemoteEnrichmentResult<T> = {
 export interface RemoteDiscovery {
   readonly owner: RemoteEnrichmentOwner;
   readonly lookupState: RemoteEnrichmentLookupState;
+  /** Unix milliseconds at receipt, or null for a metadata-only update without a sighting. */
+  readonly observedAt?: number | null;
   /** A clean HTTP sighting even though the per-owner address cap prevents inspection. */
   readonly addressLimited?: true;
   readonly hostEvidence?: RemoteHostEvidence;
@@ -87,6 +95,8 @@ export interface RemoteEnrichmentBatch<T> {
   readonly paused: boolean;
   /** Inventory names from the serving origin, published once before owner outcomes. */
   readonly localSnapshot?: LocalSnapshot;
+  /** Unix milliseconds when the local inventory settled, not when its delta was published. */
+  readonly localSnapshotObservedAt?: number;
   /** Live, scan-owned navigation evidence by canonical owner key. Do not copy or persist. */
   readonly uiDestinations?: ReadonlyMap<string, string>;
   readonly preview?: {
@@ -153,6 +163,8 @@ interface Work {
   references?: Set<Work>;
   referenced: boolean;
   discovery?: RemoteLookup;
+  lastHttpSightingAt?: number;
+  observedAt?: number;
   lookupState: RemoteEnrichmentLookupState;
   lookupStarted: boolean;
   earlyLookupFailure?: RemoteEnrichmentFailure;
@@ -213,6 +225,8 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
     rows: 0, discardedRows: 0, advertised: 0, omittedAdmissions: 0
   };
   let incoming: RemoteInventory['advertisements'] = [];
+  // Admission can wait for resume and span multiple slices, but all rows share one receipt time.
+  let inventoryObservedAt = 0;
   let cursor = 0;
   let inventoryStarted = false;
   let localInventoryStarted = false;
@@ -220,7 +234,7 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
   // The scheduler can continue after an unavailable inventory, but a remote
   // link requires positive evidence that its key is not owned locally.
   let localOwnershipComplete = !concurrent && options.localSnapshot?.inventory?.state === 'complete';
-  let localInventoryDelta: LocalSnapshot | undefined;
+  let localInventoryDelta: { localSnapshot: LocalSnapshot; localSnapshotObservedAt: number } | undefined;
   let localDeadline = Infinity;
   let localPending = 0;
   let inventoryAccepted = false;
@@ -290,8 +304,8 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
   function finishLocal(snapshot?: LocalSnapshot) {
     localAccepted = true;
     localOwnershipComplete = snapshot?.inventory?.state === 'complete';
-    localInventoryDelta = snapshot;
     if (snapshot) {
+      localInventoryDelta = { localSnapshot: snapshot, localSnapshotObservedAt: Date.now() };
       inventory = { ...inventory, local: snapshot.inventory?.state === 'limited' ? 'limited' : 'known' };
       for (const local of snapshot.owners) locals.add(localIdentity(local));
       for (const local of snapshot.owners) {
@@ -335,11 +349,16 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
     ready.add(item);
   }
 
-  function applyDiscovery(item: Work) {
+  function applyDiscovery(item: Work, observedAt: number) {
     const evidence = item.discovery;
     if (!evidence?.advertised) return;
     const advertised = evidence.advertisedName ? ownerFromName(evidence.advertisedName, item.owner.key) : item.owner;
+    // Bulk rows can be admitted after a more recent exact response for this owner.
+    if (item.lookupState === 'found' || evidence.addressLimited) {
+      item.lastHttpSightingAt = Math.max(item.lastHttpSightingAt ?? observedAt, observedAt);
+    }
     discoveries.set(item.owner.key, { owner: validOwner(advertised) ? advertised : item.owner, lookupState: item.lookupState,
+      observedAt: item.lastHttpSightingAt ?? null,
       ...(evidence.addressLimited ? { addressLimited: true } : {}),
       ...(evidence.hostEvidence !== undefined ? { hostEvidence: evidence.hostEvidence } : {}) });
     publish();
@@ -356,16 +375,18 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
       return;
     }
     item.bulkAdvertised = true;
+    item.observedAt ??= inventoryObservedAt;
     const destination = addresses ? () => addresses.destinations.get(item.owner.key) : advertisement.limited ? null : advertisement.uiDestination;
     if (destination !== undefined) navigation.set(item.owner.key, 'inventory', destination);
     item.discovery = !addresses && concurrent && item.lookupStarted ? combineEvidence(advertisement, item.discovery) : advertisement;
     if (!item.terminal) item.lookupState = routeState(item.discovery.routes.length, item.discovery.issues, advertisement.limited || (!addresses && inventoryRowsLimited));
-    applyDiscovery(item);
+    applyDiscovery(item, inventoryObservedAt);
     enqueue(item);
   }
 
   function record(item: Work, outcome: OwnerOutcome<T>) {
     if (state === 'retired' || item.terminal) return;
+    const readAt = item.evaluation?.readAt;
     evaluating.delete(item);
     delete item.evaluation;
     if (item.revision && !addresses?.valid(item.owner, item.revision)) {
@@ -386,7 +407,9 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
       }
     }
     const hostEvidence = addresses && !item.local ? addresses.host(item.owner.key) : item.discovery?.hostEvidence;
-    const result: RemoteEnrichmentResult<T> = { owner: item.owner, source: item.local ? 'local' : 'remote', lookupState: item.lookupState,
+    const result: RemoteEnrichmentResult<T> = { owner: item.owner, observedAt: item.observedAt ?? Date.now(),
+      ...(outcome.outcome !== 'unsuccessful' && readAt !== undefined ? { readAt } : {}),
+      source: item.local ? 'local' : 'remote', lookupState: item.lookupState,
       issues: item.discovery?.issues ?? [], attempts: [...item.attempts],
       ...(hostEvidence !== undefined ? { hostEvidence } : {}), ...outcome };
     if (item.revision && outcome.outcome !== 'unsuccessful') addresses?.stamp(result, item.owner, item.revision);
@@ -448,7 +471,10 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
       const first = !item.discovery?.advertised;
       if (evidence.advertised || (!item.discovery && evidence.exactOmission)) item.discovery = evidence;
       item.lookupState = routeState(evidence.routes.length, evidence.issues, evidence.limited);
-      if (first && evidence.advertised) applyDiscovery(item);
+      // Startup and full refresh need a sighting even after a name-only bulk
+      // row. Require the exact reply's own usable route, not a retained one.
+      const sighting = concurrent && evidence.exactRoute && item.lookupState === 'found';
+      if (evidence.advertised && (first || sighting)) applyDiscovery(item, Date.now());
       enqueue(item);
       publish();
       return;
@@ -462,7 +488,7 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
       if (evidence.advertised) item.discovery = previous ? combineEvidence(previous, evidence) : evidence;
       const routes = item.discovery?.routes ?? [];
       item.lookupState = routeState(routes.length, item.discovery?.issues, evidence.limited);
-      if (evidence.advertised && (!previous || previous.hostEvidence !== item.discovery?.hostEvidence)) applyDiscovery(item);
+      if (evidence.advertised && (!previous || previous.hostEvidence !== item.discovery?.hostEvidence)) applyDiscovery(item, Date.now());
       // The exact request can start early, but the bulk response can still
       // supply fallback routes or quarantine the exact route before any GET.
       enqueue(item);
@@ -472,7 +498,7 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
       ...evidence, issues: [...new Set([...(previous?.issues ?? []), ...evidence.issues])].sort()
     };
     item.lookupState = routeState(evidence.routes.length, item.discovery?.issues, evidence.limited);
-    if (evidence.advertised && !previous) applyDiscovery(item);
+    if (evidence.advertised && !previous) applyDiscovery(item, Date.now());
     if (evidence.routes.length) enqueue(item);
     else settleWithoutRoute(item);
   }
@@ -502,6 +528,7 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
     inventoryAccepted = true;
     if (failure === 'timeout') addresses?.reset();
     if (result) {
+      inventoryObservedAt = Date.now();
       incoming = result.advertisements;
       const responseLimit = result.limited ?? (result.discardedRows ? 'malformed-rows' : undefined);
       inventoryRowsLimited = Boolean(responseLimit);
@@ -559,9 +586,16 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
       timer = undefined;
     }
 
+    function settleAttempt() {
+      handled = true;
+      // Optional schema reads, follow-up admission and frame delivery can all
+      // wait for resume. None of them is a fresher owner observation.
+      if (item && (kind === 'local-read' || kind === 'remote-read' || kind === 'lookup')) item.observedAt = Date.now();
+    }
+
     function expire() {
       if (handled || remaining !== undefined || !alive()) return;
-      handled = true;
+      settleAttempt();
       controller.abort();
       if (state !== 'retired' && !signal?.aborted) failure('timeout');
       schedule();
@@ -577,12 +611,12 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
         const value = await run(controller.signal);
         if (handled || !alive()) return;
         if (remaining === undefined && timing.now() >= expires) { expire(); return; }
-        handled = true;
+        settleAttempt();
         success(value);
       } catch (error) {
         if (handled || !alive()) return;
         if (remaining === undefined && timing.now() >= expires) { expire(); return; }
-        handled = true;
+        settleAttempt();
         failure(error instanceof EnrichmentResponseLimit && (kind === 'inventory' || kind === 'lookup') ? 'bytes' : enrichmentReadFailure(error));
       } finally {
         clearDeadline();
@@ -793,7 +827,7 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
         start('remote-read', release, signal => addresses.read(job, candidate, signal), bindings => {
           if (current()) {
             strikes.delete(candidate.origin);
-            addresses.record(job, candidate, { kind: 'read', bindings });
+            addresses.record(job, candidate, { kind: 'read', bindings }, item.observedAt);
             if (!job.comparison?.next()) {
               const decision = addresses.finish(job);
               item.attempts = job.attempts;
@@ -807,7 +841,7 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
         }, failure => {
           if (current()) {
             const kind = failure === 'bytes' ? 'invalid-data' : failure;
-            addresses.record(job, candidate, { kind });
+            addresses.record(job, candidate, { kind }, item.observedAt);
             if (kind !== 'invalid-data' && job.set.routes.length > 1 && strikes.size < 512) {
               const old = strikes.get(candidate.origin);
               const until = old && old.key !== item.owner.key ? timing.now() + 30_000 : 0;
@@ -999,7 +1033,8 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
       if (!item?.discovery?.advertised || item.local || addresses.selected(key) || results.has(key)) continue;
       const status = addresses.current(item.owner)?.status;
       if (status?.state === 'no-route' || status?.state === 'incomplete') continue;
-      discoveries.set(key, { owner: item.owner, lookupState: status?.state === 'blocked' ? 'blocked' : 'found', hostEvidence: null });
+      discoveries.set(key, { owner: item.owner, lookupState: status?.state === 'blocked' ? 'blocked' : 'found', hostEvidence: null,
+        observedAt: item.lastHttpSightingAt ?? null });
     }
     const settled = state === 'running' && isComplete();
     if (addresses) for (const [key, result] of results) {
@@ -1009,14 +1044,14 @@ export function startRemoteEnrichment<T>(options: RemoteEnrichmentOptions<T>) {
       counts.unsuccessful += 1;
       counts.unresolved += 1;
       results.set(key, { owner: result.owner, source: 'remote', lookupState: 'blocked', outcome: 'unsuccessful', reason: 'policy-blocked',
-        issues: addresses.current(result.owner)?.issues ?? [], attempts: [], hostEvidence: null });
+        observedAt: result.observedAt ?? Date.now(), issues: addresses.current(result.owner)?.issues ?? [], attempts: [], hostEvidence: null });
     }
     const batch: RemoteEnrichmentBatch<T> = {
       discoveries: [...discoveries.values()], results: [...results.values()], inventory: { ...inventory },
       ...(unadmittedAdvertisements.size ? { unadmittedAdvertisements: [...unadmittedAdvertisements.values()] } : {}),
       uiDestinations: navigation.view,
       ...(addresses ? { [addressSession]: addresses } : {}),
-      ...(localInventoryDelta ? { localSnapshot: localInventoryDelta } : {}),
+      ...localInventoryDelta,
       ...(concurrent ? { preview: { localSettled: localAccepted,
         localPrioritySettled: localAccepted && (!localPending || (priorityStarted.size === previewOwners &&
           [...priorityStarted].every((item) => !item.local || item.terminal))),

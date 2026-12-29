@@ -100,4 +100,10 @@ export const coreElements: NodelElementDefinition[] = [
     ],
     snippet: '<nodel-editor default-file="script.py"></nodel-editor>'
   },
+  {
+    name: 'nodel-topology',
+    description: 'Read-only local network topology map for the host UI.',
+    attributes: [],
+    snippet: '<nodel-topology></nodel-topology>'
+  },
 ];

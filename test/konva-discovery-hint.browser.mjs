@@ -20,8 +20,9 @@ try {
         if (url.pathname !== '/discovery-hint-fixture') return route.continue();
         return route.fulfill({ contentType: 'text/html', body: `<!doctype html>
           <html data-topology-navigation-started>
+          <meta charset="UTF-8">
           <link rel="stylesheet" href="/src/styles.css">
-          <link rel="stylesheet" href="/src/experiments/konva-canvas/style.css">
+          <link rel="stylesheet" href="/src/experiments/konva-canvas/topology-map.css">
           <main class="experiment-shell" data-topology-real-mode="true"><header class="experiment-header">
             <button type="button" data-discovery-toggle></button>
             <section class="nodel-panel" data-discovery-panel aria-label="Discovery details" hidden></section>

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { cardHeight, createFixture, fixtureEdges, fixtureNodes, validateFixture } from '../src/experiments/konva-canvas/fixture';
+import { cardHeight } from '../src/experiments/konva-canvas/fixture';
+import { createFixture, fixtureEdges, fixtureNodes, validateFixture } from '../src/experiments/konva-canvas/demo';
 import { buildLocalGraph } from '../src/experiments/konva-canvas/local-graph';
 import { projectLocalGraph } from '../src/experiments/konva-canvas/local-projection';
 

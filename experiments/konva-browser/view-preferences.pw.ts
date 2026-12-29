@@ -4,7 +4,8 @@ import type { Group } from 'konva/lib/Group.js';
 import type { Text as KonvaText } from 'konva/lib/shapes/Text.js';
 import type { KonvaWindow } from './scene-acceptance';
 import { directCurves } from '../../src/experiments/konva-canvas/direct-wires';
-import { curvePoint, fixtureEdges, fixtureNodes } from '../../src/experiments/konva-canvas/fixture';
+import { curvePoint } from '../../src/experiments/konva-canvas/fixture';
+import { fixtureEdges, fixtureNodes } from '../../src/experiments/konva-canvas/demo';
 
 declare const window: KonvaWindow;
 
@@ -34,6 +35,12 @@ test('adaptive wire compositing, selected-only hit ownership, zoom bands and dev
   const wireMode = (value: string) => page.locator(`[data-wire-visibility-choice][value="${value}"]`);
   const simplify = page.locator('[data-node-detail-choice]');
   const fade = page.locator('[data-wire-fade]');
+  // Fit can start at 1:1 (fully opaque). Sample the 50–75% zoom band instead.
+  const zoomOut = page.getByRole('button', { name: 'Zoom out' });
+  for (let i = 0; i < 4; i += 1) {
+    if (await page.evaluate(() => window.Konva!.stages[0]!.scaleX() <= .75)) break;
+    await zoomOut.click();
+  }
   await page.getByRole('button', { name: 'View', exact: true }).click();
   await expect(wireMode('all')).toBeVisible();
   await expect(wireMode('all')).toBeChecked();
@@ -43,6 +50,7 @@ test('adaptive wire compositing, selected-only hit ownership, zoom bands and dev
     const wires = stage.findOne<Layer>('.wires');
     const trace = stage.findOne<Layer>('.trace-ink');
     return {
+      scale: stage.scaleX(),
       layerOpacity: wires?.opacity(),
       compositedCanvasOpacity: getComputedStyle(wires!.getCanvas()._canvas).opacity,
       traceOpacity: trace?.opacity(),
@@ -53,6 +61,10 @@ test('adaptive wire compositing, selected-only hit ownership, zoom bands and dev
   expect(initial.wires).toBeGreaterThan(0);
   expect(initial.layerOpacity).toBeGreaterThan(0);
   expect(initial.layerOpacity).toBe(1);
+  expect(initial.scale).toBeGreaterThanOrEqual(.5);
+  expect(initial.scale).toBeLessThanOrEqual(.75);
+  const expectedOpacity = .65 + (initial.scale - .5) / (.75 - .5) * (.85 - .65);
+  expect(Number(initial.compositedCanvasOpacity)).toBeCloseTo(expectedOpacity, 5);
   expect(Number(initial.compositedCanvasOpacity)).toBeGreaterThan(0);
   expect(Number(initial.compositedCanvasOpacity)).toBeLessThan(1);
   expect(initial.traceOpacity).toBe(1);
@@ -317,39 +329,86 @@ test('adaptive label ink crosses text, bar and omission bands without changing t
   expect(restored.titleFontSize).toBe(19);
 });
 
-test('base wire ink survives tracing, zooming, and Escape without a base redraw', async ({ page }) => {
+test('foreground tracing preserves base wire ink through zoom; Escape restores neighborhood then all ink', async ({ page }) => {
   await page.goto('/topology-canvas.html?source=synthetic');
   const surface = page.locator('.canvas-stage');
-  await expect(page.getByRole('button', { name: 'Zoom in' })).toBeEnabled();
-  await surface.focus();
-  const base = () => page.evaluate(() => window.Konva!.stages[0]!.findOne<Layer>('.wires')!.getNativeCanvasElement().toDataURL());
-  await page.getByRole('button', { name: 'Zoom in' }).click();
-  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-  const zoomedBase = await base();
-  await page.getByRole('button', { name: 'Zoom out' }).click();
-  const wire = await projectorWirePoint(page);
-  await page.mouse.click(wire.x, wire.y);
-  await expect(page.locator('#topology-binding-heading')).toHaveText('Binding details');
-  await expect(page.locator('.canvas-binding-detail')).toContainText('Projector A');
-  await expect.poll(() => page.evaluate(({ x, y }) => {
+  const zoomIn = page.getByRole('button', { name: 'Zoom in' });
+  const panel = page.locator('#topology-binding-chooser');
+  type MeteredLayer = Layer & { wireHitDraws: number };
+  const sample = () => page.evaluate(async () => {
+    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    const stage = window.Konva!.stages[0]!;
+    const wires = stage.findOne<MeteredLayer>('.wires')!;
+    const canvas = wires.getNativeCanvasElement();
+    const trace = stage.findOne<Layer>('.trace-ink')!.getNativeCanvasElement();
+    const pixels = (layer: HTMLCanvasElement) => layer.getContext('2d')!.getImageData(0, 0, layer.width, layer.height).data;
+    const hasInk = (bytes: Uint8ClampedArray) => bytes.some((value, i) => i % 4 === 3 && value > 0);
+    const base = pixels(canvas);
+    return {
+      baseHash: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', base)), byte => byte.toString(16).padStart(2, '0')).join(''),
+      baseHasInk: hasInk(base), traceHasInk: hasInk(pixels(trace)), opacity: Number(getComputedStyle(canvas).opacity),
+      hitDraws: wires.wireHitDraws, scale: stage.scaleX()
+    };
+  });
+  const expectForegroundInkAt = (point: { x: number; y: number }) => expect.poll(() => page.evaluate(({ x, y }) => {
     const stage = window.Konva!.stages[0]!;
     const trace = stage.findOne<Layer>('.trace-ink')!;
     const cards = stage.findOne<Layer>('.cards')!;
-    if (trace.getZIndex() <= cards.getZIndex()) return false;
+    if (trace.getZIndex() <= cards.getZIndex() || trace.listening()) return false;
     const canvas = trace.getNativeCanvasElement();
     const rect = canvas.getBoundingClientRect();
     const px = Math.round((x - rect.left) * canvas.width / rect.width);
     const py = Math.round((y - rect.top) * canvas.height / rect.height);
     return canvas.getContext('2d')!.getImageData(px - 2, py - 2, 5, 5).data.some((value, i) => i % 4 === 3 && value > 0);
-  }, wire)).toBe(true);
-  await page.getByRole('button', { name: 'Zoom in' }).click();
-  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-  expect(await base()).toBe(zoomedBase);
-  await page.keyboard.press('Escape');
+  }, point)).toBe(true);
+
+  await expect(zoomIn).toBeEnabled();
+  await page.evaluate(() => {
+    const layer = window.Konva!.stages[0]!.findOne<MeteredLayer>('.wires')!;
+    const drawHit = layer.drawHit.bind(layer);
+    layer.wireHitDraws = 0;
+    layer.drawHit = (...args) => { layer.wireHitDraws += 1; return drawHit(...args); };
+  });
+  await zoomIn.click();
+  const zoomed = await sample();
+  expect(zoomed.baseHasInk).toBe(true);
+  expect(zoomed.traceHasInk).toBe(false);
+  await page.getByRole('button', { name: 'Zoom out' }).click();
+  const wire = await projectorWirePoint(page);
+  const before = await sample();
+  expect(before.baseHasInk).toBe(true);
+  expect(before.baseHash).not.toBe(zoomed.baseHash);
+
+  await page.mouse.click(wire.x, wire.y);
+  await expect(panel.locator('#topology-binding-heading')).toHaveText('Binding details');
+  await expect(panel.locator('.canvas-binding-detail')).toContainText('Projector A');
+  await expectForegroundInkAt(wire);
+  const traced = await sample();
+  expect(traced.baseHash).toBe(before.baseHash);
+  expect(traced.opacity).toBeCloseTo(before.opacity * .25, 5);
+  expect(traced.hitDraws).toBe(before.hitDraws);
+
+  await zoomIn.click();
+  await expectForegroundInkAt(await projectorWirePoint(page));
+  const tracedZoom = await sample();
+  expect(tracedZoom.scale).toBeGreaterThan(traced.scale);
+  expect(tracedZoom.scale).toBeCloseTo(zoomed.scale, 8);
+  expect(tracedZoom.baseHash).toBe(zoomed.baseHash);
+  expect(tracedZoom.hitDraws).toBeGreaterThan(traced.hitDraws);
+
+  // Dismissing the inspector removes the trace but leaves the inspected
+  // card's neighborhood focused. That repaints base ink, not hit geometry.
   await surface.press('Escape');
-  await expect.poll(() => page.evaluate(() => {
-    const canvas = window.Konva!.stages[0]!.findOne<Layer>('.trace-ink')!.getNativeCanvasElement();
-    return new Uint32Array(canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data.buffer).some(pixel => pixel !== 0);
-  })).toBe(false);
-  expect(await base()).toBe(zoomedBase);
+  await expect(panel).toBeHidden();
+  const neighborhood = await sample();
+  expect(neighborhood.traceHasInk).toBe(false);
+  expect(neighborhood.baseHasInk).toBe(true);
+  expect(neighborhood.baseHash).not.toBe(zoomed.baseHash);
+  expect(neighborhood.opacity).toBe(zoomed.opacity);
+  expect(neighborhood.hitDraws).toBe(tracedZoom.hitDraws);
+
+  // A second canvas Escape clears the neighborhood at the same zoom.
+  await surface.press('Escape');
+  const cleared = await sample();
+  expect(cleared).toEqual({ ...zoomed, hitDraws: tracedZoom.hitDraws });
 });

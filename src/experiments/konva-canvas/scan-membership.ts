@@ -224,7 +224,7 @@ export class ScanMembership {
     if (batch.localSnapshot) this.local(batch.localSnapshot);
     let omitted = 0;
     for (const discovery of batch.discoveries.slice(0, maxEnrichmentOwners)) {
-      const { owner, lookupState, hostEvidence, addressLimited } = discovery;
+      const { owner, lookupState, observedAt, hostEvidence, addressLimited } = discovery;
       if (!validOwner(owner)) continue;
       if (!this.#advertised.has(owner.key) && this.#advertised.size >= maxEnrichmentOwners) {
         this.#protectAdvertisement(owner.key);
@@ -233,6 +233,7 @@ export class ScanMembership {
       }
       if (this.#advertised.get(owner.key)?.owner.name !== owner.name) this.#dirty = true;
       this.#advertised.set(owner.key, { owner: ownerFromName(owner.name, owner.key), lookupState,
+        ...(observedAt === undefined ? {} : { observedAt }),
         ...(addressLimited ? { addressLimited } : {}),
         ...(hostEvidence === undefined ? {} : { hostEvidence }) });
       if (this.#unadmittedAdvertisements.delete(owner.key)) this.#unadmittedUnits -= owner.key.length;

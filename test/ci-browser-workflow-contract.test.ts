@@ -7,6 +7,7 @@ interface WorkflowStep {
   name?: string;
   if?: string;
   run?: string;
+  uses?: string;
   'timeout-minutes'?: number;
   with?: Record<string, string>;
 }
@@ -103,6 +104,17 @@ describe('CI browser matrix workflow contract', () => {
     expect(prerequisiteGate?.run).toContain('"$BROWSER_TESTS_RESULT" != success');
     expect(prerequisiteGate?.run).toContain('exit 1');
     expect(deployment.steps?.some(({ name }) => name === 'Download exact tested dist and inventory')).toBe(true);
+    const bundleGraph = deployment.steps?.find(({ name }) => name === 'Download tested bundle graph for deployment smoke');
+    expect(bundleGraph?.uses).toBe('actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333');
+    expect(bundleGraph?.with?.name).toBe('review-impact');
+    expect(bundleGraph?.with?.path).toBe('build');
+    expect(bundleGraph?.run).toBeUndefined();
+    const releaseGate = deployment.steps?.find(({ run }) => run?.includes('node scripts/verify-release-gate.mjs --icon-profile free'));
+    const deploymentSteps = deployment.steps;
+    if (!deploymentSteps || !bundleGraph || !releaseGate) {
+      throw new Error('Deployment bundle graph download or release gate step is missing');
+    }
+    expect(deploymentSteps.indexOf(bundleGraph)).toBeLessThan(deploymentSteps.indexOf(releaseGate));
     const smoke = deployment.steps?.find(({ name }) => name === 'Smoke deployed layouts');
     expect(smoke?.run).toContain('npm run test:deployment:smoke');
     expect(smoke?.if).toBeUndefined();

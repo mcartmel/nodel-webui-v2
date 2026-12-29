@@ -17,6 +17,8 @@ export interface Evaluation {
   readonly set: RemoteCandidateSet;
   readonly probed: Set<string>;
   readonly attempts: Attempt[];
+  observedAt?: number;
+  readAt?: number;
   comparison?: ReturnType<typeof createBindingAddressComparison>;
 }
 
@@ -51,6 +53,8 @@ export class AddressSession {
   readonly #cooldowns = new Map<string, number>();
   readonly #outages = new Set<string>();
   readonly #completed = new WeakSet<RemoteCandidateSet>();
+  // Match the selected response by identity without retaining discarded bodies.
+  readonly #readReceipts = new WeakMap<NodelRemoteBindings, number>();
   readonly #results = new WeakMap<object, { owner: Owner; set: RemoteCandidateSet }>();
   #conflictUnits = 0;
   #overflow = false;
@@ -276,10 +280,12 @@ export class AddressSession {
     return this.#reader.read(job.owner, job.set, route, signal);
   }
 
-  record(job: Evaluation, route: RemoteCandidate, outcome: BindingAddressOutcome) {
+  record(job: Evaluation, route: RemoteCandidate, outcome: BindingAddressOutcome, observedAt = Date.now()) {
     if (!this.valid(job.owner, job.set) || !job.comparison?.record(route, outcome)) throw cancelled();
+    job.observedAt = observedAt;
     const { owner } = job;
     if (outcome.kind === 'read') {
+      if (job.set.routes.length > 1) this.#readReceipts.set(outcome.bindings, observedAt);
       this.#hints.recordGetSuccess(route.origin);
       this.#cooldowns.delete(route.origin);
       this.#outages.delete(route.origin);
@@ -305,6 +311,8 @@ export class AddressSession {
       this.#selection.set(key, route);
       const destination = this.#reader.destination(owner, decision, () => this.#selection.get(key) === route);
       if (!destination) { this.#revoke(key); throw cancelled(); }
+      const readAt = this.#readReceipts.get(decision.bindings);
+      if (readAt !== undefined && readAt !== job.observedAt) job.readAt = readAt;
       this.#navigation.set(key, 'inventory', destination);
       this.#previous.set(key, route.url);
     } else if (!(decision.reason === 'partial' && set.routes.length === 1) &&

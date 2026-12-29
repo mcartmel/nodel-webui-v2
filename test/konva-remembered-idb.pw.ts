@@ -136,7 +136,7 @@ test.beforeAll(async () => {
     configFile: 'vite.konva.config.ts', cacheDir, mode: 'konva-preview-test', server: { middlewareMode: true, hmr: false },
     // Scan the real entry and its dynamic imports so Vite prebundles the
     // toolbar and inspector's CommonJS icon subpaths as well as Konva.
-    optimizeDeps: { entries: ['topology-canvas.html'] }, plugins: [{
+    optimizeDeps: { entries: ['topology-canvas.html', 'nodes.html'] }, plugins: [{
       name: 'remembered-storage-only',
       configureServer(server) {
         server.middlewares.use('/remembered-fixture', (_request, response) => {
@@ -561,6 +561,69 @@ test('closing the layout dialog publishes each deferred refresh patch only once'
     await closePortableLayoutControls(page);
     expect(Math.max(...await applications())).toBe(1);
   } finally { release(); }
+});
+
+for (const cached of [false, true]) test(`reconnect rejects a queued startup discovery ${cached ? 'cache handoff' : 'patch'} when a layout lease releases`, async ({ page }) => {
+  await page.route(url => url.origin !== origin, route => route.abort());
+  if (cached) await seedPreferencePair(page);
+  let inventory = 0;
+  let releaseInitial!: () => void, releaseReplacement!: () => void;
+  const initial = new Promise<void>(resolve => { releaseInitial = resolve; });
+  const replacement = new Promise<void>(resolve => { releaseReplacement = resolve; });
+  await page.route(/\/REST(?:\/|$)/u, async route => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/REST') return route.fulfill({ json: { nodes: cached ? {} : { Owner: {}, 'New Peer': {} } } });
+    if (pathname === '/REST/nodeURLs') {
+      if (++inventory === 1) {
+        await initial;
+        return route.fulfill({ json: [{ node: 'Obsolete', address: `${origin}/nodes/Obsolete/` }] });
+      }
+      await replacement;
+      return route.fulfill({ json: [{ node: 'Current', address: `${origin}/nodes/Current/` }] });
+    }
+    return route.fulfill({ json: { actions: pathname === '/nodes/Owner/REST/remote' ? { Original: { node: 'New Peer', action: 'Start' } } : {}, events: {} } });
+  });
+  await page.goto(`${origin}${TOPOLOGY}?source=local&health=off&previewMs=0`);
+  await awaitDirectWires(page, 1);
+  await expect.poll(() => inventory).toBe(1);
+  // Initial discovery sees the batch before the layout lease allows a scene
+  // patch. Audit that handoff rather than waiting on network/timer guesses.
+  await page.evaluate(async path => {
+    const { TopologyRefresh } = await import(path) as typeof Refresh;
+    const initial = TopologyRefresh.prototype.initial;
+    const accepted = window.layoutRefreshApplications = [] as number[];
+    TopologyRefresh.prototype.initial = function (batch) {
+      if (batch.discoveries.some(({ owner }) => owner.name === 'Obsolete')) accepted.push(1);
+      return initial.call(this, batch);
+    };
+  }, '/src/experiments/konva-canvas/topology-refresh.ts');
+  const dialog = await openPortableLayoutControls(page);
+  await dialog.getByLabel('Import layout file').setInputFiles(portableFile(70));
+  const transaction = await holdLayoutTransaction(page, true, false, 'sizes');
+  const names = async () => (await scene(page)).cards.map(card => card.text[0]);
+  try {
+    await dialog.getByRole('button', { name: 'Apply merge' }).click();
+    await expect.poll(transaction.finished).toBe('complete');
+    const toggle = page.locator('[data-discovery-toggle]');
+    const prior = await toggle.getAttribute('aria-label');
+    if (!cached) expect(prior).toMatch(/Discovery details: 2 nodes/u);
+    releaseInitial();
+    await expect.poll(() => page.evaluate(() => window.layoutRefreshApplications)).toContain(1);
+    expect(await names()).not.toContain('Obsolete');
+    expect(await toggle.getAttribute('aria-label')).toBe(prior);
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('offline'));
+      window.dispatchEvent(new Event('online'));
+    });
+    await expect.poll(() => inventory).toBe(2);
+    await transaction.release();
+    await expect.poll(() => cardFootprint(page, 'Owner')).toMatchObject({ x: 70, y: 150 });
+    expect(await toggle.getAttribute('aria-label')).toBe(prior);
+    expect(await names()).not.toContain('Obsolete');
+    releaseReplacement();
+    await expect.poll(names).toContain('Current');
+    expect(await names()).not.toContain('Obsolete');
+  } finally { releaseInitial(); releaseReplacement(); await transaction.release(); }
 });
 
 test('hosted layout dialog closes and discards an active read before a real remount', async ({ page }) => {
@@ -1009,6 +1072,118 @@ test('Clear device map dismisses its disconnected card inspector', async ({ page
   await page.locator('[data-remembered-confirmation]').getByRole('button', { name: 'Clear device map' }).click();
   await expect(page.locator('[data-fixture-summary]')).toContainText('0 last-known cards');
   await expect(inspector).toBeHidden();
+});
+
+async function savedPresence(page: Page, pathname: string, seed: string[] = []) {
+  return page.evaluate(async ({ pathname, seed }) => {
+    const module = '/src/experiments/konva-canvas/remembered-presence-store.ts';
+    const { openRememberedPresenceStore } = await import(module) as typeof PresenceStore;
+    const store = openRememberedPresenceStore(window, pathname);
+    if (seed.length) await store.checkpoint(new Map(seed.map(key => [key, { source: 'http', lastConfirmedAt: Date.now() }])), () => true);
+    return [...(await store.read()).keys()].sort();
+  }, { pathname, seed });
+}
+
+for (const outcome of ['without returning from Locals', 'after disposal', 'with presence removal failure']) test(
+  `hosted Clear device map ${outcome === 'with presence removal failure' ? 'reports partial cleanup' : 'clears durable presence'} ${outcome}`, async ({ page, context }) => {
+  const disposed = outcome === 'after disposal';
+  const fail = outcome === 'with presence removal failure';
+  const pathname = '/nodes.html';
+  await context.route(url => url.origin !== origin, route => route.abort());
+  const reader = await context.newPage();
+  await navigate(reader);
+  expect(await savedPresence(reader, pathname, ['simple:isolated'])).toEqual(['simple:isolated']);
+  expect(await savedPresence(reader, TOPOLOGY, ['simple:unrelated'])).toEqual(['simple:unrelated']);
+  await navigate(page);
+  await page.evaluate(async path => {
+    const store = window.rememberedFixture.store(path);
+    const { revision } = await store.read();
+    const key = 'simple:isolated';
+    await store.commit(revision!, { cards: new Map([[key, { key, name: 'Isolated', lastSeenAt: 1_700_000_000_000 }]]) });
+  }, pathname);
+  await page.route('**/REST', route => route.fulfill({ json: { nodes: {} } }));
+  await page.route('**/REST/nodeURLs', route => route.fulfill({ json: [] }));
+  await page.goto(`${origin}${pathname}#Topology`);
+  const host = page.locator('nodel-topology');
+  const summary = host.locator('[data-fixture-summary]');
+  const selection = host.locator('[data-selection-status]');
+  await expect(summary).toContainText('1 last-known cards');
+  await expect(host.locator('.canvas-stage canvas').first()).toBeVisible();
+  await host.locator('[data-canvas-tool="select"]').click();
+  const point = await physicalCardPoint(page, 'Isolated');
+  await page.mouse.click(point.x, point.y);
+  await expect(selection).toHaveText('1 node selected');
+  await openMoreTools(page);
+  await page.getByRole('button', { name: 'Clear device map' }).click();
+  if (fail) await page.evaluate(() => {
+    const begin = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (this: IDBDatabase, names, mode, options) {
+      if (this.name !== 'nodel.topology-canvas.presence.v1' || mode !== 'readwrite') return begin.call(this, names, mode, options);
+      document.body.dataset.presenceFailed = 'true';
+      throw new DOMException('Simulated presence failure', 'QuotaExceededError');
+    };
+  });
+  const transaction = await holdLayoutTransaction(page, true);
+  await host.locator('dialog[data-remembered-confirmation]').getByRole('button', { name: 'Clear device map' }).click();
+  await expect.poll(transaction.finished).toBe('complete');
+  expect(await reader.evaluate(async path => (await window.rememberedFixture.store(path).read()).observations?.cards.length ?? 0, pathname)).toBe(0);
+  // Change only the hash; do not implicitly close a popover by clicking outside it.
+  await page.evaluate(() => { location.hash = 'Locals'; });
+  await expect(host).toHaveAttribute('inert', '');
+  const toolbar = page.locator('nodel-toolbar [data-nav-page-id="Locals"]');
+  await toolbar.focus();
+  if (disposed) {
+    await host.evaluate(element => element.remove());
+    await expect(host).toHaveCount(0);
+  }
+  if (fail) expect(await page.locator('body').getAttribute('data-presence-failed')).toBeNull();
+  await transaction.release();
+  if (fail) await expect(page.locator('body')).toHaveAttribute('data-presence-failed', 'true');
+  await expect.poll(() => savedPresence(reader, pathname)).toEqual(fail ? ['simple:isolated'] : []);
+  expect(await savedPresence(reader, TOPOLOGY)).toEqual(['simple:unrelated']);
+  if (disposed) {
+    await page.reload();
+    expect(await savedPresence(reader, pathname)).toEqual([]);
+    return;
+  }
+  await expect(selection).toHaveText('1 node selected');
+  await expect(summary).toContainText('1 last-known cards');
+  const warning = host.getByText('Some saved presence history could not be cleared.', { exact: false });
+  await expect(warning).toHaveCount(0);
+  await expect(toolbar).toBeFocused();
+  await page.evaluate(() => { location.hash = 'Topology'; });
+  await expect(selection).toHaveText('0 nodes selected');
+  await expect(summary).toContainText('0 last-known cards');
+  await expect(host.getByText('Device map cleared.', { exact: false })).toBeVisible();
+  if (fail) await expect(warning).toBeVisible();
+  else await expect(warning).toHaveCount(0);
+  await expect(toolbar).toBeFocused();
+});
+
+test('hosted View and More close on hash navigation without restoring topology focus', async ({ page }) => {
+  await page.route('**/REST', route => route.fulfill({ json: { nodes: { Owner: {} } } }));
+  await page.route('**/REST/nodeURLs', route => route.fulfill({ json: [] }));
+  await page.route('**/nodes/Owner/REST/remote', route => route.fulfill({ json: {} }));
+  await page.goto(`${origin}/nodes.html#Topology`);
+  const host = page.locator('nodel-topology');
+  await expect(host.locator('.canvas-stage')).toBeVisible();
+  for (const selector of ['[data-view-preferences]', '[data-more-tools]']) {
+    const trigger = host.locator(selector);
+    await trigger.click();
+    await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    await host.evaluate(element => {
+      element.addEventListener('focusin', () => { element.setAttribute('data-restored-focus', ''); }, { once: true });
+      location.hash = 'Locals';
+    });
+    await expect(host).toHaveAttribute('inert', '');
+    await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    await expect(host).not.toHaveAttribute('data-restored-focus', '');
+    await page.evaluate(() => { location.hash = 'Topology'; });
+    await expect(host).not.toHaveAttribute('inert', '');
+    await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    await expect(host).not.toHaveAttribute('data-restored-focus', '');
+    await host.evaluate(element => { element.dispatchEvent(new FocusEvent('focusin')); element.removeAttribute('data-restored-focus'); });
+  }
 });
 
 test('Clear device map keeps mounted live promotions beyond the eight-card cut', async ({ page }) => {
@@ -1639,6 +1814,56 @@ test('live-first does not wait for IndexedDB or rewind mounted cards on late his
     await expect.poll(read).toEqual({ owner: { x: 30, y: 78, pinned: true }, peer: { x: 760, y: 78, pinned: true },
       camera: { cx: 490, cy: 280, scale: 0.85 }, assigned: true });
   } finally { await reader.close(); }
+});
+
+test('large unwired live-first batches the mount and honors late layout for unmounted cards', async ({ page }) => {
+  await page.route('**/*', async route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== origin) return route.abort();
+    if (url.pathname === '/REST') {
+      const names = Array.from({ length: 450 }, (_, i) => `Owner${String(i + 1).padStart(3, '0')}`);
+      return route.fulfill({ json: { nodes: Object.fromEntries(names.map(name => [name, { name }])) } });
+    }
+    if (/^\/REST\/nodeURLs(?:ForNode)?$/.test(url.pathname)) return route.fulfill({ json: [] });
+    if (/^\/nodes\/Owner\d{3}\/REST\/remote$/.test(url.pathname)) return route.fulfill({ json: { actions: {}, events: {} } });
+    if (/\/REST(?:\/|$)/.test(url.pathname)) return route.fulfill({ json: {} });
+    return route.continue();
+  });
+  await navigate(page);
+  const late = { x: 4000, y: 5000, pinned: true };
+  const early = { x: 3500, y: 5000, pinned: true };
+  const savedCamera = { cx: 3900, cy: 4800, scale: 1 };
+  expect(await page.evaluate(async ({ path, early, late, savedCamera }) => {
+    const store = window.rememberedFixture.store(path);
+    const { revision } = await store.read();
+    return (await store.commit(revision!, {
+      positions: new Map([['simple:owner001', early], ['simple:owner450', late]]), camera: savedCamera
+    })).status;
+  }, { path: TOPOLOGY, early, late, savedCamera })).toBe('committed');
+  const release = await holdInitialIndexedDb(page, false, true);
+  try {
+    await page.goto(`${origin}${TOPOLOGY}?source=local&rememberedMap=on&previewMs=0&refresh=off`);
+    await expect(page.locator('[data-topology-scrim]')).toBeHidden();
+    const waiting = page.getByText('Layout edits will be saved after the saved layout is checked.');
+    await expect(waiting).toBeVisible();
+    expect(await page.evaluate(() => {
+      const first = performance.getEntriesByName('topology:initial-membership')[0] as PerformanceMark | undefined;
+      return first?.detail as unknown;
+    })).toMatchObject({ cards: 16, wires: 0, unconnected: expect.arrayContaining(['Owner001']) });
+    const before = await scene(page);
+    const first = before.cards.find(card => card.text[0] === 'Owner001');
+    expect(first).toBeDefined();
+    expect(first?.x).not.toBe(early.x);
+    expect(before.cards.some(card => card.text[0] === 'Owner450')).toBe(false);
+    await release();
+    await expect(waiting).toBeHidden();
+    await expect.poll(async () => (await scene(page)).cards.find(card => card.text[0] === 'Owner450')).toMatchObject({ x: late.x, y: late.y });
+    const after = await scene(page);
+    expect(after.cards.find(card => card.id === first!.id)).toMatchObject({ x: first!.x, y: first!.y });
+    expect(after.camera).toEqual(before.camera);
+    expect(after.wires).toHaveLength(0);
+    await expect.poll(async () => (await scene(page)).cards.length).toBe(450);
+  } finally { await release(); }
 });
 
 test('live-first accepts drag, pan and zoom while the durable baseline is delayed', async ({ page, context }) => {
@@ -3056,6 +3281,35 @@ test('removing a saved card with refresh off clears its durable presence history
   await expect.poll(async () => (await scene(page)).cards.map(card => card.text).join('\n')).toContain('New Peer');
   expect((await scene(page)).cards.some(card => card.text.includes('Old Peer'))).toBe(false);
   expect(await presenceKeys()).toEqual([NEW]);
+});
+
+test('committed Forget clears only the reviewed presence when the view is disposed before acknowledgement', async ({ page, context }) => {
+  await context.route(url => url.origin !== origin, route => route.abort());
+  const reader = await context.newPage();
+  await navigate(reader);
+  expect(await savedPresence(reader, TOPOLOGY, [OLD, NEW])).toEqual([NEW, OLD].sort());
+  expect(await savedPresence(reader, '/nodes.html', [OLD])).toEqual([OLD]);
+  await seedTopology(page);
+  (await wireFixture(page, { empty: true })).unlock();
+  await page.goto(`${origin}${TOPOLOGY}?source=local&health=off`);
+  await expect.poll(async () => (await scene(page)).cards.find(card => card.text.includes('Old Peer'))?.bins)
+    .toEqual(['Remove Old Peer from saved map']);
+  await page.getByRole('button', { name: 'Select tool' }).click();
+  const point = await physicalCardPoint(page, 'Old Peer');
+  await page.mouse.click(point.x, point.y);
+  await page.locator('[data-remove-saved-selection]').click();
+  const transaction = await holdLayoutTransaction(page, true);
+  try {
+    await page.locator('[data-remembered-confirmation]').getByRole('button', { name: 'Remove from saved map', exact: true }).click();
+    await expect.poll(transaction.finished).toBe('complete');
+    await page.evaluate(() => { window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false })); });
+    await expect(page.locator('.canvas-stage')).toHaveCount(0);
+  } finally { await transaction.release(); }
+
+  await expect.poll(() => savedPresence(reader, TOPOLOGY)).toEqual([NEW]);
+  expect(await savedPresence(reader, '/nodes.html')).toEqual([OLD]);
+  expect(await reader.evaluate(async ({ path, key }) => (await window.rememberedFixture.store(path).read()).layout?.cards.has(key),
+    { path: TOPOLOGY, key: OLD })).toBe(false);
 });
 
 for (const mode of ['on', 'off']) test(`a binding save during removal confirmation requires fresh review (refresh ${mode})`, async ({ page }) => {

@@ -1,5 +1,9 @@
 import { createPreviewSession, type TopologySource } from './preview-session';
 import { createTopologyStartupShell, previewWaitMs } from './startup-shell';
+import { createFixture, FIXTURE_NODE_COUNTS, type FixtureNodeCount } from './demo';
+import type * as rendererModule from './main';
+
+type Canvas = ReturnType<typeof rendererModule.createCanvasRenderer>;
 
 /** Standalone is fail-safe: never guess that the page is on a configured Nodel runtime. */
 function standaloneSource(url: URL): TopologySource {
@@ -10,6 +14,9 @@ const root = document.querySelector<HTMLElement>('main.experiment-shell');
 if (root) {
   const url = new URL(window.location.href);
   const localMode = standaloneSource(url) === 'local';
+  const requestedNodeCount = Number(url.searchParams.get('nodes'));
+  const nodeCount: FixtureNodeCount = FIXTURE_NODE_COUNTS.includes(requestedNodeCount as FixtureNodeCount) ? requestedNodeCount as FixtureNodeCount : 9;
+  const fixture = localMode ? undefined : createFixture(nodeCount);
   const env = (import.meta as ImportMeta & { env: { MODE: string; VITE_KONVA_PREVIEW_MS?: string } }).env;
   const lifetime = new AbortController();
   const listeners = { signal: lifetime.signal };
@@ -26,7 +33,9 @@ if (root) {
     Number(html.dataset.topologyNavigationStarted) || window.performance.timeOrigin,
     previewWaitMs(env.MODE, env.VITE_KONVA_PREVIEW_MS), { localMode, standalone: true, suspended: !visible() });
   window.topologyStartupShell = shell;
-  const session = createPreviewSession(root, shell, { url, hosted: false, visible });
+  const session = createPreviewSession(root, shell, { url, hosted: false, visible,
+    ...(fixture ? { synthetic: (canvas: Canvas, current: () => boolean) =>
+      canvas.mountGraph(fixture.nodes, fixture.edges, current) } : {}) });
 
   let running = false; // The session starts paused, even if the shell is visible.
   const sync = () => {

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import '../src/experiments/konva-canvas/topology-map.css';
 import type Konva from 'konva';
 import { cardHeight, NODE_WIDTH, type FixtureNode } from '../src/experiments/konva-canvas/fixture';
 import { buildLocalGraph, prepareRemoteOwnerInspection } from '../src/experiments/konva-canvas/local-graph';

@@ -87,8 +87,11 @@ export function mountMapKey(root: HTMLElement, panel: HTMLElement, refresh: () =
     const item = items[next]!;
     const bounds = panel.getBoundingClientRect();
     const row = item.getBoundingClientRect();
-    if (row.top < bounds.top + panel.clientTop) panel.scrollTop += row.top - bounds.top - panel.clientTop;
-    else if (row.bottom > bounds.top + panel.clientTop + panel.clientHeight) panel.scrollTop += row.bottom - bounds.top - panel.clientTop - panel.clientHeight;
+    const zoom = panel.currentCSSZoom || 1;
+    const top = bounds.top + (panel.clientTop + 3) * zoom;
+    const bottom = bounds.top + (panel.clientTop + panel.clientHeight - 3) * zoom;
+    if (row.top < top) panel.scrollTop += (row.top - top) / zoom;
+    else if (row.bottom > bottom) panel.scrollTop += (row.bottom - bottom) / zoom;
     item.focus({ preventScroll: true });
   };
   const onPointer = (event: Event) => {
@@ -119,7 +122,8 @@ export function mountMapKey(root: HTMLElement, panel: HTMLElement, refresh: () =
     trigger.classList.toggle('is-obstructed', !!obstruction);
     if (open) {
       const keyRect = panel.getBoundingClientRect();
-      const cramped = keyRect.width > 0 && keyRect.height < Math.min(180, win.innerHeight);
+      // A short scrollport is usable as long as it can show a complete key row.
+      const cramped = panel.clientHeight < (rows()[0]?.offsetHeight ?? 1);
       if (obstruction || cramped || visible.some(({ rect }) => keyRect.width > 0 && intersects(keyRect, rect))) {
         close(!obstruction && panel.contains(focus));
       }

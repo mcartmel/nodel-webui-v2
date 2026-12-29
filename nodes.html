@@ -29,7 +29,7 @@
   </head>
   <body>
     <nodel-app offline-mode="overlay">
-      <nodel-toolbar show-host-icon icon-src="./v2/img/logo.png">
+      <nodel-toolbar class="topology-nav-toolbar" show-host-icon icon-src="./v2/img/logo.png">
         <nodel-theme-toggle></nodel-theme-toggle>
       </nodel-toolbar>
 
@@ -54,6 +54,10 @@
             <nodel-node-list scope="network" query-param="filter"></nodel-node-list>
           </nodel-column>
         </nodel-row>
+      </nodel-page>
+
+      <nodel-page title="Topology" min-height="viewport" bleed>
+        <nodel-topology></nodel-topology>
       </nodel-page>
 
       <nodel-page title="Diagnostics">
