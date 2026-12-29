@@ -139,8 +139,20 @@
   }
 
   @media (max-width: 639px) {
-    .topology-nav-toolbar .nodel-toolbar-nav-list { @apply flex-wrap gap-0.5 overflow-visible pb-0; }
-    .topology-nav-toolbar .nodel-toolbar-nav-list > .nodel-button { @apply min-h-11 px-2 text-[0.8125rem]; }
+    .topology-nav-toolbar .nodel-toolbar-nav-list {
+      @apply flex-wrap gap-0.5;
+    }
+
+    .topology-nav-toolbar .nodel-toolbar-nav-list > .nodel-button {
+      @apply px-2 text-[0.8125rem];
+    }
+
+    .topology-nav-toolbar .nodel-toolbar-nav-list > .nodel-button:focus-visible {
+      /* Keep the ring inside the scrollport and distinct from the selected fill. */
+      outline: 3px solid currentColor !important;
+      outline-offset: -3px !important;
+      box-shadow: none;
+    }
   }
 
   .nodel-toolbar-actions {

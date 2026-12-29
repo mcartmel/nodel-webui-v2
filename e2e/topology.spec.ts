@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import type Konva from 'konva';
+import { PNG } from 'pngjs';
 
 test.use({ serviceWorkers: 'block' });
 
@@ -145,6 +146,60 @@ async function waitForSettledEmptyMap(topology: ReturnType<Page['locator']>) {
 }
 
 test.describe('built host topology activation', () => {
+  test('keeps mobile page-tab keyboard focus inside the scroll container', async ({ page }) => {
+    await installLoopbackMocks(page);
+    for (const width of [390, 300]) {
+      await page.setViewportSize({ width, height: 844 });
+      // Use a fresh document for each width so focus starts outside the toolbar.
+      await page.goto(`/nodes.html?focus-check=${width}#Locals`, { waitUntil: 'domcontentloaded' });
+      const tabs = page.getByRole('navigation', { name: 'Page navigation' }).locator('[data-nav-page-id]');
+      await expect(tabs).toHaveText(['Locals', 'Network', 'Topology', 'Diagnostics']);
+      const rows = new Set<number>();
+
+      // Reach the first tab via the keyboard, allowing for the host icon link.
+      for (let step = 0; step < 3 && !await tabs.first().evaluate(tab => tab === document.activeElement); step++) {
+        await page.keyboard.press('Tab');
+      }
+      for (const [index, tab] of (await tabs.all()).entries()) {
+        if (index > 0) await page.keyboard.press('Tab');
+        await expect(tab).toBeFocused();
+        const focus = await tab.evaluate(element => {
+          const { outlineStyle, outlineWidth, outlineOffset } = getComputedStyle(element);
+          const bounds = element.getBoundingClientRect();
+          const clip = element.parentElement!.getBoundingClientRect();
+          const extent = Number.parseFloat(outlineWidth) + Number.parseFloat(outlineOffset);
+          return {
+            visible: element.matches(':focus-visible'),
+            outlineStyle,
+            outlineWidth: Number.parseFloat(outlineWidth),
+            row: bounds.top,
+            contained: bounds.left - extent >= clip.left && bounds.top - extent >= clip.top &&
+              bounds.right + extent <= clip.right && bounds.bottom + extent <= clip.bottom
+          };
+        });
+        expect(focus.visible).toBe(true);
+        const focusLabel = `${await tab.textContent()} focus outline at ${width}px`;
+        expect(focus.contained, focusLabel).toBe(true);
+        expect(focus.outlineStyle).toBe('solid');
+        expect(focus.outlineWidth).toBeGreaterThanOrEqual(2);
+        const { data, width: imageWidth, height } = PNG.sync.read(await tab.screenshot({ scale: 'css' }));
+        const luminanceAt = (x: number, y: number) => {
+          const i = (y * imageWidth + x) * 4;
+          const linear = (color: number) => color <= 0.04045 ? color / 12.92 : ((color + 0.055) / 1.055) ** 2.4;
+          return 0.2126 * linear(data[i]! / 255) + 0.7152 * linear(data[i + 1]! / 255) + 0.0722 * linear(data[i + 2]! / 255);
+        };
+        // Sample the painted top and left edges, including the formerly clipped sides.
+        const midX = Math.floor(imageWidth / 2);
+        const midY = Math.floor(height / 2);
+        for (const [edge, fill] of [[luminanceAt(midX, 2), luminanceAt(midX, 7)], [luminanceAt(2, midY), luminanceAt(6, midY)]] as const) {
+          expect((Math.max(edge, fill) + 0.05) / (Math.min(edge, fill) + 0.05), focusLabel).toBeGreaterThanOrEqual(3);
+        }
+        rows.add(focus.row);
+      }
+      expect(rows.size).toBe(width === 390 ? 1 : 2);
+    }
+  });
+
   test('defers inactive work, gates CSS and JS, and resumes an interrupted scan', async ({ page }) => {
     const until = await controlScanClock(page);
     const mock = await installLoopbackMocks(page, {

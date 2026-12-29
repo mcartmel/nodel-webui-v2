@@ -577,6 +577,8 @@
 
   .nodel-connectivity-banner {
     @apply flex w-[min(42rem,100%)] items-start gap-3 shadow-nodel-popover;
+    /* Unlike inline warnings, this alert is drawn over live controls. */
+    background-color: color-mix(in srgb, rgb(var(--nodel-warning)) 10%, rgb(var(--nodel-surface-raised)));
   }
 
   .nodel-connectivity-icon {
