@@ -285,11 +285,14 @@ describe('Stage 11 deployment tools', () => {
     try {
       await fixture.run(process.execPath, ['scripts/generate-icon-assets.mjs']);
       await fixture.run(process.execPath, ['node_modules/vite/bin/vite.js', 'build', '--mode', 'public'], { timeoutMs: 20_000 });
+      await fixture.run(process.execPath, ['scripts/verify-release-gate.mjs', '--icon-profile', 'free'], { timeoutMs: 20_000 });
       const manifestData = await loadDeploymentManifest(join(fixture.root, 'deployment-manifest.json'));
       const viteDist = join(fixture.root, 'dist');
       const inventory = await createDeploymentInventory(viteDist, manifestData.manifest);
       expect(inventory.files.some((file: string) => file.startsWith('v2/chunks/main-'))).toBe(true);
       expect(await lstat(join(fixture.root, 'build/bundle-graph.json'))).toBeTruthy();
+      expect(await lstat(join(viteDist, 'v2/licenses/topology-simple-name-NOTICE.txt'))).toBeTruthy();
+      expect(await lstat(join(viteDist, 'v2/licenses/Konva-MIT.txt'))).toBeTruthy();
     } finally {
       await fixture.dispose();
     }

@@ -33,7 +33,7 @@ const expected = {
   'codemirror-language-shell': [2571, 2700, 1214, 1275],
   'components-html': [175483, 184258, 20145, 21153],
   'free-icon-artifact': [8615311, 9046077, 1950455, 2047978],
-  'dist-v2-inventory': [11348518, 11580000, 2738723, 2795000]
+  'dist-v2-inventory': [12498229, 12749000, 3114222, 3177000]
 } as const;
 
 describe('Stage 5 performance budget governance', () => {
@@ -44,14 +44,14 @@ describe('Stage 5 performance budget governance', () => {
     expect(policy.codeMirrorBaseModuleId).toBe('src/editor/codemirror-editor.ts');
     expect(policy.languageRoles).toEqual(roles);
     expect(policy.languageEntries.map((entry) => [entry.role, entry.moduleId])).toEqual(languageEntries);
-    expect(policy.releaseNotesMarker).toBe('APPROVED_CATALOGUE_COPY_CSS_2026-11-17');
+    expect(policy.releaseNotesMarker).toBe('APPROVED_TOPOLOGY_MAIN_UI_2026-12-29');
     expect(policy.releaseNotesMarker.length).toBeGreaterThan(10);
     expect(policy.rationale.length).toBeGreaterThanOrEqual(20);
     expect(policy.rationale.length).toBeLessThanOrEqual(500);
     expect(Object.keys(policy.budgets).sort()).toEqual(Object.keys(expected).sort());
     expect(notes).toContain(policy.releaseNotesMarker);
     expect(notes).toContain(policy.rationale);
-    expect(policy.rationale).toBe("Local preview after restoring reduced-motion selector specificity measured stable-css at 187828 raw / 24046 gzip bytes, down from CI's pre-optimization 188020 / 24068 and above prior maxima 187730 / 23903. These measured values become the only updated baselines: existing 5% raw / 2% gzip headroom sets maxima 197220 / 24527. All other metrics and budgets remain unchanged; the separate parser-dependency approval remains intact.");
+    expect(policy.rationale).toBe('The approved read-only Topology tab adds lazily activated map assets and licences. Fresh public baseline d95b6bf measured dist-v2-inventory at 11401227 raw / 2757642 gzip bytes; the new integration measured 12498229 / 3114222. Update only dist-v2-inventory to the measured new baseline with approximately 2% rounded headroom (maxima 12749000 raw / 3177000 gzip); preserve every other metric and budget.');
     expect(notes).toContain('APPROVED_MDI_OFFLINE_ASSETS_2026-11-16');
     expect(notes).toContain('only free-icon-artifact');
     expect(notes).toContain('dist-v2-inventory');
@@ -64,8 +64,8 @@ describe('Stage 5 performance budget governance', () => {
       if (!budget) throw new Error(`Missing budget ${name}`);
       expect([budget.rawBaseline, budget.rawMax, budget.gzipBaseline, budget.gzipMax]).toEqual(values);
       if (name === 'dist-v2-inventory') {
-        expect(budget.rawMax).toBe(Math.ceil(budget.rawBaseline * 1.02 / 10000) * 10000);
-        expect(budget.gzipMax).toBe(Math.ceil(budget.gzipBaseline * 1.02 / 5000) * 5000);
+        expect(budget.rawMax).toBe(Math.ceil(budget.rawBaseline * 1.02 / 1000) * 1000);
+        expect(budget.gzipMax).toBe(Math.ceil(budget.gzipBaseline * 1.02 / 1000) * 1000);
       } else if (name === 'stable-css') {
         expect(budget.rawMax).toBe(Math.ceil(budget.rawBaseline * 1.05));
         expect(budget.gzipMax).toBe(Math.ceil(budget.gzipBaseline * 1.02));

@@ -13,7 +13,8 @@ const componentLoaders = {
   'nodel-params': () => import('./components/nodel-params'),
   'nodel-bindings': () => import('./components/nodel-bindings'),
   'nodel-editor': () => import('./components/nodel-editor'),
-  'nodel-link': () => import('./components/nodel-link')
+  'nodel-link': () => import('./components/nodel-link'),
+  'nodel-topology': () => import('./components/nodel-topology')
 } as const;
 
 export const NODEL_COMPONENT_LOAD_ERROR = 'nodel-component-load-error';
@@ -54,15 +55,11 @@ function boundText(value: string, fallback: string, limit = maxTextLength) {
   return text.length <= limit ? text : `${text.slice(0, limit - 3)}...`;
 }
 
-function errorText(error: unknown) {
-  if (error instanceof Error) return boundText(error.message, 'unknown component load error');
-  if (typeof error === 'string') return boundText(error, 'unknown component load error');
-  return 'unknown component load error';
-}
-
 function errorForTag(tagName: string, error?: unknown) {
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  const cause = boundText(message, 'unknown component load error');
   return new Error(boundText(
-    `Failed to load Nodel component "${tagName}": ${errorText(error)}`,
+    `Failed to load Nodel component "${tagName}": ${cause}`,
     'Component load failed.'
   ));
 }
@@ -87,36 +84,29 @@ export function createNodelComponentLoader(options: NodelComponentLoaderOptions 
     status: LoadState;
     attemptGeneration: number;
     promise?: Promise<void>;
-    instances: Set<HTMLElement>;
-    fallbacks: Map<HTMLElement, HTMLElement>;
+    // Every unresolved instance is tracked, with a fallback only after a failure.
+    instances: Map<HTMLElement, HTMLElement | undefined>;
   }>();
   let observer: MutationObserver | null = null;
   let disposed = false;
-  const disposedError = () => new Error('Nodel component loader is disposed.');
 
   const getState = (tagName: string) => {
     let state = states.get(tagName);
     if (!state) {
-      state = { status: 'idle', attemptGeneration: 0, instances: new Set(), fallbacks: new Map() };
+      state = { status: 'idle', attemptGeneration: 0, instances: new Map() };
       states.set(tagName, state);
     }
     return state;
   };
 
-  const removeFallback = (state: ReturnType<typeof getState>, element: HTMLElement) => {
-    const fallback = state.fallbacks.get(element);
-    fallback?.remove();
-    state.fallbacks.delete(element);
-  };
-
-  const removeInstance = (state: ReturnType<typeof getState>, element: HTMLElement) => {
-    removeFallback(state, element);
-    state.instances.delete(element);
+  const clearInstances = (state: ReturnType<typeof getState>) => {
+    for (const fallback of state.instances.values()) fallback?.remove();
+    state.instances.clear();
   };
 
   const renderFallback = (tagName: string, state: ReturnType<typeof getState>, element: HTMLElement) => {
     if (!element.isConnected) return;
-    const existingFallback = state.fallbacks.get(element);
+    const existingFallback = state.instances.get(element);
     if (existingFallback) {
       if (existingFallback.previousElementSibling !== element) {
         element.insertAdjacentElement('afterend', existingFallback);
@@ -130,39 +120,35 @@ export function createNodelComponentLoader(options: NodelComponentLoaderOptions 
     fallback.dataset.nodelComponentAttempt = String(state.attemptGeneration);
     const message = ownerDocument.createElement('span');
     message.textContent = boundText(`${tagName}: ${fallbackText}`, 'Nodel component could not be loaded.', 160);
-    const retry = ownerDocument.createElement('button');
-    retry.type = 'button';
-    retry.className = 'nodel-button nodel-button-danger';
-    retry.textContent = 'Retry';
-    retry.dataset.nodelComponentRetry = tagName;
-    const reloadButton = ownerDocument.createElement('button');
-    reloadButton.type = 'button';
-    reloadButton.className = 'nodel-button nodel-button-ghost';
-    reloadButton.textContent = 'Reload';
-    reloadButton.dataset.nodelComponentReload = tagName;
     const actions = ownerDocument.createElement('span');
     actions.className = 'nodel-component-fallback-actions';
-    actions.append(retry, reloadButton);
+    const addButton = (label: string, variant: string, action: () => void) => {
+      const button = ownerDocument.createElement('button');
+      button.type = 'button';
+      button.className = `nodel-button ${variant}`;
+      button.textContent = label;
+      button.addEventListener('click', action);
+      actions.append(button);
+      return button;
+    };
+    const retry = addButton('Retry', 'nodel-button-danger', () => { void retryLoad(tagName).catch(() => undefined); });
+    retry.dataset.nodelComponentRetry = tagName;
+    const reloadButton = addButton('Reload', 'nodel-button-ghost', () => reload());
+    reloadButton.dataset.nodelComponentReload = tagName;
     fallback.append(message, actions);
-    retry.addEventListener('click', () => {
-      void retryLoad(tagName).catch(() => undefined);
-    });
-    reloadButton.addEventListener('click', () => reload());
     element.insertAdjacentElement('afterend', fallback);
-    state.fallbacks.set(element, fallback);
+    state.instances.set(element, fallback);
   };
 
   const markLoaded = (state: ReturnType<typeof getState>) => {
     state.status = 'loaded';
     delete state.promise;
-    for (const element of state.instances) removeFallback(state, element);
-    state.instances.clear();
+    clearInstances(state);
   };
 
-  const setRetryDisabled = (tagName: string, disabled: boolean) => {
-    const state = getState(tagName);
-    for (const fallback of state.fallbacks.values()) {
-      const retry = fallback.querySelector<HTMLButtonElement>('[data-nodel-component-retry]');
+  const setRetryDisabled = (state: ReturnType<typeof getState>, disabled: boolean) => {
+    for (const fallback of state.instances.values()) {
+      const retry = fallback?.querySelector<HTMLButtonElement>('[data-nodel-component-retry]');
       if (retry) retry.disabled = disabled;
     }
   };
@@ -183,10 +169,9 @@ export function createNodelComponentLoader(options: NodelComponentLoaderOptions 
     }
     if (state.promise) return state.promise;
     state.status = 'loading';
-    state.attemptGeneration += 1;
-    const generation = state.attemptGeneration;
-    for (const fallback of state.fallbacks.values()) {
-      fallback.dataset.nodelComponentAttempt = String(generation);
+    const generation = ++state.attemptGeneration;
+    for (const fallback of state.instances.values()) {
+      if (fallback) fallback.dataset.nodelComponentAttempt = String(generation);
     }
     const promise = Promise.resolve().then(async () => {
       await loaders.get(tagName)?.();
@@ -197,11 +182,8 @@ export function createNodelComponentLoader(options: NodelComponentLoaderOptions 
     }).catch((cause: unknown) => {
       state.status = 'failed';
       delete state.promise;
-      if (disposed) {
-        for (const element of state.instances) removeInstance(state, element);
-        throw errorForTag(tagName, cause);
-      }
-      for (const element of state.instances) renderFallback(tagName, state, element);
+      if (disposed) throw errorForTag(tagName, cause);
+      for (const element of state.instances.keys()) renderFallback(tagName, state, element);
       throw reportFailure(tagName, generation, cause);
     });
     state.promise = promise;
@@ -210,17 +192,12 @@ export function createNodelComponentLoader(options: NodelComponentLoaderOptions 
 
   const retryLoad = (tagName: string) => {
     const state = getState(tagName);
-    setRetryDisabled(tagName, true);
-    if (state.status === 'failed') {
-      state.status = 'idle';
-      delete state.promise;
-    }
-    const promise = startLoad(tagName);
-    return promise.catch((error: unknown) => {
-      setRetryDisabled(tagName, false);
+    setRetryDisabled(state, true);
+    return startLoad(tagName).catch((error: unknown) => {
+      setRetryDisabled(state, false);
       throw error;
     }).finally(() => {
-      if (getState(tagName).status === 'loaded') setRetryDisabled(tagName, false);
+      if (state.status === 'loaded') setRetryDisabled(state, false);
     });
   };
 
@@ -228,7 +205,7 @@ export function createNodelComponentLoader(options: NodelComponentLoaderOptions 
     const tagName = element.localName;
     if (!loaders.has(tagName) || !element.isConnected) return;
     const state = getState(tagName);
-    state.instances.add(element);
+    if (!state.instances.has(element)) state.instances.set(element, undefined);
     if (state.status === 'failed') {
       renderFallback(tagName, state, element);
       return;
@@ -243,9 +220,13 @@ export function createNodelComponentLoader(options: NodelComponentLoaderOptions 
 
   const scanRemoved = () => {
     for (const state of states.values()) {
-      for (const element of state.instances) if (!element.isConnected) removeInstance(state, element);
-      for (const [element, fallback] of state.fallbacks) {
-        if (!fallback.isConnected) state.fallbacks.delete(element);
+      for (const [element, fallback] of state.instances) {
+        if (!element.isConnected) {
+          fallback?.remove();
+          state.instances.delete(element);
+        } else if (fallback && !fallback.isConnected) {
+          state.instances.set(element, undefined);
+        }
       }
     }
   };
@@ -266,7 +247,7 @@ export function createNodelComponentLoader(options: NodelComponentLoaderOptions 
 
   return {
     loadNodelComponent: async (tagName: string) => {
-      if (disposed) throw disposedError();
+      if (disposed) throw new Error('Nodel component loader is disposed.');
       const normalized = normalizeTagName(tagName, loaders);
       if (registry.get(normalized)) {
         markLoaded(getState(normalized));
@@ -279,9 +260,7 @@ export function createNodelComponentLoader(options: NodelComponentLoaderOptions 
       disposed = true;
       observer?.disconnect();
       observer = null;
-      for (const state of states.values()) {
-        for (const element of state.instances) removeInstance(state, element);
-      }
+      for (const state of states.values()) clearInstances(state);
       states.clear();
     }
   };

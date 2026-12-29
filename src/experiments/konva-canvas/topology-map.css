@@ -1,0 +1,51 @@
+/* Keep the topology view's styles behind its lazy stylesheet boundary. Import
+   order mirrors the former side-effect imports so later component rules win. */
+@import './style.css';
+@import './binding-chooser.css';
+@import './canvas-controls.css';
+@import './discovery-panel.css';
+@import './arrange-preview.css';
+@import './portable-layout-controls.css';
+@import './area-editor.css';
+
+/* The app's viewport page already allocates the remainder below its toolbar. */
+nodel-topology {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-block-size: 0;
+  min-inline-size: 0;
+}
+
+nodel-topology > .experiment-shell { block-size: auto; flex: 1 1 0; }
+
+/* A stylesheet load event can also mean an empty HTTP 200. Check the cascade. */
+[data-topology-host] { --nodel-topology-style-ready: 1; }
+
+/* Hosted overlays belong to the active page's flex remainder, not the window. */
+nodel-topology[data-topology-host] .experiment-shell { overflow: clip; }
+.experiment-shell .view-popover { box-sizing: border-box; overscroll-behavior: contain; touch-action: pan-y pinch-zoom; }
+nodel-topology[data-topology-host] .canvas-bottom-left-warnings > [data-topology-layout-status] {
+  position: relative;
+  inset: auto;
+}
+/* At very narrow reflow widths, a wrapped toolbar leaves only one short strip.
+   Put the key beside its toggle so the scrollport can use that full height. */
+@container (max-width: 14rem) {
+  nodel-topology[data-topology-host] .canvas-bottom-left-stack {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    align-items: end;
+    column-gap: .4rem;
+  }
+  nodel-topology[data-topology-host] .canvas-bottom-left-warnings { grid-area: 1 / 1 / 2 / -1; }
+  nodel-topology[data-topology-host] .canvas-map-key-trigger { grid-area: 2 / 1; }
+  nodel-topology[data-topology-host] .canvas-map-key-panel { grid-area: 2 / 2; align-self: stretch; margin-block-end: 0; }
+}
+nodel-topology[data-topology-host] .experiment-header > .discovery-panel { max-block-size: calc(100% - 20px); }
+nodel-topology[data-topology-host] .canvas-control-tooltip {
+  max-inline-size: min(15rem, calc(100cqi - 16px));
+  max-block-size: calc(100dvh - 16px);
+}
+nodel-topology[data-topology-host] .canvas-control-tooltip-discovery { max-inline-size: min(17rem, calc(100cqi - 16px)); }

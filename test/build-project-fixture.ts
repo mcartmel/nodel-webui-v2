@@ -13,7 +13,7 @@ const childOutputLimit = 16 * 1024 * 1024;
 const projectInputs = [
   'src', 'scripts', 'public', 'components.html', 'nodes.html', 'nodel.html', 'toolkit.html',
   'package.json', 'package-lock.json', 'vite.config.ts', 'postcss.config.cjs', 'tailwind.config.ts',
-  'tsconfig.json', 'deployment-manifest.json'
+  'tsconfig.json', 'deployment-manifest.json', 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'security',
 ];
 
 async function copyPrivateTree(source: string, destination: string, boundary: string): Promise<void> {

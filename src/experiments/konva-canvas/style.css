@@ -1,0 +1,347 @@
+@import './edge-navigation.css';
+
+:root:has(> body > .experiment-shell), .experiment-shell {
+  --nodel-topology-action: 37 99 235;
+  --nodel-topology-action-strong: 29 78 216;
+  --nodel-topology-event: 13 148 136;
+  --nodel-topology-event-strong: 15 118 110;
+  --nodel-topology-selection: #b45309;
+  --nodel-topology-membership: 109 40 217;
+  --topology-card-edge: 135 148 164;
+  --topology-card-edge-overview: 105 121 139;
+  --topology-card-muted: 224 224 224;
+  --topology-card-secondary: 90 103 117;
+  --topology-muted-text: var(--nodel-muted, 82 82 82);
+  --topology-grid-opacity: 1;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+:root[data-theme="dark"]:has(> body > .experiment-shell), [data-theme="dark"] .experiment-shell {
+  --nodel-topology-action: 96 165 250;
+  --nodel-topology-action-strong: 147 197 253;
+  --nodel-topology-event: 45 212 191;
+  --nodel-topology-event-strong: 94 234 212;
+  --nodel-topology-selection: #fbbf24;
+  --nodel-topology-membership: 196 181 253;
+  --topology-card-edge: 82 96 115;
+  --topology-card-edge-overview: 120 136 157;
+  --topology-card-muted: 60 60 60;
+  --topology-card-secondary: 163 175 187;
+  --topology-muted-text: var(--nodel-muted, 176 176 176);
+  --topology-grid-opacity: 1;
+}
+
+@media (forced-colors: active) {
+  :root:has(> body > .experiment-shell), .experiment-shell {
+    --nodel-topology-selection: Highlight;
+    --topology-canvas-paint: Canvas;
+    /* Field and ButtonFace can both resolve to Canvas. Blend the user's colours instead. */
+    --topology-card-paint: color-mix(in srgb, Canvas 94%, CanvasText);
+    --topology-muted-card-paint: color-mix(in srgb, Canvas 86%, CanvasText);
+    --topology-card-edge-paint: CanvasText;
+    --topology-card-text-paint: CanvasText;
+    --topology-card-secondary-paint: CanvasText;
+    --topology-muted-text-paint: CanvasText;
+    --topology-active-edge-paint: Highlight;
+    --topology-membership-paint: LinkText;
+    --topology-marquee-paint: color-mix(in srgb, LinkText 13%, transparent);
+  }
+  :where(.experiment-shell) .canvas-stage:focus-visible { outline-color: Highlight; }
+}
+
+.experiment-shell { container-type: inline-size; position: relative; height: 100%; min-height: 0; display: flex; flex: 1 1 auto; flex-direction: column; background: rgb(var(--nodel-bg)); color: rgb(var(--nodel-fg)); }
+html:has(> body > .experiment-shell) { scrollbar-gutter: auto; }
+body > .experiment-shell { height: 100dvh; }
+.experiment-shell [hidden] { display: none !important; }
+.experiment-shell dialog { margin: auto; padding: 1rem; color: rgb(var(--nodel-fg)); background: rgb(var(--nodel-surface)); max-inline-size: min(95%, 36rem); border: 1px solid rgb(var(--nodel-border)); border-radius: var(--nodel-radius-panel); }
+.experiment-shell dialog button:not(.nodel-button), .experiment-shell dialog select { border: 1px solid rgb(var(--nodel-border)); background: rgb(var(--nodel-surface-raised)); padding: .4rem .6rem; border-radius: var(--nodel-radius-control); }
+.experiment-shell { --map-toolbar-bottom: 62px; isolation: isolate; }
+
+/* Generic classes stay inside the map without changing selector precedence. */
+/* The header is an overlay, not a mouse shield over the diagram. */
+:where(.experiment-shell) .experiment-header {
+  --toolbar-inset: 10px;
+  --toolbar-detail-row: 2;
+  position: absolute; inset: 0; z-index: 5; pointer-events: none;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: auto minmax(0, 1fr);
+  align-items: start; column-gap: 8px;
+}
+:where(.experiment-shell) .experiment-header :is(button, select, .view-popover, .discovery-panel, [data-session-save-warning], [role="alert"]) { pointer-events: auto; }
+:where(.experiment-shell) .experiment-header > :is([data-discovery-toggle], [data-fixture-summary]) { grid-area: 1 / 1; justify-self: start; }
+:where(.experiment-shell) .view-controls { grid-area: 1 / 2; justify-self: end; margin-block-start: var(--toolbar-inset); margin-inline-end: var(--toolbar-inset); }
+:where(.experiment-shell) .experiment-header > :is([data-discovery-toggle], [data-fixture-summary]:not(:empty)),
+:where(.experiment-shell) .view-controls > .selection-controls,
+:where(.experiment-shell) .selection-feedback:has([data-selection-status]:not(:empty)) {
+  border: 1px solid rgb(var(--nodel-border)); border-radius: var(--nodel-radius-card); background: rgb(var(--nodel-surface)); box-shadow: var(--nodel-shadow-popover, 0 2px 8px rgb(0 0 0 / .12));
+}
+:where(.experiment-shell) .experiment-header > :is([data-discovery-toggle], [data-fixture-summary]:not(:empty)) {
+  min-height: 42px;
+  margin-block-start: var(--toolbar-inset); margin-inline-start: var(--toolbar-inset);
+  display: inline-flex; align-items: center; padding: .25rem .675rem;
+}
+:where(.experiment-shell) .experiment-header [data-session-save-warning], .canvas-saved-map-controls:not([hidden]) { position: absolute; inset-block-end: 10px; inset-inline-start: 10px; max-width: min(26rem, calc(100% - 20px)); pointer-events: auto; }
+.canvas-saved-map-controls:not(:has(button:not([hidden]), [role="status"]:not(:empty))) { display: none; }
+.canvas-saved-map-controls:has(button:not([hidden]), [role="status"]:not(:empty)) { padding: .5rem; background: rgb(var(--nodel-surface)); border-radius: var(--nodel-radius-control); border: 1px solid rgb(var(--nodel-border)); }
+
+.experiment-shell [data-fixture-summary] { max-inline-size: calc(100% - 2 * var(--toolbar-inset)); font-size: 12px; color: rgb(var(--nodel-muted)); overflow-wrap: anywhere; }
+:where(.experiment-shell) .experiment-header [data-discovery-toggle] { gap: .15rem .45rem; flex-wrap: wrap; font-size: .8125rem; text-align: start; color: rgb(var(--nodel-fg)); cursor: pointer; }
+/* Reserve the longest count as a unit. When selection or zoom adds controls,
+   wrap whole toolbar groups rather than squeezing Discovery into letters. */
+.experiment-shell[data-topology-real-mode="true"] .experiment-header { grid-template-columns: minmax(min-content, 1fr) auto; }
+:where(.experiment-shell) .experiment-header [data-discovery-toggle] > span { white-space: nowrap; }
+/* The remembered-only sentence can be wider than the whole compact header.
+   Let it wrap in Select, reserving room for the ordinary node count on one line. */
+:where(.experiment-shell) .experiment-header:has([data-remove-saved-selection]:not([hidden])) [data-discovery-toggle] {
+  min-inline-size: min(9em, 100cqi - 2 * var(--toolbar-inset));
+  max-inline-size: calc(100% - var(--toolbar-inset));
+}
+:where(.experiment-shell) .experiment-header:has([data-remove-saved-selection]:not([hidden])) [data-topology-short-summary] { white-space: normal; overflow-wrap: anywhere; }
+.experiment-shell[data-topology-real-mode="true"] .view-controls { flex-wrap: wrap; justify-content: end; }
+:where(.experiment-shell) .experiment-header [data-discovery-toggle]:is(:hover, [aria-expanded="true"]) { border-color: rgb(var(--nodel-accent)); }
+:where(.experiment-shell) .experiment-header [data-discovery-toggle]:focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 1px; }
+.experiment-shell [data-topology-short-summary] { display: none; }
+.canvas-saved-map-controls:not([hidden]) { display: flex; flex: 0 0 100%; flex-wrap: wrap; gap: 4px 12px; align-items: center; color: rgb(var(--nodel-muted)); font-size: 12px; }
+.canvas-saved-map-controls p { margin: 0; }
+.canvas-saved-map-controls [role="status"] { flex-basis: 100%; }
+.canvas-bottom-left-stack {
+  --map-key-end: max(10px, env(safe-area-inset-bottom, 0px));
+  position: absolute; z-index: 4; inset-inline-start: max(10px, env(safe-area-inset-left, 0px)); inset-block-end: var(--map-key-end);
+  display: flex; flex-direction: column; align-items: start;
+  width: min(22rem, calc(100% - 20px)); max-height: calc(100% - var(--map-key-end) - var(--map-toolbar-bottom, 62px)); pointer-events: none;
+}
+.canvas-bottom-left-warnings { display: flex; flex-direction: column; flex: none; min-width: 0; max-width: 100%; }
+.canvas-bottom-left-warnings > [data-session-save-warning], .canvas-bottom-left-warnings > .canvas-saved-map-controls, .canvas-bottom-left-warnings > [data-topology-layout-status] { position: relative; inset: auto; flex: none; max-width: 100%; margin: 0 0 .4rem; transform: none; white-space: normal; pointer-events: auto; }
+.canvas-bottom-left-warnings > [data-session-save-warning], .canvas-bottom-left-warnings > [data-topology-layout-status] { padding: .35rem .6rem; border: 1px solid rgb(var(--nodel-border)); border-radius: var(--nodel-radius-control); background: rgb(var(--nodel-surface)); color: rgb(var(--nodel-fg)); box-shadow: var(--nodel-shadow-popover, 0 2px 8px rgb(0 0 0 / .12)); }
+.canvas-map-key-trigger { flex: none; width: 40px; height: 40px; min-height: 40px; padding: 0; pointer-events: auto; }
+.canvas-map-key-trigger.is-obstructed { visibility: hidden; }
+.canvas-map-key-panel { order: -1; width: 100%; min-height: 0; max-height: 62dvh; margin-block-end: .4rem; overflow: auto; overscroll-behavior: contain; touch-action: pan-y pinch-zoom; padding: .5rem; border: 1px solid rgb(var(--nodel-border)); border-radius: var(--nodel-radius-panel); background: rgb(var(--nodel-surface-raised)); color: rgb(var(--nodel-fg)); box-shadow: var(--nodel-shadow-popover, 0 3px 15px rgb(0 0 0 / .14)); font-size: .8125rem; pointer-events: auto; }
+.canvas-map-key-panel[hidden] { display: none; }
+.canvas-map-key-content { display: grid; gap: .4rem; }
+.canvas-map-key-group h3 { margin: .2rem 0; color: rgb(var(--nodel-fg)); font-size: .85rem; font-weight: 600; }
+.canvas-map-key-group ul { display: grid; gap: .35rem; margin: 0; padding: 0; list-style: none; }
+.canvas-map-key-item { display: grid; grid-template-columns: 2.25rem minmax(0, 1fr); align-items: center; gap: .5rem; min-height: 1.25rem; }
+.canvas-map-key-item:focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 1px; }
+.canvas-map-key-item strong { color: rgb(var(--nodel-fg)); }
+/* Decorative samples already use the canvas's resolved palette, including system colours. */
+.canvas-map-key-sample { display: block; width: 2rem; min-height: .75rem; position: relative; forced-color-adjust: none; }
+.canvas-map-key-lines { display: grid; align-content: center; gap: .18rem; }
+.canvas-map-key-line { display: block; border-block-start-width: 2px; }
+.canvas-map-key-line-arrow { position: relative; }
+.canvas-map-key-line-arrow::after { content: ''; position: absolute; inset: -.3rem 0 auto auto; width: .45rem; height: .45rem; border-style: solid; border-width: 2px 2px 0 0; border-color: inherit; transform: rotate(45deg); }
+.canvas-map-key-fault { position: absolute; inset-inline-end: -.15rem; inset-block-start: -.55rem; font-weight: 700; }
+.canvas-map-key-card { border: 2px solid; border-radius: .25rem; }
+.canvas-map-key-inner-ring { position: absolute; inset: 1px; border: 1px solid; border-radius: .125rem; }
+.canvas-map-key-glyph { text-align: center; font-weight: 700; }
+.canvas-map-key-count { display: grid; place-items: center; width: .9rem; height: .9rem; min-height: .9rem; margin-inline: auto; border: 0; border-radius: 50%; font-size: .65rem; font-weight: 700; line-height: 1; }
+.experiment-shell [data-remembered-confirmation] { width: min(32rem, calc(100vw - 2rem)); max-width: min(32rem, calc(100vw - 2rem)); padding: 1rem; border: 1px solid rgb(var(--nodel-border)); border-radius: var(--nodel-radius-panel); background: rgb(var(--nodel-surface)); color: rgb(var(--nodel-fg)); }
+.experiment-shell [data-remembered-confirmation]::backdrop { background: rgb(0 0 0 / .36); }
+.experiment-shell [data-remembered-confirmation] button { margin-right: 0; }
+:where(.experiment-shell) .remembered-removal-review { min-width: 0; }
+:where(.experiment-shell) .remembered-removal-review-name { overflow-wrap: anywhere; }
+:where(.experiment-shell) .remembered-removal-review-names { min-width: 0; }
+:where(.experiment-shell) .remembered-removal-review-list { max-height: min(10rem, 28dvh); overflow: auto; overscroll-behavior: contain; margin: .5rem 0 0; padding-inline-start: 1.25rem; }
+:where(.experiment-shell) .remembered-removal-review-list li { overflow-wrap: anywhere; }
+:where(.experiment-shell) .remembered-removal-review-remainder { margin-block: .4rem 0; color: rgb(var(--nodel-muted)); font-size: .75rem; }
+.experiment-shell[data-topology-real-mode="true"] [data-discovery-toggle]:not([data-discovery-mounted]) [data-topology-short-summary] { display: inline; }
+.experiment-shell[data-topology-real-mode="true"] [data-fixture-summary] { display: none; }
+.topology-accessible-summary { position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+
+.experiment-shell [data-inventory-scope] { cursor: help; }
+
+:where(.experiment-shell) .view-controls { display: flex; align-items: center; gap: 6px; }
+
+:where(.experiment-shell) .selection-controls { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border: 1px solid rgb(var(--nodel-border)); border-radius: var(--nodel-radius-card); background: rgb(var(--nodel-surface)); }
+:where(.experiment-shell) .view-controls .selection-controls button { border: 0; background: transparent; }
+:where(.experiment-shell) .view-controls .selection-controls button[aria-pressed="true"] { background: rgb(var(--nodel-accent) / .16); color: rgb(var(--nodel-fg)); box-shadow: inset 0 0 0 1px rgb(var(--nodel-accent) / .45); }
+:where(.experiment-shell) .view-controls .selection-controls button:is(:disabled, [aria-disabled="true"]) { opacity: .5; cursor: not-allowed; }
+:where(.experiment-shell) .view-controls [data-remove-saved-selection] { color: rgb(var(--nodel-danger)); }
+:where(.experiment-shell) .view-controls [data-remove-saved-selection]:disabled { cursor: not-allowed; }
+:where(.experiment-shell) .view-controls .selection-controls [data-remove-saved-selection] { display: inline-flex; width: auto; min-width: 36px; gap: 5px; padding-inline: 8px; font-size: 12px; }
+:where(.experiment-shell) .view-controls [data-remove-saved-selection] .canvas-tool-count { display: none; }
+:where(.experiment-shell) .view-controls .selection-controls button:focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 1px; }
+:where(.experiment-shell) .selection-feedback { position: absolute; font-size: 11px; }
+:where(.experiment-shell) .selection-feedback:has([data-selection-status]:not(:empty)) { padding: .25rem .5rem; }
+:where(.experiment-shell) .selection-feedback p { margin: 0; }
+:where(.experiment-shell) .selection-hint { color: rgb(var(--nodel-muted)); }
+.experiment-shell [data-selection-hint]:empty { display: none; }
+.experiment-shell [data-selection-status] { color: rgb(var(--nodel-topology-membership)); font-weight: 650; }
+.experiment-shell [data-move-status], .experiment-shell [data-topology-layout-saving] { position: absolute; z-index: 2; left: 50%; transform: translateX(-50%); margin: 0; padding: 4px 10px; border: 1px solid rgb(var(--nodel-border)); border-radius: 7px; background: rgb(var(--nodel-surface)); color: rgb(var(--nodel-fg)); font-size: 12px; pointer-events: none; white-space: nowrap; }
+.experiment-shell [data-move-status] { top: 8px; }
+.experiment-shell [data-topology-layout-saving] { bottom: 8px; }
+.experiment-shell [data-move-status]:empty, .experiment-shell [data-topology-layout-saving]:empty { padding: 0; border: 0; }
+.experiment-shell [data-topology-layout-saving][data-slow] { font-weight: 700; border-color: rgb(var(--nodel-accent)); }
+
+:where(.experiment-shell) .view-controls .nodel-button { display: inline-grid; place-items: center; width: 36px; height: 36px; min-height: 0; padding: 0; border: 1px solid rgb(var(--nodel-border)); border-radius: var(--nodel-radius-control); background: rgb(var(--nodel-surface-raised)); color: rgb(var(--nodel-fg)); font-size: 15px; cursor: pointer; }
+:where(.experiment-shell) .view-controls .canvas-more-trigger { display: inline-flex; width: auto; min-width: 36px; gap: 7px; padding-inline: 9px; font-size: 13px; font-weight: 600; white-space: nowrap; }
+.canvas-more-trigger .canvas-control-icon { width: 16px; height: 16px; }
+.canvas-tool-label { display: inline; }
+:where(.experiment-shell) .view-controls .nodel-button:hover { background: var(--nodel-control-hover-background); }
+:where(.experiment-shell) .view-controls .nodel-menu-item { display: flex; align-items: center; justify-content: flex-start; gap: .55rem; width: 100%; min-height: 34px; padding: .4rem .5rem; border-radius: var(--nodel-radius-control); font-size: .8125rem; color: rgb(var(--nodel-fg)); }
+:where(.experiment-shell) .view-controls .nodel-menu-item .canvas-control-icon { flex: none; width: 1rem; height: 1rem; }
+.canvas-menu-label { min-width: 0; }
+:where(.experiment-shell) .view-controls .nodel-menu-item:hover, :where(.experiment-shell) .wire-choice:hover { background: var(--nodel-control-hover-background); }
+:where(.experiment-shell) .view-controls [data-more-styles] { color: rgb(var(--nodel-accent)); font-weight: 500; }
+:where(.experiment-shell) .view-controls [data-more-styles]::after { content: '+'; margin-left: auto; }
+:where(.experiment-shell) .view-controls [data-more-styles][aria-expanded=true]::after { content: '−'; }
+:where(.experiment-shell) [data-more-popover] h2 { font-size: .8125rem; font-weight: 650; margin-block: .4rem; }
+:where(.experiment-shell) [data-more-popover] p:not(:empty) { font-size: .75rem; line-height: 1.5; color: rgb(var(--nodel-muted)); margin-block-start: .3rem; }
+:where(.experiment-shell) .view-controls [data-clear-slot]:has(button:not([hidden])) { margin-block-start: .4rem; padding-block-start: .45rem; border-block-start: 1px solid var(--nodel-divider); }
+:where(.experiment-shell) .view-controls [data-clear-slot] button { color: rgb(var(--nodel-danger)); }
+.canvas-shortcuts-dialog { width: min(440px, calc(100vw - 24px)); max-height: min(620px, calc(100vh - 24px)); overflow: auto; padding: 1.1rem; border: 1px solid rgb(var(--nodel-border)); border-radius: var(--nodel-radius-panel); background: rgb(var(--nodel-surface)); color: rgb(var(--nodel-fg)); box-shadow: 0 18px 60px rgb(0 0 0 / .25); }
+.canvas-shortcuts-dialog::backdrop { background: rgb(0 0 0 / .45); }
+.canvas-shortcuts-dialog h2 { margin: 0; font-size: 1.1rem; font-weight: 650; }
+.canvas-shortcuts-dialog > p { margin-block: .35rem .85rem; color: rgb(var(--nodel-muted)); font-size: .8rem; }
+.canvas-shortcuts-dialog dl { display: grid; gap: .55rem; margin: 0 0 1rem; }
+.canvas-shortcuts-dialog dl > div { display: grid; grid-template-columns: minmax(96px, max-content) 1fr; gap: .75rem; align-items: baseline; }
+.canvas-shortcuts-dialog dt { font-size: .78rem; font-weight: 600; }
+.canvas-shortcuts-dialog dd { margin: 0; color: rgb(var(--nodel-muted)); font-size: .78rem; line-height: 1.45; }
+.canvas-shortcuts-dialog kbd { display: inline-block; min-width: 1.45em; padding: .08rem .28rem; border: 1px solid rgb(var(--nodel-border)); border-radius: 4px; background: rgb(var(--nodel-surface-raised)); color: rgb(var(--nodel-fg)); font: inherit; text-align: center; }
+.canvas-shortcuts-dialog form { display: flex; justify-content: flex-end; }
+
+:where(.experiment-shell) .view-preferences { position: relative; }
+:where(.experiment-shell) .arrange-split { position: relative; display: inline-flex; }
+:where(.experiment-shell) .arrange-miniatures { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.65rem; margin-block: 0.65rem; }
+.experiment-shell .arrange-miniatures[hidden] { display: none; }
+:where(.experiment-shell) .arrange-miniatures figure { min-width: 0; margin: 0; }
+:where(.experiment-shell) .arrange-miniatures canvas { display: block; width: 100%; max-width: 224px; height: auto; border: 1px solid currentColor; }
+:where(.experiment-shell) .arrange-miniatures figcaption { font-weight: 600; }
+:where(.experiment-shell) .arrange-miniatures figure > span { font-size: 0.85em; }
+:where(.experiment-shell) .view-controls .view-preferences > button:disabled { opacity: .5; cursor: not-allowed; }
+:where(.experiment-shell) .view-popover { position: fixed; z-index: 8; width: min(330px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto; padding: 12px; border: 1px solid rgb(var(--nodel-border)); border-radius: 9px; background: rgb(var(--nodel-surface)); color: rgb(var(--nodel-fg)); box-shadow: 0 8px 28px rgb(0 0 0 / .18); }
+:where(.experiment-shell) .view-popover[hidden], :where(.experiment-shell) .view-popover fieldset[hidden] { display: none; }
+:where(.experiment-shell) .wire-choice svg.wire-preview { fill: none; stroke: currentColor; stroke-width: 2; opacity: .75; }
+:where(.experiment-shell) .view-popover fieldset { display: grid; gap: 3px; min-width: 0; margin: 0 0 12px; padding: 0; border: 0; }
+:where(.experiment-shell) .view-popover legend { margin-bottom: 6px; color: rgb(var(--nodel-fg)); font-size: 12px; font-weight: 650; }
+:where(.experiment-shell) .view-popover :is([data-wire-visibility], [data-node-detail]) .wire-choice { grid-template-columns: 18px 1fr; }
+:where(.experiment-shell) .view-popover [data-wire-hidden-note] { margin: 5px 0 0; color: rgb(var(--nodel-muted)); font-size: 11px; line-height: 1.4; }
+:where(.experiment-shell) .wire-choice { display: grid; grid-template-columns: 18px 48px 1fr; align-items: center; min-height: 34px; gap: 6px; border-radius: 5px; font-size: 12px; cursor: pointer; }
+:where(.experiment-shell) .wire-choice:focus-within { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 1px; }
+:where(.experiment-shell) .wire-choice input { margin: 0 0 0 4px; accent-color: rgb(var(--nodel-accent)); }
+:where(.experiment-shell) .wire-choice small { display: block; color: rgb(var(--nodel-muted)); font-size: 10px; }
+:where(.experiment-shell) .theme-control { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: rgb(var(--nodel-muted)); font-size: 12px; }
+
+:where(.experiment-shell) .size-control { display: flex; align-items: center; gap: 6px; color: rgb(var(--nodel-muted)); font-size: 12px; }
+
+:where(.experiment-shell) :is(.theme-control, .size-control) select { height: 34px; border: 1px solid rgb(var(--nodel-border)); border-radius: 7px; padding: 0 8px; background: rgb(var(--nodel-surface-raised)); color: rgb(var(--nodel-fg)); font: inherit; }
+
+:where(.experiment-shell) :is(.theme-control, .size-control) select:focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 2px; }
+
+:where(.experiment-shell) .view-controls button:not(:disabled):hover { border-color: rgb(var(--nodel-accent)); }
+
+:where(.experiment-shell) .view-controls button:focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 2px; }
+
+.experiment-shell .diagram { position: relative; min-height: 0; flex: 1; overflow: hidden; background-color: var(--topology-canvas-paint, rgb(var(--nodel-bg))); background-image: radial-gradient(rgb(var(--nodel-border) / var(--topology-grid-opacity, 1)) .75px, transparent .75px); background-size: 20px 20px; }
+
+.topology-startup-scrim { position: absolute; z-index: 4; inset: 0; display: grid; place-items: center; background: rgb(var(--nodel-bg) / .9); }
+.experiment-shell :is(.topology-startup-scrim, .topology-activity)[hidden] { display: none; }
+:root[data-topology-real-mode="false"] :where(body > .experiment-shell) .topology-startup-scrim { display: none; }
+.topology-startup-panel { width: min(330px, calc(100% - 36px)); display: grid; justify-items: center; gap: 12px; padding: 22px; border: 1px solid rgb(var(--nodel-border)); border-radius: 10px; background: rgb(var(--nodel-surface)); color: rgb(var(--nodel-fg)); box-shadow: 0 8px 28px rgb(0 0 0 / .12); }
+.topology-startup-panel p { margin: 0; color: rgb(var(--nodel-fg)); font-size: 14px; }
+.topology-startup-panel button { min-height: 34px; padding: 0 12px; border: 1px solid rgb(var(--nodel-border)); border-radius: 7px; background: rgb(var(--nodel-surface-raised)); color: rgb(var(--nodel-fg)); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
+.topology-startup-panel button { border-color: rgb(var(--nodel-accent)); color: rgb(var(--nodel-fg)); }
+.topology-startup-panel button:focus-visible,
+:where(.experiment-shell) .view-controls :is([data-topology-show-all], [data-topology-arrange]):focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 2px; }
+.topology-startup-bar { position: relative; display: block; width: min(220px, 100%); height: 4px; overflow: hidden; border-radius: 999px; background: rgb(var(--nodel-border)); }
+.topology-startup-bar::after { position: absolute; inset: 0 auto 0 0; width: 38%; border-radius: inherit; background: rgb(var(--nodel-accent)); content: ""; animation: topology-startup-progress 1.35s ease-in-out infinite; }
+@keyframes topology-startup-progress { from { transform: translateX(-110%); } to { transform: translateX(290%); } }
+.topology-activity { position: absolute; z-index: 3; right: 12px; bottom: 12px; display: flex; align-items: center; gap: 7px; min-height: 20px; padding: 0 5px; border: 1px solid rgb(var(--nodel-border)); border-radius: 999px; background: rgb(var(--nodel-surface)); box-shadow: 0 2px 8px rgb(0 0 0 / .12); font-variant-numeric: tabular-nums; pointer-events: none; }
+.topology-activity:has([data-queue-badge]:not([hidden])) { padding: 4px 9px; }
+.topology-activity:focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 2px; }
+.topology-activity-dot { width: 8px; height: 8px; border-radius: 50%; background: rgb(var(--nodel-accent)); animation: topology-activity-pulse 1.4s ease-in-out infinite; pointer-events: none; }
+.topology-activity-tooltip { position: absolute; right: 0; bottom: calc(100% + 8px); width: min(17rem, 100cqw - 24px); pointer-events: none; }
+.topology-activity-tooltip progress { appearance: none; height: 6px; border: 0; border-radius: 999px; overflow: hidden; background: rgb(var(--nodel-border)); }
+.topology-activity-tooltip progress::-webkit-progress-bar { background: transparent; }
+.topology-activity-tooltip progress::-webkit-progress-value { background: rgb(var(--nodel-accent)); }
+.topology-activity-tooltip progress::-moz-progress-bar { background: rgb(var(--nodel-accent)); }
+.topology-activity-tooltip [data-queue-route], .topology-activity-tooltip [data-queue-failed][data-warning] { color: var(--nodel-topology-selection); }
+@media (max-height: 360px) {
+  .topology-activity-tooltip { gap: 4px; padding: 8px; }
+  .topology-activity-tooltip [data-queue-results] { padding-block: 3px; }
+}
+@media (forced-colors: active) {
+  .topology-activity-tooltip progress { appearance: auto; }
+}
+.topology-activity-tooltip[hidden] { display: none; }
+.topology-activity-counts { position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+@keyframes topology-activity-pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) {
+  .topology-startup-bar::after, .topology-activity-dot { animation: none; }
+  .topology-startup-bar::after { width: 100%; transform: none; }
+}
+
+:where(.experiment-shell) .canvas-stage { position: absolute; inset: 0; touch-action: none; }
+:where(.experiment-shell) .canvas-stage:focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: -2px; }
+:where(.experiment-shell) .canvas-failure { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; color: rgb(var(--nodel-muted)); font-size: 14px; }
+:where(.experiment-shell) .canvas-failure.is-visually-hidden { position: fixed !important; inset: auto !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; display: block !important; }
+
+:where(.experiment-shell) .canvas-failure[hidden] { display: none; }
+
+.experiment-shell :is(.canvas-binding-chooser, .discovery-panel) {
+  position: absolute; inset-block-start: var(--map-toolbar-bottom); display: flex; flex-direction: column;
+  inline-size: min(24rem, calc(100% - 20px)); max-block-size: min(40rem, calc(100% - var(--map-toolbar-bottom) - 10px));
+  min-block-size: 0; padding: 0; border: 1px solid var(--nodel-panel-border, rgb(var(--nodel-border)));
+  border-radius: var(--nodel-radius-panel); box-shadow: var(--nodel-shadow-popover, 0 3px 15px rgb(0 0 0 / .14));
+  color: rgb(var(--nodel-fg)); background: rgb(var(--nodel-surface-raised)); font-size: .8125rem; box-sizing: border-box;
+}
+.experiment-shell .experiment-header > .discovery-panel { inline-size: min(27rem, calc(100% - 20px)); }
+.experiment-shell :is(.canvas-binding-chooser, .discovery-panel) .nodel-button { min-inline-size: 2rem; min-block-size: 2rem; gap: .375rem; padding: .25rem .5rem; font-size: inherit; }
+.experiment-shell :is(.canvas-binding-header, .discovery-panel-header) { padding: .5rem .625rem; border-block-end: 1px solid rgb(var(--nodel-border)); }
+.experiment-shell :is(.canvas-binding-header, .discovery-panel-header) h2 { font-size: 1rem; line-height: 1.3; font-weight: 700; }
+/* Panel and selection feedback start after the actual header rows, even when the counts wrap. */
+:where(.experiment-shell) .experiment-header > :is(.discovery-panel, .selection-feedback) { grid-area: var(--toolbar-detail-row) / 1 / -1 / -1; }
+:where(.experiment-shell) .experiment-header > .selection-feedback { inset-block-start: 6px; inset-inline-start: var(--toolbar-inset); max-inline-size: calc(100% - 20px); }
+.experiment-shell .experiment-header > .discovery-panel { inset-block-start: 10px; max-block-size: min(40rem, calc(100% - 20px)); }
+@container (max-width: 600px) {
+  :where(.experiment-shell) .view-controls { gap: 4px; }
+}
+@container (max-width: 36rem) {
+  .experiment-shell :is(.canvas-binding-chooser, .experiment-header > .discovery-panel) { inset: auto 0 0; inline-size: 100%; max-block-size: min(57dvh, 100%); border-end-start-radius: 0; border-end-end-radius: 0; padding-block-end: env(safe-area-inset-bottom, 0px); }
+  /* Only the full-page preview may dock to the viewport. Hosted sheets use the canvas header grid. */
+  html[data-topology-navigation-started] > body > .experiment-shell > .experiment-header > .discovery-panel { position: fixed; }
+  .canvas-bottom-left-stack { --map-key-sheet: 1; --map-key-end: max(.5rem, env(safe-area-inset-bottom, 0px)); inset-inline: max(.5rem, env(safe-area-inset-left, 0px)) max(.5rem, env(safe-area-inset-right, 0px)); width: auto; }
+  .canvas-map-key-panel { max-height: 55dvh; border-end-start-radius: 0; border-end-end-radius: 0; }
+}
+@container (max-width: 470px) {
+  :where(.experiment-shell) .experiment-header { --toolbar-inset: 8px; }
+  :where(.experiment-shell) .view-controls .nodel-button { width: 36px; height: 40px; }
+  :where(.experiment-shell) .view-controls .canvas-more-trigger { width: auto; min-width: 64px; }
+  :where(.experiment-shell) .view-controls [data-remove-saved-selection] .canvas-tool-label { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+  :where(.experiment-shell) .view-controls [data-remove-saved-selection] .canvas-tool-count { display: inline; font-size: 10px; font-weight: 700; }
+  :where(.experiment-shell) .experiment-header [data-discovery-toggle] { min-height: 46px; }
+}
+@container (max-width: 400px) {
+  .experiment-shell[data-topology-real-mode="true"] .experiment-header {
+    --toolbar-detail-row: 3;
+    grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr);
+  }
+  :where(.experiment-shell) .experiment-header:has([data-remove-saved-selection]:not([hidden])) [data-discovery-toggle] { max-inline-size: calc(100% - 2 * var(--toolbar-inset)); }
+  .experiment-shell[data-topology-real-mode="true"] .view-controls {
+    grid-area: 2 / 1; justify-self: start; justify-content: start; margin-inline-start: var(--toolbar-inset);
+  }
+}
+@container (max-width: 355px) {
+  :where(.experiment-shell) .view-controls .nodel-button { width: 32px; min-width: 32px; }
+  :where(.experiment-shell) .view-controls .canvas-more-trigger { width: auto; min-width: 64px; }
+}
+@media (max-height: 31rem) {
+  .experiment-shell :is(.canvas-binding-chooser, .experiment-header > .discovery-panel) { inset: auto .5rem 0; margin-inline: auto; inline-size: min(calc(100% - 1rem), 34rem); max-block-size: min(62dvh, 100%); }
+}
+.experiment-shell [data-topology-layout-status]:empty { display: none; }
+.experiment-shell [data-topology-layout-status] {
+  position: fixed;
+  inset-block-end: 0.5rem;
+  inset-inline-start: 0.5rem;
+  z-index: 3;
+  max-inline-size: min(28rem, calc(100vw - 1rem));
+  margin: 0;
+  padding: 0.35rem 0.6rem;
+  background: Canvas;
+  color: CanvasText;
+  border: 1px solid currentColor;
+  border-radius: 0.25rem;
+  pointer-events: none;
+}

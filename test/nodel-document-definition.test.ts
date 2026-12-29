@@ -751,7 +751,9 @@ describe('nodel document definition', () => {
     expect(viewportLayout?.textContent).toContain('<nodel-page title="Controls" min-height="viewport">');
     expect(viewportLayout?.textContent).toContain('<nodel-footer>Ready</nodel-footer>');
 
-    const normalizedPageText = (title: string) => template.content.querySelector(`nodel-page[title="${title}"]`)?.textContent?.replace(/\s+/g, ' ') ?? '';
+    // Match the literal title directly; jsdom 27 misses quoted selector values containing '&'.
+    const normalizedPageText = (title: string) => Array.from(template.content.querySelectorAll('nodel-page'))
+      .find((page) => page.getAttribute('title') === title)?.textContent?.replace(/\s+/g, ' ') ?? '';
     const dynamicOptionsText = normalizedPageText('Dynamic Options');
     expect(dynamicOptionsText).toContain('Authored child options remain visible during initial loading');
     expect(dynamicOptionsText).toContain('A valid empty array removes all choices');

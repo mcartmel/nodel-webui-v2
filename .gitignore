@@ -8,5 +8,12 @@ test-results/
 blob-report/
 /artifacts/konva-*/
 
+# Konva browser-test run artifacts
+/artifacts/konva-browser-test-results/
+/artifacts/konva-browser-test-results-*/
+/artifacts/konva-final-browser-results/
+/artifacts/konva-final-browser-results-*/
+/artifacts/konva-local/final-run-*/
+
 # Kilo working plans
 /.kilo/plans/

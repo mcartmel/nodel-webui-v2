@@ -1,7 +1,26 @@
 import type { Config } from 'tailwindcss';
+import ts from 'typescript';
+
+// Class names in TS must be complete strings (or explicitly safelisted). Scan
+// template text and strings in interpolations, not comments or code like !hidden.
+function typeScriptContent(content: string): string {
+  const source = ts.createSourceFile('tailwind-content.ts', content, ts.ScriptTarget.Latest);
+  const strings: string[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) {
+      strings.push(node.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return strings.join('\n');
+}
 
 export default {
-  content: ['./*.html', './src/**/*.{ts,html}'],
+  content: {
+    files: ['./*.html', './src/**/*.{ts,html}'],
+    transform: { ts: typeScriptContent }
+  },
   safelist: ['nodel-controls-compact', 'nodel-controls-touch'],
   theme: {
     extend: {

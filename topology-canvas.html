@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <link rel="stylesheet" href="/src/experiments/konva-canvas/topology-map.css" />
+    <script>
+      (() => {
+        const root = document.documentElement;
+        const realMode = new URLSearchParams(window.location.search).get('source') === 'local';
+        root.dataset.topologyRealMode = realMode ? 'true' : 'false';
+        // The preview window is navigation-relative, not delayed until this inline script parses.
+        root.dataset.topologyNavigationStarted = String(performance.timeOrigin);
+        if (!realMode) root.dataset.topologyShellHidden = 'true';
+        // Capture activation before either module (including the renderer) has loaded.
+        window.__topologyShowNowRequested = false;
+        document.addEventListener('click', (event) => {
+          if (event.target instanceof Element && event.target.closest('[data-topology-show-now]')) {
+            window.__topologyShowNowRequested = true;
+            window.dispatchEvent(new Event('topology-show-now'));
+          }
+        });
+      })();
+    </script>
+    <script>
+      (() => {
+        const root = document.documentElement;
+        let theme = root.dataset.theme;
+        if (theme !== 'light' && theme !== 'dark') {
+          try {
+            const stored = window.localStorage.getItem('nodel.theme');
+            theme = stored === 'light' || stored === 'dark' ? stored : undefined;
+          } catch {}
+        }
+        if (theme !== 'light' && theme !== 'dark') {
+          try {
+            theme = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+          } catch {
+            theme = 'light';
+          }
+        }
+        root.dataset.theme = theme;
+      })();
+    </script>
+    <title>Topology · Nodel</title>
+  </head>
+  <body>
+    <!-- topology-shell -->
+    <script type="module" src="/src/experiments/konva-canvas/preview-entry.ts"></script>
+  </body>
+</html>

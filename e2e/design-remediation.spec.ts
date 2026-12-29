@@ -306,17 +306,18 @@ test.describe('Unit A focus and contrast regressions', () => {
     await page.evaluate(() => document.documentElement.style.setProperty('--nodel-focus', '255 255 255'));
     await focusByTab(page, start, segmented);
     let outline = await focusOutline(segmented);
-    expect(outline.style).toBe('solid');
-    expect(outline.width).toBe('3px');
-    expect(outline.color).toBe(outline.expectedColor);
+    // Wait for the authored 200ms outline-colour transition to settle.
+    await expect(segmented).toHaveCSS('outline-color', outline.expectedColor);
+    await expect(segmented).toHaveCSS('outline-style', 'solid');
+    await expect(segmented).toHaveCSS('outline-width', '3px');
 
     await openCatalogue(page, 'DirectionalPads');
     const pad = page.locator('[data-catalogue-example="directional-pads"] .nodel-pad-button').first();
     const padStart = await insertStartBefore(page, pad, 'forced-pad');
     await focusByTab(page, padStart, pad);
     outline = await focusOutline(pad);
-    expect(outline.color).toBe(outline.expectedColor);
-    expect(outline.width).toBe('3px');
+    await expect(pad).toHaveCSS('outline-color', outline.expectedColor);
+    await expect(pad).toHaveCSS('outline-width', '3px');
 
     await installDemoNode(page);
     await page.goto('/nodes/Demo/nodel.html', { waitUntil: 'domcontentloaded' });
@@ -331,8 +332,8 @@ test.describe('Unit A focus and contrast regressions', () => {
       const targetStart = await insertStartBefore(page, target, `forced-${name}`);
       await focusByTab(page, targetStart, target);
       outline = await focusOutline(target);
-      expect(outline.color, `${name} focus must resolve to Highlight`).toBe(outline.expectedColor);
-      expect(outline.width).toBe('3px');
+      await expect(target, `${name} focus must resolve to Highlight`).toHaveCSS('outline-color', outline.expectedColor);
+      await expect(target).toHaveCSS('outline-width', '3px');
     }
 
     await openCatalogue(page, 'Faders');
@@ -341,15 +342,15 @@ test.describe('Unit A focus and contrast regressions', () => {
     const nudgeStart = await insertStartBefore(page, nudge, 'forced-nudge');
     await focusByTab(page, nudgeStart, nudge);
     outline = await focusOutline(nudge);
-    expect(outline.color).toBe(outline.expectedColor);
-    expect(outline.width).toBe('3px');
+    await expect(nudge).toHaveCSS('outline-color', outline.expectedColor);
+    await expect(nudge).toHaveCSS('outline-width', '3px');
 
     const row = await openGroupedListRow(page);
     const rowStart = await insertStartBefore(page, row, 'forced-list-row');
     await focusByTab(page, rowStart, row);
     outline = await focusOutline(row);
-    expect(outline.color).toBe(outline.expectedColor);
-    expect(outline.offset).toBe('-3px');
+    await expect(row).toHaveCSS('outline-color', outline.expectedColor);
+    await expect(row).toHaveCSS('outline-offset', '-3px');
   });
 
   test('grouped list row keeps its inset ring during hover and active pointer state', async ({ page }, testInfo) => {

@@ -1,0 +1,146 @@
+:where(.experiment-shell) .discovery-toggle-count { display: inline-flex; align-items: center; gap: .2rem; color: rgb(var(--nodel-muted)); font-size: .75rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+:where(.experiment-shell) .discovery-toggle-count b { font-weight: 700; }
+:where(.experiment-shell) .discovery-toggle-count > svg { width: .85em; height: .85em; }
+:where(.experiment-shell) .discovery-toggle-count.is-warning { color: #a65300; }
+:where(.experiment-shell) .discovery-toggle-count.is-fault { color: #b91c1c; }
+:root[data-theme="dark"] :where(.experiment-shell) .discovery-toggle-count.is-warning, [data-theme="dark"] :where(.experiment-shell) .discovery-toggle-count.is-warning { color: #fbbf24; }
+:root[data-theme="dark"] :where(.experiment-shell) .discovery-toggle-count.is-fault, [data-theme="dark"] :where(.experiment-shell) .discovery-toggle-count.is-fault { color: #f87171; }
+:where(.experiment-shell) .discovery-toggle-count[data-coverage="limited"]::after { content: "•"; color: #a65300; font-size: .9em; }
+:where(.experiment-shell) .discovery-toggle-count[data-busy="true"] > svg { animation: discovery-network-pulse 1.2s ease-in-out infinite; }
+:where(.experiment-shell) .discovery-toggle-count[hidden] { display: none; }
+@keyframes discovery-network-pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) {
+  :where(.experiment-shell) .discovery-toggle-count[data-busy="true"] > svg { animation: none; }
+  :where(.experiment-shell) .discovery-toggle-count[data-busy="true"] > b::after { content: "…"; }
+}
+.experiment-shell [data-discovery-toggle] > svg { order: -1; flex: none; width: 1em; height: 1em; }
+.experiment-shell .discovery-panel { inline-size: min(27rem, calc(100% - 20px)); }
+:where(.experiment-shell) .discovery-panel { --discovery-inline-margin: .625rem; z-index: 7; inset-inline-start: 10px; gap: .6rem; overflow: auto; overscroll-behavior: contain; scroll-padding-block: 3rem; pointer-events: auto; }
+:where(.experiment-shell) .discovery-panel > * { flex: 0 0 auto; min-inline-size: 0; }
+:where(.experiment-shell) .discovery-panel > :not(header, nav) { margin-inline: var(--discovery-inline-margin); }
+:where(.experiment-shell) .discovery-panel::after { content: ''; }
+.experiment-shell section[data-discovery-panel][hidden] { display: none !important; }
+:where(.experiment-shell) .discovery-panel-header { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .5rem; position: sticky; top: 0; background: inherit; z-index: 2; }
+:where(.experiment-shell) .discovery-panel-header h2 { flex: 1 1 auto; min-inline-size: 0; overflow-wrap: anywhere; }
+:where(.experiment-shell) .discovery-panel-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: .25rem .5rem; max-inline-size: 100%; margin-inline-start: auto; }
+:where(.experiment-shell) .discovery-panel-actions button { flex: none; }
+:where(.experiment-shell) .discovery-refresh[aria-disabled="true"] { opacity: .6; }
+:where(.experiment-shell) .discovery-refresh[aria-busy="true"] { cursor: progress; }
+:where(.experiment-shell) .discovery-check-controls[hidden] { display: none; }
+:where(.experiment-shell) .discovery-check-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .3rem .6rem; font-size: .72rem; }
+:where(.experiment-shell) .discovery-background { position: relative; display: flex; align-items: center; gap: .35rem; cursor: pointer; }
+:where(.experiment-shell) .discovery-background input { position: absolute; inset: 0; margin: 0; inline-size: 100%; block-size: 100%; opacity: 0; cursor: inherit; }
+:where(.experiment-shell) .discovery-switch-track { display: inline-flex; align-items: center; inline-size: 1.8rem; block-size: 1rem; padding: .12rem; border: 1px solid rgb(var(--nodel-muted)); border-radius: 999px; }
+:where(.experiment-shell) .discovery-switch-track::before { content: ''; inline-size: .65rem; block-size: .65rem; border: 1px solid currentColor; border-radius: 50%; background: currentColor; }
+:where(.experiment-shell) .discovery-background input:checked + .discovery-switch-track { justify-content: end; color: rgb(var(--nodel-accent)); }
+:where(.experiment-shell) .discovery-background input:focus-visible + .discovery-switch-track { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 2px; }
+:where(.experiment-shell) .discovery-background:has(input:disabled) { cursor: not-allowed; }
+:where(.experiment-shell) .discovery-check-times { display: inline-flex; align-items: center; gap: .25rem; color: rgb(var(--nodel-muted)); }
+:where(.experiment-shell) .discovery-check-times svg { inline-size: .8rem; block-size: .8rem; }
+:where(.experiment-shell) .discovery-diagnostics-summary { color: rgb(var(--nodel-muted)); font-size: .72rem; line-height: 1.4; }
+:where(.experiment-shell) .discovery-info .discovery-total { font-weight: 650; font-variant-numeric: tabular-nums; }
+:where(.experiment-shell) .discovery-inventory-status { color: rgb(var(--nodel-muted)); font-size: .75rem; font-weight: 650; }
+:where(.experiment-shell) .discovery-strip { display: flex; block-size: .7rem; overflow: hidden; border: 1px solid rgb(var(--nodel-border)); border-radius: 999px; background: rgb(var(--nodel-surface-raised)); }
+:where(.experiment-shell) .discovery-segment { min-inline-size: 2px; }
+:where(.experiment-shell) .discovery-segment.is-read { background: rgb(var(--nodel-accent)); }
+:where(.experiment-shell) .discovery-segment.is-partial { background: #d97706; }
+:where(.experiment-shell) .discovery-segment.is-unreachable { background: #b91c1c; }
+:where(.experiment-shell) .discovery-segment.is-no-route { background: #9a6700; }
+:where(.experiment-shell) .discovery-segment:is(.is-invalid, .is-lookup-failed) { background: #7c3aed; }
+:where(.experiment-shell) .discovery-segment.is-unresolved { background: #64748b; }
+:where(.experiment-shell) .discovery-segment.is-pending { background: #64748b; background-image: repeating-linear-gradient(135deg, transparent 0 4px, rgb(255 255 255 / .3) 4px 6px); }
+:where(.experiment-shell) .discovery-issues-title { margin: 0 0 .25rem; font-size: .85rem; }
+:where(.experiment-shell) .discovery-issues-title span { color: rgb(var(--nodel-muted)); font-size: .75rem; font-weight: 500; }
+:where(.experiment-shell) .discovery-issues { display: grid; margin: 0; padding: 0; list-style: none; }
+:where(.experiment-shell) .discovery-issues > li { display: grid; gap: .2rem; min-inline-size: 0; padding-block: .35rem; border-top: 1px solid rgb(var(--nodel-border)); }
+:where(.experiment-shell) .discovery-issue-heading { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: .5rem; min-inline-size: 0; }
+:where(.experiment-shell) .discovery-issue-icon svg { inline-size: .9rem; block-size: .9rem; }
+:where(.experiment-shell) .discovery-issue-icon[data-icon="binding-fault"] { color: rgb(var(--nodel-danger)); }
+:where(.experiment-shell) .discovery-issue-name { justify-self: start; min-inline-size: 0; max-inline-size: 100%; min-block-size: 1.5rem; text-align: start; font-size: .8rem; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; }
+:where(.experiment-shell) .discovery-issue-name:is(:hover, :focus-visible) { text-decoration: underline; }
+:where(.experiment-shell) .discovery-node-text { display: grid; grid-template-columns: minmax(0, 1fr); min-inline-size: 0; gap: .25rem; }
+:where(.experiment-shell) .discovery-node-text span { color: rgb(var(--nodel-muted)); font-size: .72rem; line-height: 1.35; overflow-wrap: anywhere; }
+:where(.experiment-shell) .discovery-issues [data-issue-faults] { font-size: .75rem; }
+:where(.experiment-shell) .discovery-issues .nodel-collapse-label { flex-shrink: 1; overflow-wrap: anywhere; }
+:where(.experiment-shell) .discovery-issues .nodel-collapse-content { padding: .25rem; }
+:where(.experiment-shell) .discovery-faults { display: grid; grid-template-columns: minmax(0, 1fr); min-inline-size: 0; }
+:where(.experiment-shell) .discovery-faults button { min-inline-size: 0; white-space: normal; overflow-wrap: anywhere; text-align: start; justify-content: start; }
+:where(.experiment-shell) .discovery-faults button:focus-visible { z-index: 1; }
+:where(.experiment-shell) .discovery-pagination { display: flex; align-items: center; justify-content: center; gap: .5rem; padding: .35rem; border-top: 1px solid rgb(var(--nodel-border)); position: sticky; bottom: 0; background: inherit; z-index: 1; }
+:where(.experiment-shell) :is(.discovery-pagination[hidden], .discovery-issues[hidden], .discovery-issues [hidden], .discovery-empty:empty) { display: none; }
+:where(.experiment-shell) .discovery-pagination button:disabled { opacity: .5; cursor: not-allowed; }
+:where(.experiment-shell) .discovery-empty { margin: 0; color: rgb(var(--nodel-muted)); font-size: .8rem; }
+:where(.experiment-shell) .discovery-feedback { flex: 0 0 100%; min-inline-size: 0; margin: 0; color: rgb(var(--nodel-danger)); font-size: .8rem; overflow-wrap: anywhere; }
+:where(.experiment-shell) .discovery-feedback:empty { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
+:where(.experiment-shell) .discovery-feedback [data-issue-full-name] { display: block; color: rgb(var(--nodel-fg)); user-select: text; }
+:where(.experiment-shell) :is(.discovery-panel-header button, .discovery-issues button, .discovery-issues summary, .discovery-panel input, .discovery-pagination button):focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 2px; }
+:where(.experiment-shell) .discovery-inspection { display: grid; gap: .35rem; }
+:where(.experiment-shell) .discovery-inspection-track { display: flex; align-items: center; gap: .45rem; }
+:where(.experiment-shell) .discovery-inspection-track .discovery-strip { flex: 1 1 auto; min-inline-size: 0; }
+:where(.experiment-shell) .discovery-inspection-track [data-discovery-pending] { color: rgb(var(--nodel-muted)); font-size: .72rem; font-variant-numeric: tabular-nums; }
+:where(.experiment-shell) :is(.discovery-inspection-rows, .discovery-health) { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .35rem; }
+:where(.experiment-shell) :is(.discovery-result, .discovery-health-tile) { display: grid; grid-template-rows: auto 1fr; justify-items: center; align-items: start; gap: .1rem; min-inline-size: 0; padding: .3rem .2rem; border: 1px solid rgb(var(--nodel-border)); border-radius: var(--nodel-radius-control); color: rgb(var(--nodel-fg)); font-size: .75rem; font-variant-numeric: tabular-nums; line-height: 1.25; text-align: center; overflow-wrap: anywhere; }
+:where(.experiment-shell) .discovery-result { background: rgb(var(--nodel-surface)); }
+:where(.experiment-shell) .discovery-result strong { font-weight: 550; }
+:where(.experiment-shell) :is(.discovery-result, .discovery-health-tile) b { grid-row: 1; font-size: .95rem; }
+:where(.experiment-shell) .discovery-result.is-action { cursor: pointer; }
+:where(.experiment-shell) .discovery-result.is-action:is(:hover, [aria-pressed="true"]) { border-color: rgb(var(--nodel-accent)); }
+:where(.experiment-shell) .discovery-result.is-danger b { color: rgb(var(--nodel-danger)); }
+:where(.experiment-shell) .discovery-summary-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .3rem; }
+:where(.experiment-shell) .discovery-issue-filters { display: flex; flex-wrap: wrap; gap: .2rem; }
+:where(.experiment-shell) :is(.discovery-issue-filters button, .discovery-summary-controls > button) { min-height: 2rem; padding-inline: .45rem; font-size: .72rem; }
+:where(.experiment-shell) .discovery-issue-filters button[aria-pressed="true"] { color: rgb(var(--nodel-accent)); border-color: rgb(var(--nodel-accent)); }
+:where(.experiment-shell) .discovery-summary-controls [hidden] { display: none; }
+:where(.experiment-shell) .discovery-failure-breakdown { display: flex; flex-wrap: wrap; gap: .25rem; }
+:where(.experiment-shell) :is(.discovery-failure-breakdown[hidden], .discovery-failure-breakdown [hidden]) { display: none; }
+:where(.experiment-shell) .discovery-failure-breakdown button { min-height: 1.8rem; padding: .15rem .4rem; font-size: .69rem; }
+:where(.experiment-shell) .discovery-wire-sample { position: relative; display: inline-grid; flex: none; inline-size: 1.15rem; align-content: center; gap: .15rem; }
+:where(.experiment-shell) .discovery-wire-sample .canvas-map-key-line { border-block-start-width: 2px; border-color: rgb(var(--nodel-muted)); }
+:where(.experiment-shell) .discovery-wire-sample [data-wire-ink="action"] { border-color: rgb(var(--nodel-topology-action)); }
+:where(.experiment-shell) .discovery-wire-sample [data-wire-ink="event"] { border-color: rgb(var(--nodel-topology-event)); }
+:where(.experiment-shell) .discovery-wire-sample [data-wire-ink="danger"] { border-color: rgb(var(--nodel-danger)); }
+:where(.experiment-shell) .discovery-wire-fault { position: absolute; inset-inline-end: 0; inset-block-start: 50%; translate: 0 -50%; padding-inline: .1rem; color: rgb(var(--nodel-danger)); background: rgb(var(--nodel-surface)); line-height: 1; font-weight: 750; }
+:where(.experiment-shell) .discovery-health-tile { background: transparent; }
+:where(.experiment-shell) .discovery-health-tile:is(button) { cursor: pointer; }
+:where(.experiment-shell) .discovery-health-tile:is(button):is(:hover, [aria-pressed="true"]) { border-color: rgb(var(--nodel-accent)); }
+:where(.experiment-shell) .discovery-health-label { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: .1rem .25rem; min-inline-size: 0; color: rgb(var(--nodel-muted)); font-size: .69rem; }
+:where(.experiment-shell) .discovery-health-label > span { min-inline-size: 0; }
+:where(.experiment-shell) .discovery-health-tile[data-health-tile="faults"] b { color: rgb(var(--nodel-danger)); }
+:where(.experiment-shell) .discovery-health:is([data-mode="unavailable"], [data-mode="health-disabled"], [data-mode="refresh-disabled"], [data-mode="no-eligible-bindings"], [data-mode="loading"])::after { grid-column: 1 / -1; color: rgb(var(--nodel-muted)); font-size: .7rem; }
+:where(.experiment-shell) .discovery-health[data-mode="unavailable"]::after { content: "Binding health unavailable"; }
+:where(.experiment-shell) .discovery-health[data-mode="health-disabled"]::after { content: "Binding health checks disabled"; }
+:where(.experiment-shell) .discovery-health[data-mode="refresh-disabled"]::after { content: "Refresh disabled"; }
+:where(.experiment-shell) .discovery-health[data-mode="no-eligible-bindings"]::after { content: "No eligible bindings to check"; }
+:where(.experiment-shell) .discovery-health[data-mode="loading"]::after { content: "Binding checks loading"; }
+:where(.experiment-shell) .discovery-info, :where(.experiment-shell) .discovery-panel [data-map-disclosure] { font-size: .75rem; }
+:where(.experiment-shell) .discovery-info:not([open]), :where(.experiment-shell) .discovery-info > details > summary { display: none; }
+:where(.experiment-shell) .discovery-info .nodel-collapse-content, :where(.experiment-shell) .discovery-panel [data-map-disclosure] .nodel-collapse-content { padding: .25rem .5rem .5rem; }
+:where(.experiment-shell) .discovery-info p, :where(.experiment-shell) .discovery-map-help { margin: .25rem 0; color: rgb(var(--nodel-muted)); line-height: 1.4; }
+:where(.experiment-shell) .discovery-panel [data-discovery-warnings] { border-inline-start: 2px solid #d97706; padding-inline-start: .4rem; }
+:where(.experiment-shell) .discovery-panel [data-discovery-warnings][hidden] { display: none; }
+:where(.experiment-shell) .discovery-panel [data-discovery-warning-body] p { margin: .25rem 0; font-size: .72rem; line-height: 1.35; }
+:where(.experiment-shell) .discovery-panel [data-map-disclosure] { min-inline-size: 0; }
+:where(.experiment-shell) .discovery-panel [data-map-disclosure] table { inline-size: 100%; min-inline-size: 0; }
+:where(.experiment-shell) .discovery-panel :is([data-issue-filter], [data-failure-reason]):focus-visible { outline: 2px solid rgb(var(--nodel-accent)); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+  :where(.experiment-shell) .discovery-segment { transition: none; }
+}
+@media (forced-colors: active) {
+  :where(.experiment-shell) .discovery-segment { border-inline-end: 1px solid Canvas; }
+  :where(.experiment-shell) :is(.discovery-panel-header button, .discovery-issues button, .discovery-issues summary, .discovery-panel input, .discovery-pagination button):focus-visible { outline-color: Highlight; }
+}
+/* Wrapped controls can exceed the scroll padding reserved for keyboard focus.
+   Use the canvas width so this also applies to zoomed and hosted sheets. */
+@container (max-width: 20rem) {
+  :where(.experiment-shell) :is(.discovery-panel-header, .discovery-pagination) { position: static; }
+}
+@media (max-height: 31rem) {
+  :where(.experiment-shell) :is(.discovery-panel-header, .discovery-pagination) { position: static; }
+}
+:where(.experiment-shell) .discovery-map-stats { inline-size: calc(100% - 2 * var(--discovery-inline-margin)); table-layout: fixed; border-collapse: collapse; font-size: .82rem; font-variant-numeric: tabular-nums; }
+:where(.experiment-shell) .discovery-map-stats caption { text-align: left; font-weight: 600; }
+:where(.experiment-shell) .discovery-map-stats :is(th, td) { padding: .2rem .2rem; }
+:where(.experiment-shell) .discovery-map-stats thead th { text-align: right; font-size: .72rem; line-height: 1.1; font-weight: 500; white-space: normal; }
+:where(.experiment-shell) .discovery-map-stats thead th:first-child, :where(.experiment-shell) .discovery-map-stats tbody th { width: 30%; }
+:where(.experiment-shell) .discovery-map-stats thead th:first-child, :where(.experiment-shell) .discovery-map-stats tbody th { text-align: left; }
+:where(.experiment-shell) .discovery-map-stats tbody td { text-align: right; white-space: nowrap; }

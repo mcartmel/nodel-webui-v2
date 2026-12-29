@@ -1,0 +1,17 @@
+{
+  "provenance": {
+    "commit": "19756071383d696682688ab436c77c0a1f80c783",
+    "path": "Synthetic BaseNode owner → REST.resolveRESTcall (GET branch equivalent) → Serialisation.serialise, JDK 21, UTC, socket permissions denied",
+    "inputs": "Actual NodelClientAction/NodelClientEvent rows: configured Empty, same-owner ResolutionFailure/Wired transitions, and unset. Joda clock fixed for timestamps; Nodel's positive sequence starts from JVM wall time. Body strings below are the original serializer output."
+  },
+  "remoteActions": {
+    "path": "/REST/remoteActions",
+    "bytes": 696,
+    "body": "{\"Main Link\":{\"action\":\"Start Playback\",\"argSeqNum\":0,\"bindingState\":\"Empty\",\"bindingStateSeqNum\":0,\"closed\":false,\"isUnbound\":false,\"name\":\"Main Link\",\"node\":\"Café (Room 2)\",\"nodelPoint\":\"Café (Room 2).Start Playback\"},\"Self Link\":{\"action\":\"Restart Show\",\"argSeqNum\":0,\"bindingState\":\"ResolutionFailure\",\"bindingStateSeqNum\":1797734054200,\"bindingStateTimestamp\":\"2025-01-01T00:00:00.000Z\",\"closed\":false,\"isUnbound\":false,\"name\":\"Self Link\",\"node\":\"Fixture Owner\",\"nodelPoint\":\"Fixture Owner.Restart Show\"},\"Unset\":{\"action\":\"unbound\",\"argSeqNum\":0,\"bindingState\":\"Empty\",\"bindingStateSeqNum\":0,\"closed\":false,\"isUnbound\":true,\"name\":\"Unset\",\"node\":\"unbound\",\"nodelPoint\":\"unbound.unbound\"}}"
+  },
+  "remoteEvents": {
+    "path": "/REST/remoteEvents",
+    "bytes": 596,
+    "body": "{\"Main Link\":{\"argSeq\":0,\"bindingState\":\"Empty\",\"closed\":false,\"event\":\"Playback Ended\",\"eventPoint\":\"Playback Ended\",\"name\":\"Main Link\",\"node\":\"Café (Room 2)\",\"status\":\"Empty\",\"statusSeq\":0},\"Self Link\":{\"argSeq\":0,\"bindingState\":\"Wired\",\"closed\":false,\"event\":\"Show Ready\",\"eventPoint\":\"Show Ready\",\"name\":\"Self Link\",\"node\":\"Fixture Owner\",\"status\":\"Wired\",\"statusSeq\":1797734054201,\"statusTimestamp\":\"2025-01-01T00:00:00.000Z\"},\"Unset\":{\"argSeq\":0,\"bindingState\":\"Empty\",\"closed\":false,\"event\":\"unbound\",\"eventPoint\":\"unbound\",\"name\":\"Unset\",\"node\":\"unbound\",\"status\":\"Empty\",\"statusSeq\":0}}"
+  }
+}

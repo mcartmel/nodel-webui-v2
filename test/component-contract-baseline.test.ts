@@ -130,7 +130,8 @@ describe('Stage 1 reviewed component API baseline', () => {
         'elements.nodel-page.attributes.background-image: added',
         'elements.nodel-page.attributes.background-pattern-scale: added',
         'elements.nodel-page.attributes.background-pattern-strength: added',
-        'elements.nodel-page.attributes.background-pattern: added'
+        'elements.nodel-page.attributes.background-pattern: added',
+        'elements.nodel-topology: added'
       ],
       informational: [
         'elements.nodel-fader.attributes.compound-align.description: changed',

@@ -658,6 +658,27 @@ test.describe('retained control and layout parity', () => {
     expect(vertical.bottom).toBeGreaterThan(0);
   });
 
+  test('keeps mixer borders and keyboard focus visible in increased contrast', async ({ page }) => {
+    await page.emulateMedia({ contrast: 'more', forcedColors: 'none' });
+    const [fader] = await mountMixerFaders(page);
+    const track = fader.getByRole('slider');
+    expect(await track.evaluate((element) => {
+      const foreground = `rgb(${getComputedStyle(element).getPropertyValue('--nodel-fg').trim().split(/\s+/).join(', ')})`;
+      const slot = getComputedStyle(element, '::before');
+      const cap = getComputedStyle(element.querySelector('.nodel-fader-thumb')!);
+      return {
+        trackWidth: getComputedStyle(element).borderTopWidth,
+        slotBorder: slot.borderTopColor === foreground && slot.borderTopWidth !== '0px',
+        capBorder: cap.borderTopColor === foreground && cap.borderTopWidth !== '0px'
+      };
+    })).toEqual({ trackWidth: '0px', slotBorder: true, capBorder: true });
+
+    await fader.getByRole('button', { name: 'Decrease' }).focus();
+    await page.keyboard.press('Tab');
+    await expect(track).toBeFocused();
+    await expect(track).toHaveCSS('outline-width', '3px');
+  });
+
   test('keeps mixer slot, cap, and focus distinct in forced colours', async ({ page }, testInfo) => {
     test.skip(testInfo.project.name !== 'chromium-forced-colors', 'Forced-colour checks run in the dedicated project.');
     const [fader] = await mountMixerFaders(page);
@@ -686,8 +707,12 @@ test.describe('retained control and layout parity', () => {
         stripeAdjust: stripe.forcedColorAdjust
       };
     });
-    for (const colorScheme of ['light', 'dark'] as const) {
-      await page.emulateMedia({ forcedColors: 'active', colorScheme });
+    for (const { colorScheme, contrast: preferredContrast } of [
+      { colorScheme: 'light', contrast: 'no-preference' },
+      { colorScheme: 'dark', contrast: 'no-preference' },
+      { colorScheme: 'dark', contrast: 'more' }
+    ] as const) {
+      await page.emulateMedia({ forcedColors: 'active', colorScheme, contrast: preferredContrast });
       const colours = await readColours();
       expect(colours.thumb).toBe(colours.canvas);
       expect(colours.thumbBorder).toBe(colours.canvasText);

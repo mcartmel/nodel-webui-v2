@@ -22,6 +22,14 @@
 
 ### Performance Budget Evidence
 
+- `APPROVED_TOPOLOGY_MAIN_UI_2026-12-29`: The user-visible read-only Topology
+  tab activates lazily; its map assets and licences are included in the complete
+  `v2/` inventory. The fresh public baseline at `d95b6bf` measured `11401227`
+  raw / `2757642` gzip bytes, and the new integration measured `12498229` /
+  `3114222`. Only `dist-v2-inventory` is updated to those measured values, with
+  approximately two-percent rounded headroom (maxima `12749000` / `3177000`);
+  every other metric and budget remains unchanged.
+- Rationale: The approved read-only Topology tab adds lazily activated map assets and licences. Fresh public baseline d95b6bf measured dist-v2-inventory at 11401227 raw / 2757642 gzip bytes; the new integration measured 12498229 / 3114222. Update only dist-v2-inventory to the measured new baseline with approximately 2% rounded headroom (maxima 12749000 raw / 3177000 gzip); preserve every other metric and budget.
 - `APPROVED_CATALOGUE_COPY_CSS_2026-11-17`: After removing the unused icon
   descendant rule and consolidating the copy-overlay state selectors, the local
   preview measured `187828` raw / `24046` gzip bytes, down

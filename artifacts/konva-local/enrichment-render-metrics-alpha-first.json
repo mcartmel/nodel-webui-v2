@@ -1,0 +1,21 @@
+{
+  "initialMountFirstActualKonvaDrawAtMs": 3031.3,
+  "firstOwner": {
+    "name": "Alpha",
+    "completionToVisibleKonvaDrawMs": 20.3,
+    "drawMethod": "fill"
+  },
+  "secondOwner": {
+    "name": "Beta",
+    "completionToVisibleKonvaDrawMs": 20.7,
+    "drawMethod": "stroke"
+  },
+  "responseOrder": [
+    "Alpha",
+    "Beta"
+  ],
+  "initialMountedShapes": 38,
+  "retainedExistingShapes": 38,
+  "touchedExistingShapes": 7,
+  "insertedShapes": 19
+}

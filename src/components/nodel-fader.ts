@@ -96,16 +96,7 @@ export class NodelFader extends HTMLElement {
     this.ensureShell();
     this.render();
     this.syncSignalSubscription();
-    this.trackNode?.addEventListener('pointerdown', this.handlePointerDown);
-    this.trackNode?.addEventListener('keydown', this.handleKeyDown);
-    this.decreaseNode?.addEventListener('pointerdown', this.handleDecreasePointerDown);
-    this.increaseNode?.addEventListener('pointerdown', this.handleIncreasePointerDown);
-    this.decreaseNode?.addEventListener('pointerup', this.handleNudgePointerUp);
-    this.increaseNode?.addEventListener('pointerup', this.handleNudgePointerUp);
-    this.decreaseNode?.addEventListener('pointercancel', this.handleNudgePointerUp);
-    this.increaseNode?.addEventListener('pointercancel', this.handleNudgePointerUp);
-    this.decreaseNode?.addEventListener('click', this.preventClick);
-    this.increaseNode?.addEventListener('click', this.preventClick);
+    this.bindControls(true);
   }
 
   disconnectedCallback() {
@@ -114,19 +105,26 @@ export class NodelFader extends HTMLElement {
     this.liveEmitter?.cancel();
     this.liveEmitter = null;
     this.liveEmitterInterval = null;
-    this.trackNode?.removeEventListener('pointerdown', this.handlePointerDown);
-    this.trackNode?.removeEventListener('keydown', this.handleKeyDown);
-    this.decreaseNode?.removeEventListener('pointerdown', this.handleDecreasePointerDown);
-    this.increaseNode?.removeEventListener('pointerdown', this.handleIncreasePointerDown);
-    this.decreaseNode?.removeEventListener('pointerup', this.handleNudgePointerUp);
-    this.increaseNode?.removeEventListener('pointerup', this.handleNudgePointerUp);
-    this.decreaseNode?.removeEventListener('pointercancel', this.handleNudgePointerUp);
-    this.increaseNode?.removeEventListener('pointercancel', this.handleNudgePointerUp);
-    this.decreaseNode?.removeEventListener('click', this.preventClick);
-    this.increaseNode?.removeEventListener('click', this.preventClick);
+    this.bindControls(false);
     this.clearNudgeTimers();
     this.nudgePointerId = null;
     this.clearDrag();
+  }
+
+  private bindControls(connect: boolean) {
+    const listen = <K extends keyof HTMLElementEventMap>(element: HTMLElement | null, type: K, listener: (event: HTMLElementEventMap[K]) => void) => {
+      if (connect) element?.addEventListener(type, listener);
+      else element?.removeEventListener(type, listener);
+    };
+    listen(this.trackNode, 'pointerdown', this.handlePointerDown);
+    listen(this.trackNode, 'keydown', this.handleKeyDown);
+    listen(this.decreaseNode, 'pointerdown', this.handleDecreasePointerDown);
+    listen(this.increaseNode, 'pointerdown', this.handleIncreasePointerDown);
+    for (const button of [this.decreaseNode, this.increaseNode]) {
+      listen(button, 'pointerup', this.handleNudgePointerUp);
+      listen(button, 'pointercancel', this.handleNudgePointerUp);
+      listen(button, 'click', this.preventClick);
+    }
   }
 
   attributeChangedCallback() {

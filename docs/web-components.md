@@ -116,6 +116,7 @@ The backdrop remains fixed while page content scrolls. Brightness applies only t
 - `nodel-params`: schema-driven current-node parameter editor.
 - `nodel-bindings`: current-node remote binding workbench.
 - `nodel-editor`: current-node file and recipe editor.
+- `nodel-topology`: thin read-only topology adapter used by the `nodes.html` Topology page. The host page lifecycle owns activation, suspension, and discovery; its map-specific internal stylesheet and map runtime load only on activation.
 - `nodel-toast-host`: app-level notification host, created automatically by `nodel-app`.
 - `nodel-confirm-host`: app-level confirmation dialog host, created automatically by `nodel-app`.
 - `nodel-connectivity-host`: app-level host-connectivity presentation, created automatically by `nodel-app`.
@@ -124,6 +125,14 @@ The backdrop remains fixed while page content scrolls. Brightness applies only t
 ### Admin Control Density
 
 The six eligible hosts are `nodel-console`, `nodel-actsig`, `nodel-log`, `nodel-params`, `nodel-bindings`, and `nodel-editor`. Each defaults to compact 36px controls. Add `class="nodel-controls-compact"` to explicitly select that same 36px size, or `class="nodel-controls-touch"` for 56px controls. Put the class on each supported component host; classes on arbitrary wrappers do not change nested component controls. If both classes are present, touch sizing wins. Prefer specifying only one class. There is no density attribute, persistence, or automatic device/viewport switching.
+
+### Host Topology Page
+
+The core `nodes.html` navigation is **Locals → Network → Topology → Diagnostics**, with Locals still selected by default. `/nodes.html#Topology` selects the integrated read-only map. `nodel-page` supplies the navigation title and hash, so the topology page does not need an extra visible heading. `nodel-topology` is a core lazy component, but its small adapter is not the map itself: map markup, its internal map-specific stylesheet, and renderer/session modules are loaded only when the page is active, owned, and online. No map work starts merely because the hidden element was found in initial markup.
+
+The host map performs progressive, zero-wait local discovery from real Nodel data. It has no synthetic/demo graph or fixture query parameter. Switching to another page pauses the session, discovery, drawing, and input without discarding the in-document view; returning resumes pending/due work and does not force a full rescan just because the page changed. The map is read-only with respect to Nodel configuration; layout edits are local browser state.
+
+Browser-local hosted state is keyed to the pathname `/nodes.html`, not the navigation hash or Network filter. It is isolated from standalone experiment storage: there is no automatic read, copy, alias, migration, or rollout implied. For intentional transfer, use **More → Import / export layout**. Area-free layouts use portable format v2; layouts containing areas require a v3-aware client. Import is an explicit reviewed merge with confirmation and backup safeguards, not a discovery source.
 
 ```html
 <!-- Compact administration controls by default -->

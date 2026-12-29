@@ -6,6 +6,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import packageMetadata from './package.json';
 import { serializeComponentContract } from './src/component-contract/serialize';
 import { bundleGraphPlugin } from './scripts/bundle-graph.mjs';
+import { topologyLicenseAssetsPlugin } from './scripts/topology-license-assets.mjs';
 import { maxIconIndexBytes, validateIconArtifact, validateIconArtifactFiles } from './scripts/icon-artifact.mjs';
 
 const projectRoot = dirname(fileURLToPath(import.meta.url));
@@ -122,7 +123,7 @@ export function createViteConfig(mode = 'public'): UserConfig {
   const bundleGraphPath = resolve(projectRoot, proLocalBuild ? 'build/pro-reports/bundle-graph.json' : 'build/bundle-graph.json');
   return {
     base: './',
-    plugins: [iconAssetsPlugin({ iconProfile, iconAssetRoot, proLocalBuild }), componentContractPlugin(), cssBeforeEntryScriptPlugin(), bundleGraphPlugin(projectRoot, resolve(projectRoot, outputRoot), bundleGraphPath)],
+    plugins: [iconAssetsPlugin({ iconProfile, iconAssetRoot, proLocalBuild }), componentContractPlugin(), topologyLicenseAssetsPlugin(projectRoot), cssBeforeEntryScriptPlugin(), bundleGraphPlugin(projectRoot, resolve(projectRoot, outputRoot), bundleGraphPath)],
     server: {
       host: '0.0.0.0'
     },

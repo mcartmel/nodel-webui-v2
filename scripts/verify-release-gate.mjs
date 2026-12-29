@@ -3,6 +3,7 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseStrictArgs, validateComponentContractArtifact } from './deployment-contract.mjs';
 import { maxIconIndexBytes, validateIconArtifact, validateIconArtifactFiles } from './icon-artifact.mjs';
+import { verifyTopologyReleaseAssets } from './topology-release-assets.mjs';
 
 const dist = resolve(process.cwd(), 'dist');
 const entryPages = ['components.html', 'index.htm', 'nodel.html', 'nodes.html', 'toolkit.html'];
@@ -109,6 +110,10 @@ export async function verifyReleaseGate({ distRoot = dist, expectedIconProfile =
       throw new Error(`Build contains retired page ${retired}`);
     }
   }
+
+  const projectRoot = process.cwd();
+  const graphPath = resolve(projectRoot, expectedIconProfile === 'pro-local' ? 'build/pro-reports/bundle-graph.json' : 'build/bundle-graph.json');
+  await verifyTopologyReleaseAssets({ projectRoot, distRoot, graphPath });
 
 }
 

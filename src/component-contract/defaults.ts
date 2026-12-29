@@ -1,7 +1,13 @@
 import type { NodelAttributeDefinition } from './types';
 
-
 export type AttributeDefaultMetadata = Pick<NodelAttributeDefinition, 'defaultValue' | 'defaultDescription'>;
+
+const responsiveBreakpoints = ['sm', 'md', 'lg', 'xl', '2xl'];
+const responsiveDefaults = Object.fromEntries<AttributeDefaultMetadata>(responsiveBreakpoints.flatMap((breakpoint) => [
+  [`nodel-column.${breakpoint}`, { defaultDescription: breakpoint === 'sm' ? 'No override: inherits the base span.' : 'No override: inherits the preceding breakpoint span.' }],
+  [`nodel-column.${breakpoint}-order`, { defaultDescription: breakpoint === 'sm' ? 'No override: inherits the base order.' : 'No override: inherits the preceding breakpoint order.' }],
+  [`nodel-control-grid.${breakpoint}`, { defaultDescription: breakpoint === 'sm' ? 'No override: inherits the base column count.' : 'No override: inherits the preceding breakpoint column count.' }]
+]));
 
 // Only record a default when omission has defined runtime behaviour. Unconfigured inputs remain absent.
 export const attributeDefaultMetadata: Record<string, AttributeDefaultMetadata> = {
@@ -29,22 +35,8 @@ export const attributeDefaultMetadata: Record<string, AttributeDefaultMetadata> 
   'nodel-group.surface': { defaultValue: 'card' },
   'nodel-group.padding': { defaultValue: 'default' },
   'nodel-group.fill': { defaultValue: 'false' },
-  'nodel-column.sm': { defaultDescription: 'No override: inherits the base span.' },
-  'nodel-column.md': { defaultDescription: 'No override: inherits the preceding breakpoint span.' },
-  'nodel-column.lg': { defaultDescription: 'No override: inherits the preceding breakpoint span.' },
-  'nodel-column.xl': { defaultDescription: 'No override: inherits the preceding breakpoint span.' },
-  'nodel-column.2xl': { defaultDescription: 'No override: inherits the preceding breakpoint span.' },
   'nodel-column.order': { defaultValue: '0' },
-  'nodel-column.sm-order': { defaultDescription: 'No override: inherits the base order.' },
-  'nodel-column.md-order': { defaultDescription: 'No override: inherits the preceding breakpoint order.' },
-  'nodel-column.lg-order': { defaultDescription: 'No override: inherits the preceding breakpoint order.' },
-  'nodel-column.xl-order': { defaultDescription: 'No override: inherits the preceding breakpoint order.' },
-  'nodel-column.2xl-order': { defaultDescription: 'No override: inherits the preceding breakpoint order.' },
-  'nodel-control-grid.sm': { defaultDescription: 'No override: inherits the base column count.' },
-  'nodel-control-grid.md': { defaultDescription: 'No override: inherits the preceding breakpoint column count.' },
-  'nodel-control-grid.lg': { defaultDescription: 'No override: inherits the preceding breakpoint column count.' },
-  'nodel-control-grid.xl': { defaultDescription: 'No override: inherits the preceding breakpoint column count.' },
-  'nodel-control-grid.2xl': { defaultDescription: 'No override: inherits the preceding breakpoint column count.' },
+  ...responsiveDefaults,
   'nodel-control-grid.fill': { defaultValue: 'false' },
   'nodel-button.variant': { defaultValue: 'default' },
   'nodel-button.tone': { defaultValue: 'solid' },

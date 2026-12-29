@@ -34,6 +34,9 @@ describe('private build project fixture', () => {
         expect(await realpath(join(fixture.root, 'vite.config.ts'))).toBe(join(fixture.root, 'vite.config.ts'));
         expect(await realpath(join(fixture.root, 'scripts/pro-local-build.mjs'))).toBe(join(fixture.root, 'scripts/pro-local-build.mjs'));
         expect(await realpath(join(fixture.root, 'node_modules/vite/package.json'))).toBe(join(fixture.root, 'node_modules/vite/package.json'));
+        for (const path of ['LICENSE', 'THIRD-PARTY-NOTICES.md', 'security/license-policy.json']) {
+          expect(await lstat(join(fixture.root, path))).toBeTruthy();
+        }
       }
       await writeFile(join(firstFixture.root, 'dist-sentinel'), 'private');
       await expect(access(join(secondFixture.root, 'dist-sentinel'))).rejects.toThrow();

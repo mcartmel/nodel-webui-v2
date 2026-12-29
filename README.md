@@ -20,6 +20,8 @@ npm run dev
 
 The Vite development server exposes the source page entries. Features that call Nodel APIs require a compatible host and routing context.
 
+The [Konva topology canvas experiment](experiments/konva-browser/README.md) documents its isolated build, local-only scope, and browser validation.
+
 ## Validation
 
 ```sh

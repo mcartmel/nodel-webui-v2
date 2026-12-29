@@ -49,8 +49,15 @@ describe('nodel component loader', () => {
     expect(fallback.getAttribute('role')).toBe('alert');
     expect(fallback.className).toBe('nodel-component-fallback nodel-alert nodel-alert-danger nodel-alert-md');
     expect(fallback.textContent).not.toContain('private chunk');
-    expect(fallback.querySelector('[data-nodel-component-retry]')).not.toBeNull();
-    expect(fallback.querySelector('[data-nodel-component-reload]')).not.toBeNull();
+    expect(fallback.dataset.nodelComponentFallback).toBe(tag);
+    expect(fallback.dataset.nodelComponentAttempt).toBe('1');
+    const buttons = [...fallback.querySelectorAll('button')];
+    expect(buttons.map((button) => [button.type, button.className, button.textContent])).toEqual([
+      ['button', 'nodel-button nodel-button-danger', 'Retry'],
+      ['button', 'nodel-button nodel-button-ghost', 'Reload']
+    ]);
+    expect(required(buttons[0]).dataset.nodelComponentRetry).toBe(tag);
+    expect(required(buttons[1]).dataset.nodelComponentReload).toBe(tag);
     loader.dispose();
   });
 
@@ -120,6 +127,8 @@ describe('nodel component loader', () => {
     const retries = [...document.querySelectorAll<HTMLButtonElement>(`[data-nodel-component-retry="${tag}"]`)];
     required(retries[0]).click();
     expect(retries.every((button) => button.disabled)).toBe(true);
+    expect([...document.querySelectorAll<HTMLElement>('.nodel-component-fallback')]
+      .map((fallback) => fallback.dataset.nodelComponentAttempt)).toEqual(['2', '2']);
     await vi.waitFor(() => expect(importer).toHaveBeenCalledTimes(2));
     resolveRetry?.();
     await vi.waitFor(() => expect(document.querySelectorAll('.nodel-component-fallback')).toHaveLength(0));
