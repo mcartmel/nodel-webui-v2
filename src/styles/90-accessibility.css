@@ -17,6 +17,8 @@
     .nodel-stepper-button,
     .nodel-pad-button,
     .nodel-fader-track,
+    .nodel-fader-track::before,
+    .nodel-fader-track[data-visual='mixer'] > .nodel-fader-thumb,
     .nodel-fader-nudge,
     .nodel-meter-track,
     .nodel-readout-visual,
@@ -86,7 +88,9 @@
     .nodel-toggle-track,
     .nodel-stepper-button,
     .nodel-pad-button,
-    .nodel-fader-track,
+    .nodel-fader-track[data-visual='default'],
+    .nodel-fader-track::before,
+    .nodel-fader-track[data-visual='mixer'] > .nodel-fader-thumb,
     .nodel-fader-nudge,
     .nodel-meter-track,
     .nodel-readout-visual,
@@ -140,6 +144,15 @@
       stroke: Highlight !important;
       stroke-width: 10 !important;
       forced-color-adjust: none;
+    }
+
+    .nodel-fader-track[data-visual='mixer'] {
+      forced-color-adjust: none;
+    }
+
+    .nodel-fader-track[data-visual='mixer'] > .nodel-fader-fill,
+    .nodel-fader-track[data-visual='mixer'] > .nodel-fader-thumb::after {
+      background: CanvasText;
     }
   }
 

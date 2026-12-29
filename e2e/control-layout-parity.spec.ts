@@ -1,8 +1,30 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
+import { PNG } from 'pngjs';
 
 async function openCatalogue(page: Page, pageId: string) {
   await page.goto(`/components.html#${pageId}`, { waitUntil: 'domcontentloaded' });
   await page.locator(`nodel-page[data-page-id="${pageId}"][active]`).waitFor();
+}
+
+async function mountMixerFaders(page: Page) {
+  await page.goto('/nodel.html', { waitUntil: 'domcontentloaded' });
+  await expect(page.locator('nodel-app')).toBeVisible();
+  await page.evaluate(() => {
+    const fixture = document.createElement('div');
+    fixture.dataset.geometryContract = 'mixer-faders';
+    fixture.style.cssText = 'position:fixed;left:1rem;right:1rem;top:1rem;display:flex;flex-direction:column;gap:1.5rem;z-index:100';
+    fixture.innerHTML = `
+      <nodel-fader visual="mixer" label="Vertical" nudge="5" value="50" style="width:8rem;height:20rem">
+        <nodel-meter value="25" label="Vertical meter"></nodel-meter>
+      </nodel-fader>
+      <nodel-fader visual="mixer" orientation="horizontal" label="Horizontal" nudge="5" value="50" style="height:8rem">
+        <nodel-meter orientation="horizontal" value="25" label="Horizontal meter"></nodel-meter>
+      </nodel-fader>
+    `;
+    document.body.append(fixture);
+  });
+  const fixture = page.locator('[data-geometry-contract="mixer-faders"]');
+  return [fixture.locator('nodel-fader:not([orientation])'), fixture.locator('nodel-fader[orientation="horizontal"]')] as const;
 }
 
 async function expectFocusIsNotClipped(control: Locator) {
@@ -402,5 +424,298 @@ test.describe('retained control and layout parity', () => {
     expect(geometry.horizontal.track.left).toBeCloseTo(geometry.horizontal.control.left, 0);
     expect(geometry.horizontal.track.right).toBeCloseTo(geometry.horizontal.control.right, 0);
     await expectFocusIsNotClipped(page.locator('[data-geometry-contract="vertical-fader-height"] nodel-group .nodel-fader-track'));
+  });
+
+  test('keeps mixer caps, slot fill, and below readout aligned on both axes', async ({ page }) => {
+    const faders = await mountMixerFaders(page);
+    for (const [index, fader] of faders.entries()) {
+      const track = fader.getByRole('slider');
+      for (const value of [0, 100, 50]) {
+        await fader.evaluate((host, next) => host.setAttribute('value', String(next)), value);
+        const geometry = await track.evaluate((element, vertical) => {
+          const track = element.getBoundingClientRect();
+          const thumb = element.querySelector('.nodel-fader-thumb')!;
+          const cap = thumb.getBoundingClientRect();
+          const fill = element.querySelector('.nodel-fader-fill')!.getBoundingClientRect();
+          const slot = getComputedStyle(element, '::before');
+          const stripe = getComputedStyle(thumb, '::after');
+          const capStyle = getComputedStyle(thumb);
+          const along = vertical ? 'height' : 'width';
+          const across = vertical ? 'width' : 'height';
+          const near = vertical ? 'top' : 'left';
+          const crossNear = vertical ? 'left' : 'top';
+          return {
+            // A rounded hit area can miss the corners despite a full-size bounding box.
+            edgeHits: [track.left + 1, track.right - 1].every((x) =>
+              [track.top + 1, track.bottom - 1].every((y) => element.contains(document.elementFromPoint(x, y)))),
+            hitWidth: track[across], capWidth: cap[across], capLength: cap[along], fillWidth: fill[across],
+            slotWidth: parseFloat(slot[across]), slotInset: parseFloat(slot[crossNear]),
+            stripeWidth: parseFloat(stripe[across]), stripeThickness: parseFloat(stripe[along]),
+            stripeOffset: parseFloat(stripe[near]) + parseFloat(capStyle[vertical ? 'borderTopWidth' : 'borderLeftWidth']),
+            crossOffset: cap[crossNear] + cap[across] / 2 - (track[crossNear] + track[across] / 2),
+            fillEnd: vertical ? fill.top : fill.right,
+            capCenter: cap[near] + cap[along] / 2,
+            travel: track[along] - 30,
+            origin: vertical ? track.bottom - 15 : track.left + 15
+          };
+        }, index === 0);
+        expect(geometry.edgeHits).toBe(true);
+        expect(geometry.hitWidth).toBeGreaterThanOrEqual(44);
+        expect(geometry.capWidth).toBeCloseTo(44, 0);
+        expect(geometry.capLength).toBeCloseTo(26, 0);
+        expect(geometry.fillWidth).toBeCloseTo(8, 0);
+        expect(geometry.slotWidth).toBeCloseTo(8, 0);
+        expect(geometry.slotInset + geometry.slotWidth / 2).toBeCloseTo(geometry.hitWidth / 2, 0);
+        expect(geometry.stripeWidth).toBeGreaterThan(26);
+        expect(geometry.stripeThickness).toBeCloseTo(2, 0);
+        expect(geometry.stripeOffset + geometry.stripeThickness / 2).toBeCloseTo(geometry.capLength / 2, 0);
+        expect(geometry.crossOffset).toBeCloseTo(0, 0);
+        expect(geometry.capCenter).toBeCloseTo(geometry.origin + (index === 0 ? -1 : 1) * value / 100 * geometry.travel, 0);
+        expect(geometry.fillEnd).toBeCloseTo(geometry.capCenter, 0);
+      }
+
+      await fader.getByRole('button', { name: 'Decrease' }).focus();
+      await page.keyboard.press('Tab');
+      await expect(track).toBeFocused();
+      await expectFocusIsNotClipped(track);
+
+      const readout = fader.locator('.nodel-fader-control > .nodel-fader-readout');
+      const meter = fader.locator('.nodel-fader-rail > nodel-meter');
+      const layout = () => fader.locator('.nodel-fader-control').evaluate((control) => {
+        const rect = control.getBoundingClientRect();
+        const readout = control.querySelector('.nodel-fader-readout')!.getBoundingClientRect();
+        const row = [...control.querySelectorAll('.nodel-fader-nudge, .nodel-fader-track')].map((child) => child.getBoundingClientRect());
+        return {
+          rowBottom: Math.max(...row.map((child) => child.bottom)),
+          rowTop: Math.min(...row.map((child) => child.top)),
+          bottom: rect.bottom, center: rect.left + rect.width / 2,
+          readoutTop: readout.top, readoutCenter: readout.left + readout.width / 2,
+          gap: parseFloat(getComputedStyle(control).rowGap)
+        };
+      });
+      await expect(meter).toBeVisible();
+      await expect(readout).toHaveText('50%');
+      await expect(readout).toHaveCSS('text-align', 'center');
+      const before = await layout();
+      expect(before.readoutTop - before.rowBottom).toBeCloseTo(before.gap, 0);
+      expect(before.readoutCenter).toBeCloseTo(before.center, 0);
+      if (index === 1) expect(before.rowBottom - before.rowTop).toBeCloseTo(44, 0);
+
+      await fader.getByRole('button', { name: 'Increase' }).click();
+      await expect(readout).toHaveText('55%');
+      const after = await layout();
+      expect(after.readoutTop).toBeCloseTo(before.readoutTop, 0);
+      expect(after.readoutCenter).toBeCloseTo(before.readoutCenter, 0);
+
+      await fader.evaluate((element) => element.setAttribute('readout', 'hide'));
+      await expect(readout).toBeHidden();
+      await expect(meter).toBeVisible();
+      await expect(track).toHaveAttribute('aria-valuetext', '55%');
+      const hidden = await layout();
+      expect(hidden.bottom - hidden.rowBottom).toBeCloseTo(0, 0);
+    }
+  });
+
+  test('drags the mixer cap from its overhang without a pointer-down jump', async ({ page }) => {
+    const faders = await mountMixerFaders(page);
+    for (const [index, fader] of faders.entries()) {
+      await fader.evaluate((element) => {
+        element.setAttribute('value', '0');
+        element.setAttribute('tone', 'outline');
+      });
+      const track = fader.getByRole('slider');
+      const slotBorder = () => track.evaluate((element) => getComputedStyle(element, '::before').borderTopColor);
+      const normalBorder = await slotBorder();
+      await expect(track).toHaveCSS('border-top-width', '0px');
+      expect(await track.evaluate((element) => getComputedStyle(element, '::before').borderTopWidth)).toBe('2px');
+      const geometry = await track.evaluate((element, vertical) => {
+        const track = element.getBoundingClientRect();
+        const cap = element.querySelector('.nodel-fader-thumb')!.getBoundingClientRect();
+        const travel = (vertical ? track.height : track.width) - 26 - 4;
+        return vertical
+          ? { start: { x: cap.left + 3, y: cap.top + cap.height / 2 }, end: { x: cap.left + 3, y: cap.top + cap.height / 2 - travel }, outsideSlot: cap.left + 3 < track.left + track.width / 2 - 4 }
+          : { start: { x: cap.left + cap.width / 2, y: cap.top + 3 }, end: { x: cap.left + cap.width / 2 + travel, y: cap.top + 3 }, outsideSlot: cap.top + 3 < track.top + track.height / 2 - 4 };
+      }, index === 0);
+      expect(geometry.outsideSlot).toBe(true);
+      await page.mouse.move(geometry.start.x, geometry.start.y);
+      await page.mouse.down();
+      await expect(fader).toHaveAttribute('value', '0');
+      if (!await page.evaluate(() => matchMedia('(forced-colors: active)').matches)) {
+        expect(await slotBorder()).not.toBe(normalBorder);
+        expect(await slotBorder()).toBe(await track.evaluate((element) => getComputedStyle(element.querySelector('.nodel-fader-thumb')!, '::after').backgroundColor));
+      }
+      await page.mouse.move(geometry.end.x, geometry.end.y, { steps: 8 });
+      await page.mouse.up();
+      await expect(fader).toHaveAttribute('value', '100');
+      expect(await slotBorder()).toBe(normalBorder);
+    }
+  });
+
+  test('keeps narrow horizontal faders draggable when nudges wrap', async ({ page }) => {
+    const [, fader] = await mountMixerFaders(page);
+    await fader.evaluate((host) => {
+      host.setAttribute('style', 'width:116px;height:auto');
+      host.setAttribute('readout-position', 'below');
+      host.setAttribute('value', '100');
+    });
+    const track = fader.getByRole('slider');
+    const drag = async (readout: string, target: number) => {
+      await fader.evaluate((host, mode) => host.setAttribute('readout', mode), readout);
+      const geometry = await track.evaluate((slider) => {
+        const rect = slider.getBoundingClientRect();
+        const cap = slider.querySelector('.nodel-fader-thumb')!.getBoundingClientRect();
+        const nudges = [...slider.parentElement!.querySelectorAll('button')].map((button) => button.getBoundingClientRect());
+        return {
+          width: rect.width,
+          contained: cap.left >= rect.left && cap.right <= rect.right,
+          clear: nudges.every((button) => button.right <= rect.left || button.left >= rect.right || button.top >= rect.bottom || button.bottom <= rect.top),
+          x: cap.left + cap.width / 2, y: cap.top + 3,
+          travel: rect.width - cap.width - 4
+        };
+      });
+      expect(geometry.width).toBeGreaterThanOrEqual(44);
+      expect(geometry.travel).toBeGreaterThan(0);
+      expect(geometry.contained).toBe(true);
+      expect(geometry.clear).toBe(true);
+      await page.mouse.move(geometry.x, geometry.y);
+      await page.mouse.down();
+      await page.mouse.move(geometry.x + (target ? 1 : -1) * geometry.travel, geometry.y, { steps: 4 });
+      await page.mouse.up();
+      await expect(fader).toHaveAttribute('value', String(target));
+    };
+    for (const visual of ['mixer', 'default']) {
+      await fader.evaluate((host, mode) => host.setAttribute('visual', mode), visual);
+      await drag('show', 0);
+      await drag('hide', 100);
+    }
+    await fader.evaluate((host) => host.removeAttribute('readout-position'));
+    await expect(track).toHaveCSS('width', '10px');
+  });
+
+  test('keeps the default fader independent inside a mixer rail', async ({ page }) => {
+    const [, mixer] = await mountMixerFaders(page);
+    await mixer.evaluate((host) => host.setAttribute('tone', 'outline'));
+    await mixer.locator('.nodel-fader-rail').evaluate((rail) => {
+      rail.innerHTML = '<nodel-fader label="Nested" value="25" style="height:14rem;width:8rem"></nodel-fader>';
+    });
+    const inner = page.locator('nodel-fader[label="Nested"]');
+    const track = inner.getByRole('slider');
+    await expect(inner).toHaveAttribute('data-visual', 'default');
+    await expect(track).toHaveCSS('width', '40px');
+    await expect(track).toHaveCSS('border-top-width', '1px');
+    const thumb = track.locator('.nodel-fader-thumb');
+    await expect(thumb).toHaveCSS('width', '36px');
+    await expect(thumb).toHaveCSS('height', '36px');
+    expect(await track.evaluate((element) => getComputedStyle(element, '::before').content)).toBe('none');
+    expect(await thumb.evaluate((element) => getComputedStyle(element, '::after').content)).toBe('none');
+    await expect(track.locator('.nodel-fader-readout')).toHaveText('25%');
+    await expect(mixer.getByRole('slider', { name: 'Horizontal' })).toHaveCSS('height', '44px');
+  });
+
+  test('keeps populated nested fader rails on their own axis and alignment', async ({ page }) => {
+    await mountMixerFaders(page);
+    const outer = page.locator('nodel-fader[label="Vertical"]');
+    const rail = ':scope > .nodel-fader-shell > .nodel-fader-body > .nodel-fader-rail';
+    const outerRail = outer.locator(rail);
+    await outer.evaluate((host) => {
+      host.setAttribute('style', 'width:100%;height:20rem');
+      host.setAttribute('compound-align', 'center');
+    });
+    await outerRail.evaluate((element) => {
+      element.innerHTML = `<nodel-fader orientation="horizontal" style="height:14rem;width:12rem">
+        <span>One</span><span>Two</span>
+      </nodel-fader>`;
+    });
+    const inner = outerRail.locator('nodel-fader');
+    const innerRail = inner.locator(rail);
+    await expect(innerRail.locator('span')).toHaveCount(2);
+    await expect(outerRail).toHaveCSS('flex-direction', 'column');
+    await expect(outerRail).toHaveCSS('justify-content', 'center');
+    await expect(innerRail).toHaveCSS('flex-direction', 'row');
+    await expect(innerRail).toHaveCSS('flex-wrap', 'wrap');
+    // Check the painted alignment, independent of flex-end/flow-end serialization.
+    const gaps = () => innerRail.evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      const first = element.firstElementChild!.getBoundingClientRect();
+      const last = element.lastElementChild!.getBoundingClientRect();
+      return { left: first.left - rect.left, right: rect.right - last.right, top: first.top - rect.top, bottom: rect.bottom - last.bottom };
+    });
+    const horizontal = await gaps();
+    expect(horizontal.left).toBeGreaterThan(0);
+    expect(horizontal.right).toBeCloseTo(0, 0);
+
+    await outer.evaluate((host) => host.setAttribute('orientation', 'horizontal'));
+    await inner.evaluate((host) => {
+      host.setAttribute('orientation', 'vertical');
+      host.setAttribute('compound-align', 'start');
+    });
+    await expect(outerRail).toHaveCSS('flex-direction', 'row');
+    await expect(outerRail).toHaveCSS('justify-content', 'center');
+    await expect(innerRail).toHaveCSS('flex-direction', 'column');
+    await expect(innerRail).toHaveCSS('flex-wrap', 'nowrap');
+    const vertical = await gaps();
+    expect(vertical.top).toBeCloseTo(0, 0);
+    expect(vertical.bottom).toBeGreaterThan(0);
+  });
+
+  test('keeps mixer slot, cap, and focus distinct in forced colours', async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== 'chromium-forced-colors', 'Forced-colour checks run in the dedicated project.');
+    const [fader] = await mountMixerFaders(page);
+    const track = fader.getByRole('slider');
+    const readColours = () => track.evaluate((element) => {
+      const probe = document.createElement('span');
+      probe.style.cssText = 'position:absolute;background:Canvas;border:1px solid CanvasText';
+      document.body.append(probe);
+      const system = getComputedStyle(probe);
+      const canvas = system.backgroundColor;
+      const canvasText = system.borderTopColor;
+      probe.remove();
+      const thumb = element.querySelector('.nodel-fader-thumb')!;
+      const thumbStyle = getComputedStyle(thumb);
+      const stripe = getComputedStyle(thumb, '::after');
+      return {
+        canvas,
+        canvasText,
+        slot: getComputedStyle(element, '::before').backgroundColor,
+        slotBorder: getComputedStyle(element, '::before').borderTopColor,
+        fill: getComputedStyle(element.querySelector('.nodel-fader-fill')!).backgroundColor,
+        thumb: thumbStyle.backgroundColor,
+        thumbBorder: thumbStyle.borderTopColor,
+        thumbAdjust: thumbStyle.forcedColorAdjust,
+        stripe: stripe.backgroundColor,
+        stripeAdjust: stripe.forcedColorAdjust
+      };
+    });
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ forcedColors: 'active', colorScheme });
+      const colours = await readColours();
+      expect(colours.thumb).toBe(colours.canvas);
+      expect(colours.thumbBorder).toBe(colours.canvasText);
+      expect(colours.stripe).toBe(colours.canvasText);
+      expect(colours.slot).toBe(colours.canvas);
+      expect(colours.slotBorder).toBe(colours.canvasText);
+      expect(colours.fill).toBe(colours.canvasText);
+      expect(colours.thumbAdjust).toBe('none');
+      expect(colours.stripeAdjust).toBe('none');
+
+      // Sample painted pixels: system colours such as Highlight can be translucent.
+      const png = PNG.sync.read(await track.screenshot({ scale: 'css' }));
+      const luminance = (y: number) => {
+        const offset = (Math.floor(y) * png.width + Math.floor(png.width / 2)) * 4;
+        const channel = (index: number) => {
+          const value = png.data[offset + index]! / 255;
+          return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+        };
+        return 0.2126 * channel(0) + 0.7152 * channel(1) + 0.0722 * channel(2);
+      };
+      const contrast = (a: number, b: number) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      const middle = png.height / 2;
+      expect(contrast(luminance(middle / 2), luminance(middle * 1.5)), `${colorScheme} slot and fill`).toBeGreaterThanOrEqual(3);
+      expect(contrast(luminance(middle), luminance(middle + 6)), `${colorScheme} stripe and cap`).toBeGreaterThanOrEqual(3);
+    }
+    await fader.getByRole('button', { name: 'Decrease' }).focus();
+    await page.keyboard.press('Tab');
+    await expect(track).toBeFocused();
+    await expect(track).toHaveCSS('outline-width', '3px');
   });
 });

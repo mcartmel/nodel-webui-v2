@@ -121,6 +121,8 @@ describe('Stage 1 reviewed component API baseline', () => {
         'elements.nodel-app.attributes.background-pattern-scale: added',
         'elements.nodel-app.attributes.background-pattern-strength: added',
         'elements.nodel-app.attributes.background-pattern: added',
+        'elements.nodel-fader.attributes.readout-position: added',
+        'elements.nodel-fader.attributes.visual: added',
         'elements.nodel-page.attributes.background-brightness: added',
         'elements.nodel-page.attributes.background-color: added',
         'elements.nodel-page.attributes.background-image-fit: added',
@@ -131,6 +133,9 @@ describe('Stage 1 reviewed component API baseline', () => {
         'elements.nodel-page.attributes.background-pattern: added'
       ],
       informational: [
+        'elements.nodel-fader.attributes.compound-align.description: changed',
+        'elements.nodel-fader.attributes.live-interval.description: changed',
+        'elements.nodel-fader.attributes.step.description: changed',
         'elements.nodel-icon.attributes.family.description: changed',
         'elements.nodel-icon.attributes.family.syntax: changed',
         'elements.nodel-icon.attributes.name.description: changed',

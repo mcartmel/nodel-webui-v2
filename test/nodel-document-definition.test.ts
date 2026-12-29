@@ -284,6 +284,10 @@ describe('nodel document definition', () => {
     expect(byName('nodel-node-list').attributes.find((attribute) => attribute.name === 'poll-interval')?.numeric).toMatchObject({ min: 0, exclusiveMin: true, unit: 'ms' });
     expect(byName('nodel-fader').attributes.find((attribute) => attribute.name === 'compound-align')?.values).toEqual(['bottom', 'center', 'top', 'end', 'right', 'start', 'left', 'middle']);
     expect(byName('nodel-fader').attributes.find((attribute) => attribute.name === 'compound-align')?.defaultValue).toBe('bottom');
+    expect(byName('nodel-fader').attributes.find((attribute) => attribute.name === 'visual')).toMatchObject({ values: ['default', 'mixer'], defaultValue: 'default', consumption: 'observed' });
+    expect(byName('nodel-fader').attributes.find((attribute) => attribute.name === 'readout-position')).toMatchObject({ values: ['auto', 'below'], defaultValue: 'auto', consumption: 'observed' });
+    expect(nodelHtmlCompletionSource(fakeCompletionContext('<nodel-fader visual="'))?.options.map((option) => option.label)).toEqual(['default', 'mixer']);
+    expect(nodelHtmlCompletionSource(fakeCompletionContext('<nodel-fader readout-position="'))?.options.map((option) => option.label)).toEqual(['auto', 'below']);
     expect(new Set(byName('nodel-toggle').attributes.find((attribute) => attribute.name === 'on-icon')?.values)).toEqual(new Set(controlIconNames));
     expect(nodelHtmlCompletionSource(fakeCompletionContext('<nodel-toggle on-icon="'))?.options[0]?.label).toBe('sun');
     expect(byName('nodel-icon').attributes.find((attribute) => attribute.name === 'name')?.values?.[0]).toBe('image');
@@ -498,9 +502,9 @@ describe('nodel document definition', () => {
 
     expect(codeElements.length).toBeGreaterThan(0);
     expect(examples.length).toBeGreaterThan(0);
-    expect(examples).toHaveLength(60);
-    expect(codeElements).toHaveLength(60);
-    expect(template.content.querySelectorAll('pre.nodel-catalogue-code')).toHaveLength(68);
+    expect(examples).toHaveLength(61);
+    expect(codeElements).toHaveLength(61);
+    expect(template.content.querySelectorAll('pre.nodel-catalogue-code')).toHaveLength(69);
     expect(codeIds.filter((id) => !id)).toEqual([]);
     expect(exampleIds.filter((id) => !id)).toEqual([]);
     expect(duplicateIds(codeIds)).toEqual([]);
@@ -550,7 +554,7 @@ describe('nodel document definition', () => {
     const voidElements = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
     const protectedElements = new Set(['template', 'script', 'pre', 'textarea']);
 
-    expect(codeElements).toHaveLength(68);
+    expect(codeElements).toHaveLength(69);
     for (const code of codeElements) {
       const lines = (code.textContent ?? '').split('\n');
       let depth = 0;

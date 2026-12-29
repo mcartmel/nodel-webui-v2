@@ -769,6 +769,8 @@ Supported `nodel-fader` attributes:
 - `arg-type="number|string|json"`
 - `disabled`
 - `readout="show|hide"`
+- `visual="default|mixer"`
+- `readout-position="auto|below"`
 - `label` as an accessibility-only fallback label
 - `live-interval`
 - `signal="SignalName"` as shorthand for `value`
@@ -988,6 +990,15 @@ Faders preserve compound children and place them in a compact rail in source ord
 `variant` controls the fader fill colour. `tone` adjusts fader rail/fill emphasis; use `nodel-group` when the fader needs a visible card or panel surface.
 
 The fader readout is rendered inside the track by default. On vertical faders it sits near the top when the value is low and near the bottom when the value is high so it stays away from the thumb.
+
+`visual="mixer"` opts into a mixer-style cap and places the value below the track in either orientation. The default visual keeps the round thumb; its `readout-position="auto"` readout stays in the track opposite the thumb, while `readout-position="below"` moves it below the control. `readout="hide"` hides the visible value in either visual without removing the slider's accessible value.
+
+| `visual` | `readout-position="auto"` (default) | `readout-position="below"` |
+| --- | --- | --- |
+| `default` (or omitted) | Round thumb; in-track value opposite the thumb | Round thumb; fixed value below |
+| `mixer` | Mixer cap; fixed value below | Mixer cap; fixed value below |
+
+The mixer visual supports both `orientation="vertical"` and `orientation="horizontal"`; horizontal orientation swaps the cap and slot axes while retaining the same below-track readout. Invalid `visual` and `readout-position` values fall back to `default` and `auto` respectively.
 
 Vertical faders keep their current preferred and minimum intrinsic sizing whether or not increment buttons are shown. When their parent provides extra height, an unconfigured track grows to fill it; hidden increment buttons still contribute their slots and gaps to the preferred size so simple faders align with nudged faders. `--nodel-fader-length` and `--nodel-fader-length-no-increment` request fixed track lengths, with the existing 8rem minimum still enforced, so an explicit value can leave whitespace in a taller parent. The parent must provide the extra height; an auto-height parent still sizes from the fader's intrinsic dimensions.
 
