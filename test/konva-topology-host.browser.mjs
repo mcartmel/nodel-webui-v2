@@ -123,6 +123,8 @@ try {
   await page.waitForFunction(() => window.topologyHarness.root.querySelector('.canvas-stage')?.getAttribute('tabindex') !== null);
   const stage = page.locator('.host-harness-root .canvas-stage');
   await stage.evaluate(element => { element.setAttribute('data-retained-stage', ''); });
+  const diagram = page.locator('.host-harness-root .diagram');
+  await expect(diagram).toHaveCSS('background-color', 'rgb(250, 250, 250)');
   assert.ok(restRequests.some(request => request.path === '/REST'), 'activation starts local inventory discovery');
   assert.ok(restRequests.some(request => /\/REST\/remote$/.test(request.path)), 'activation starts assignment discovery');
   await Promise.race([remoteRequestStarted, new Promise((_, reject) => setTimeout(() => reject(new Error('assignment discovery did not become pending')), 10_000))]);
@@ -172,7 +174,7 @@ try {
   await expect(stage).toHaveAttribute('data-retained-stage', '');
   assert.equal(topologyInventories(), beforeInventories, 'resume does not repeat the one-shot topology inventory');
   assert.ok(remoteRequestCount > abortedRemoteRequestCount, 'resume requeues interrupted owner work');
-  assert.ok(await page.locator('.host-harness-root .experiment-shell').evaluate(element => getComputedStyle(element).getPropertyValue('--topology-canvas').trim().includes('17 21 27')), 'dark theme token synchronizes to host');
+  await expect(diagram).toHaveCSS('background-color', 'rgb(23, 23, 23)');
 
   // A settled host retains its scene and Map key, but not a top-layer shortcut modal.
   const root = page.locator('.host-harness-root');

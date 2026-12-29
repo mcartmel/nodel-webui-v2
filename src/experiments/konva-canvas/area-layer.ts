@@ -147,7 +147,7 @@ export function createAreaLayer(root: HTMLElement, stage: Konva.Stage): {
   const theme = () => {
     if (disposed) return;
     const computed = root.ownerDocument.defaultView?.getComputedStyle(stylesRoot);
-    const background = rgb(computed?.getPropertyValue('--topology-canvas').trim() ?? '', [233, 237, 242]);
+    const background = rgb(computed?.getPropertyValue('--nodel-bg').trim() ?? '', [250, 250, 250]);
     const foreground = `rgb(${rgb(computed?.getPropertyValue('--nodel-fg').trim() ?? '', [30, 41, 59]).join(' ')})`;
     forcedColours = media?.matches ?? false;
     palette = Object.fromEntries(AREA_COLOURS.map(colour => {
