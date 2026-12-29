@@ -101,6 +101,7 @@ afterEach(() => document.body.replaceChildren());
 describe('Konva overflow binding chooser', () => {
   it('stops exact-detail age ticks while suspended and refreshes immediately on resume', () => {
     vi.useFakeTimers();
+    const startInterval = vi.spyOn(globalThis, 'setInterval');
     let chooser: BindingChooser | undefined;
     try {
       const fixture = scene();
@@ -125,16 +126,19 @@ describe('Konva overflow binding chooser', () => {
       ui.setSuspended(false);
       expect(wiring.textContent).toContain('Sample checked 16s ago.');
       ui.setSuspended(false);
-      expect(vi.getTimerCount()).toBe(1);
+      expect(startInterval).toHaveBeenCalledTimes(2); // Initial detail timer and one restarted timer.
+      const resumedIntervals = startInterval.mock.calls.length;
       vi.advanceTimersByTime(1_000);
       expect(wiring.textContent).toContain('Sample checked 17s ago.');
+      ui.setSuspended(false);
+      expect(startInterval).toHaveBeenCalledTimes(resumedIntervals);
       const stopInterval = vi.spyOn(globalThis, 'clearInterval');
       try {
         button('Bindings').click();
         expect(wiring.closest('[hidden]')).not.toBeNull();
         expect(stopInterval).toHaveBeenCalledTimes(1);
       } finally { stopInterval.mockRestore(); }
-    } finally { chooser?.destroy(); vi.useRealTimers(); }
+    } finally { chooser?.destroy(); startInterval.mockRestore(); vi.useRealTimers(); }
   });
 
   it('labels disabled runtime checks as unconfirmed, not as an unconfirmed assignment', () => {
@@ -312,9 +316,10 @@ describe('Konva overflow binding chooser', () => {
     const trigger = control(host, 'Card size');
     const reveal = vi.fn();
     Object.defineProperty(trigger, 'scrollIntoView', { configurable: true, value: reveal });
-    const detailsSummary = host.querySelector<HTMLElement>('.canvas-binding-details summary')!;
-    detailsSummary.focus();
-    key(detailsSummary, 'Escape');
+    const sizeOption = control(host, 'Fit all ports');
+    sizeOption.focus();
+    expect(document.activeElement).toBe(sizeOption);
+    key(sizeOption, 'Escape');
     expect(document.activeElement).toBe(trigger);
     expect(reveal).toHaveBeenCalledWith({ block: 'nearest', inline: 'nearest' });
     expect(viewport).toMatch(/^(390x600|320x480)$/);

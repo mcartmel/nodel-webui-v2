@@ -379,6 +379,7 @@ describe('topology startup shell', () => {
     const modal = vi.spyOn(dialog, 'showModal');
     const status = doc.querySelector<HTMLElement>('[data-topology-layout-saving]')!;
     const arrange = doc.querySelector<HTMLButtonElement>('[data-topology-arrange]')!;
+    shell.setControls({ arrange: true });
     const attempt = layoutAttempt();
     arrange.focus();
     expect(shell.saveGroupLayout(attempt.commit, 'move')).toBe(true);
