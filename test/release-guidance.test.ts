@@ -22,6 +22,20 @@ interface BrowserTestEnvironment {
   fontconfigFile: string;
 }
 
+describe('release metadata', () => {
+  it('keeps the lockfile and release notes aligned with the package version', async () => {
+    const packageJson = JSON.parse(await readFile(resolve(process.cwd(), 'package.json'), 'utf8')) as { version: string };
+    const packageLock = JSON.parse(await readFile(resolve(process.cwd(), 'package-lock.json'), 'utf8')) as {
+      version: string;
+      packages: { '': { version: string } };
+    };
+    const notes = await readFile(resolve(process.cwd(), 'RELEASE_NOTES.md'), 'utf8');
+    expect(packageLock.version).toBe(packageJson.version);
+    expect(packageLock.packages[''].version).toBe(packageJson.version);
+    expect(notes.split(/\r?\n/)).toContain(`## ${packageJson.version}`);
+  });
+});
+
 async function readWorkflowContents(root: string) {
   const workflowDirectory = resolve(root, '.github/workflows');
   const entries = await readdir(workflowDirectory, { withFileTypes: true });

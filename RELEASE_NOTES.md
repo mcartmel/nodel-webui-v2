@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## 0.3.0
+
+### Topology
+
+- Added a read-only Topology tab for inspecting Nodel connections. The tab
+  discovers reachable hosts and presents a topology map for exploring nodes,
+  bindings, and connection health without changing live configuration.
+- Topology is loaded on demand; its map runtime assets and required licence
+  notices ship as part of the complete `v2/` release inventory.
+
+### Mixer Fader
+
+- Added the mixer visual to `nodel-fader`, with a fixed readout option for
+  presenting the value consistently alongside the fader. Existing fader
+  behaviour remains available through the component's visual and readout
+  presentation options.
+
 ### Material Design Icons
 
 - Added `mdi:` names to `nodel-icon`, including buttons, control grids, and
