@@ -133,6 +133,12 @@ test.describe('catalogue visual regressions', () => {
     await captureCatalogueExample(page, testInfo, 'Appearance', 'feedback-states', 'feedback-states.png');
   });
 
+  test('captures mixer and round fader comparison', async ({ page }, testInfo) => {
+    test.skip(isForcedColoursProject(testInfo), 'Forced-colours uses assertions instead of pixel baselines.');
+
+    await captureCatalogueExample(page, testInfo, 'Faders', 'faders-visual-comparison', 'faders-visual-comparison.png');
+  });
+
   test('captures paired disclosure and field states for theme review', async ({ page }, testInfo) => {
     test.skip(isForcedColoursProject(testInfo), 'Forced-colours uses assertions instead of review captures.');
 

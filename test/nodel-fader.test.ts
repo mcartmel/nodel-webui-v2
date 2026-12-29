@@ -84,6 +84,88 @@ describe('nodel-fader', () => {
     expect((fader.querySelector('.nodel-fader-nudge-down') as HTMLButtonElement).hidden).toBe(false);
   });
 
+  it('moves only the readout when changing destinations and preserves focus and accessible value', async () => {
+    document.body.innerHTML = '<nodel-fader label="Program" value="50" nudge="5" actions="Preview:live; SetVolume:commit"><nodel-meter></nodel-meter></nodel-fader>';
+    await customElements.whenDefined('nodel-fader');
+    await Promise.resolve();
+    const fader = document.querySelector<HTMLElement>('nodel-fader')!;
+    const control = fader.querySelector<HTMLElement>('.nodel-fader-control')!;
+    const track = fader.querySelector<HTMLElement>('.nodel-fader-track')!;
+    const readout = fader.querySelector<HTMLElement>('.nodel-fader-readout')!;
+    const meter = fader.querySelector<HTMLElement>('nodel-meter')!;
+    const change = vi.fn();
+    fader.addEventListener('nodel-fader-change', change);
+    track.focus();
+
+    const observer = new MutationObserver(() => {});
+    observer.observe(fader, { childList: true, subtree: true });
+    const movedElements = () => observer.takeRecords().flatMap(({ addedNodes, removedNodes }) =>
+      [...addedNodes, ...removedNodes].filter((node) => node instanceof HTMLElement));
+
+    expect(fader.dataset.visual).toBe('default');
+    expect(fader.dataset.readoutPosition).toBe('bottom');
+    expect(readout.parentElement).toBe(track);
+    fader.setAttribute('value', '25');
+    expect(fader.dataset.readoutPosition).toBe('top');
+    expect(movedElements()).toEqual([]);
+
+    fader.setAttribute('readout-position', 'auto');
+    fader.setAttribute('visual', 'mixer');
+    expect(fader.dataset.visual).toBe('mixer');
+    expect(fader.dataset.readoutPosition).toBe('below');
+    expect(readout.parentElement).toBe(control);
+    expect(readout.previousElementSibling).toBe(control.querySelector('.nodel-fader-nudge-up'));
+    expect(movedElements()).toEqual([readout, readout]);
+
+    fader.setAttribute('readout-position', 'below');
+    fader.setAttribute('visual', 'invalid');
+    fader.setAttribute('value', '75');
+    expect(fader.dataset.visual).toBe('default');
+    expect(fader.dataset.readoutPosition).toBe('below');
+    expect(readout.parentElement).toBe(control);
+    fader.setAttribute('readout', 'hide');
+    expect(readout.hidden).toBe(true);
+    expect(readout.getAttribute('aria-hidden')).toBe('true');
+    expect(track.getAttribute('role')).toBe('slider');
+    expect(track.getAttribute('aria-label')).toBe('Program');
+    expect(track.getAttribute('aria-valuemin')).toBe('0');
+    expect(track.getAttribute('aria-valuemax')).toBe('100');
+    expect(track.getAttribute('aria-valuenow')).toBe('75');
+    expect(track.getAttribute('aria-valuetext')).toBe('75%');
+    expect(document.activeElement).toBe(track);
+    fader.setAttribute('readout', 'show');
+    expect(readout.hidden).toBe(false);
+    expect(readout.getAttribute('aria-hidden')).toBe('true');
+    expect(readout.textContent).toBe('75%');
+    expect(track.getAttribute('aria-valuenow')).toBe('75');
+    expect(track.getAttribute('aria-valuetext')).toBe('75%');
+    expect(movedElements()).toEqual([]);
+
+    fader.setAttribute('readout-position', 'invalid');
+    expect(fader.dataset.readoutPosition).toBe('bottom');
+    expect(readout.parentElement).toBe(track);
+    expect(movedElements()).toEqual([readout, readout]);
+
+    fader.setAttribute('orientation', 'horizontal');
+    fader.setAttribute('value', '49');
+    expect(fader.dataset.readoutPosition).toBe('right');
+    expect(movedElements()).toEqual([]);
+    fader.setAttribute('value', '50');
+    expect(fader.dataset.readoutPosition).toBe('left');
+    expect(readout.parentElement).toBe(track);
+    expect(movedElements()).toEqual([]);
+
+    observer.disconnect();
+    expect(fader.querySelector('.nodel-fader-track')).toBe(track);
+    expect(fader.querySelector('.nodel-fader-readout')).toBe(readout);
+    expect(fader.querySelector('nodel-meter')).toBe(meter);
+    expect(fader.querySelector('.nodel-fader-rail')?.contains(meter)).toBe(true);
+    expect(document.activeElement).toBe(track);
+    await flush();
+    expect(actionMock.callNodeAction).not.toHaveBeenCalled();
+    expect(change).not.toHaveBeenCalled();
+  });
+
   it('supports configurable compound rail alignment', async () => {
     document.body.innerHTML = '<nodel-fader compound-align="top"><nodel-meter></nodel-meter></nodel-fader>';
     await customElements.whenDefined('nodel-fader');
@@ -275,6 +357,72 @@ describe('nodel-fader', () => {
 
     expect(fader.getAttribute('value')).toBe('67');
     expect(actionMock.callNodeAction).toHaveBeenCalledWith('SetVolume', { arg: 67 });
+  });
+
+  it.each([
+    { orientation: 'vertical', width: 44, height: 100, start: { clientY: 20 }, end: { clientY: 6 } },
+    { orientation: 'horizontal', width: 100, height: 44, start: { clientX: 20 }, end: { clientX: 34 } }
+  ])('drags the $orientation mixer cap relatively and commits using its travel', async ({ orientation, width, height, start, end }) => {
+    document.body.innerHTML = `<nodel-fader visual="mixer" orientation="${orientation}" value="50" action="SetVolume"></nodel-fader>`;
+    await customElements.whenDefined('nodel-fader');
+    await Promise.resolve();
+
+    const fader = document.querySelector<HTMLElement>('nodel-fader')!;
+    const track = fader.querySelector<HTMLElement>('.nodel-fader-track')!;
+    const cap = fader.querySelector<HTMLElement>('.nodel-fader-thumb')!;
+    track.setPointerCapture = vi.fn();
+    track.releasePointerCapture = vi.fn();
+    vi.spyOn(track, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, width, height, top: 0, right: width, bottom: height, left: 0, toJSON: () => ({}) });
+    // Unit 4 will set these CSS values; usable travel is 100 - 26 - 2 * 2 = 70px.
+    track.style.setProperty('--nodel-fader-thumb-size', '26px');
+    track.style.setProperty('--nodel-fader-thumb-inset', '2px');
+    expect(fader.dataset.readoutPosition).toBe('below');
+
+    cap.dispatchEvent(pointerEvent('pointerdown', { pointerId: 1, ...start }));
+    expect(track.setPointerCapture).toHaveBeenCalledWith(1);
+    expect(fader.getAttribute('value')).toBe('50');
+
+    document.dispatchEvent(pointerEvent('pointermove', { pointerId: 1, ...end }));
+    expect(fader.getAttribute('value')).toBe('70');
+    expect(actionMock.callNodeAction).not.toHaveBeenCalled();
+
+    document.dispatchEvent(pointerEvent('pointerup', { pointerId: 1, ...end }));
+    await flush();
+    expect(track.releasePointerCapture).toHaveBeenCalledWith(1);
+    expect(actionMock.callNodeAction).toHaveBeenCalledExactlyOnceWith('SetVolume', { arg: 70 });
+  });
+
+  it.each([
+    { orientation: 'vertical', value: '', unit: 'db', step: '1', expected: -60 },
+    { orientation: 'horizontal', value: '', unit: 'db', step: '1', expected: -60 },
+    { orientation: 'vertical', value: '150', unit: 'percent', step: '1', expected: 100 },
+    { orientation: 'horizontal', value: '150', unit: 'percent', step: '1', expected: 100 },
+    { orientation: 'vertical', value: '-12.4', unit: 'db', step: '1', expected: -12 },
+    { orientation: 'horizontal', value: '-12.4', unit: 'db', step: '1', expected: -12 }
+  ])('commits the displayed normalized value on stationary $orientation release ($unit, value="$value")', async ({ orientation, value, unit, step, expected }) => {
+    const valueAttribute = value === '' ? '' : ` value="${value}"`;
+    document.body.innerHTML = `<nodel-fader visual="mixer" orientation="${orientation}" unit="${unit}" step="${step}"${valueAttribute} actions="Preview:live; SetVolume:commit"></nodel-fader>`;
+    await customElements.whenDefined('nodel-fader');
+    await Promise.resolve();
+
+    const fader = document.querySelector<HTMLElement>('nodel-fader')!;
+    const track = fader.querySelector<HTMLElement>('.nodel-fader-track')!;
+    track.setPointerCapture = vi.fn();
+    track.releasePointerCapture = vi.fn();
+    vi.spyOn(track, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, width: 100, height: 100, top: 0, right: 100, bottom: 100, left: 0, toJSON: () => ({}) });
+    const change = vi.fn();
+    fader.addEventListener('nodel-fader-change', change);
+
+    track.dispatchEvent(pointerEvent('pointerdown', { pointerId: 1, clientX: 25, clientY: 25 }));
+    expect(track.getAttribute('aria-valuenow')).toBe(String(expected));
+    expect(fader.getAttribute('value')).toBe(value || null);
+    document.dispatchEvent(pointerEvent('pointerup', { pointerId: 1, clientX: 25, clientY: 25 }));
+    await flush();
+
+    expect(actionMock.callNodeAction).toHaveBeenCalledExactlyOnceWith('SetVolume', { arg: expected });
+    expect(change).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      detail: expect.objectContaining({ value: expected, phase: 'commit', committed: true, live: false })
+    }));
   });
 
   it('cleans up a drag on disconnect without committing it', async () => {

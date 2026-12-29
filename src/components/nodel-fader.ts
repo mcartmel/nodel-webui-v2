@@ -72,7 +72,7 @@ function parseCssPixelValue(value: string, fallback: number): number {
 }
 
 export class NodelFader extends HTMLElement {
-  static observedAttributes = ['orientation', 'compound-align', 'variant', 'tone', 'min', 'max', 'step', 'unit', 'nudge', 'increment', 'action', 'actions', 'join', 'arg-type', 'signal', 'signals', 'value', 'disabled', 'readout', 'label', 'live-interval', 'aria-label', 'aria-labelledby', 'title', 'confirm', 'confirm-title', 'confirm-text', 'confirm-label', 'cancel-label', 'confirm-tone', 'confirm-mode', 'confirm-code-signal'];
+  static observedAttributes = ['orientation', 'compound-align', 'variant', 'tone', 'min', 'max', 'step', 'unit', 'nudge', 'increment', 'action', 'actions', 'join', 'arg-type', 'signal', 'signals', 'value', 'disabled', 'readout', 'readout-position', 'visual', 'label', 'live-interval', 'aria-label', 'aria-labelledby', 'title', 'confirm', 'confirm-title', 'confirm-text', 'confirm-label', 'cancel-label', 'confirm-tone', 'confirm-mode', 'confirm-code-signal'];
 
   private shellReady = false;
   private decreaseNode: HTMLButtonElement | null = null;
@@ -81,6 +81,7 @@ export class NodelFader extends HTMLElement {
   private railNode: HTMLElement | null = null;
   private readoutNode: HTMLElement | null = null;
   private defaultLabel = '';
+  private renderedValue = 0;
   private drag: PointerDragState | null = null;
   private signalBindings = createSignalBindingController(this);
   private liveEmitter: ThrottledFunction<[number]> | null = null;
@@ -95,16 +96,7 @@ export class NodelFader extends HTMLElement {
     this.ensureShell();
     this.render();
     this.syncSignalSubscription();
-    this.trackNode?.addEventListener('pointerdown', this.handlePointerDown);
-    this.trackNode?.addEventListener('keydown', this.handleKeyDown);
-    this.decreaseNode?.addEventListener('pointerdown', this.handleDecreasePointerDown);
-    this.increaseNode?.addEventListener('pointerdown', this.handleIncreasePointerDown);
-    this.decreaseNode?.addEventListener('pointerup', this.handleNudgePointerUp);
-    this.increaseNode?.addEventListener('pointerup', this.handleNudgePointerUp);
-    this.decreaseNode?.addEventListener('pointercancel', this.handleNudgePointerUp);
-    this.increaseNode?.addEventListener('pointercancel', this.handleNudgePointerUp);
-    this.decreaseNode?.addEventListener('click', this.preventClick);
-    this.increaseNode?.addEventListener('click', this.preventClick);
+    this.bindControls(true);
   }
 
   disconnectedCallback() {
@@ -113,19 +105,26 @@ export class NodelFader extends HTMLElement {
     this.liveEmitter?.cancel();
     this.liveEmitter = null;
     this.liveEmitterInterval = null;
-    this.trackNode?.removeEventListener('pointerdown', this.handlePointerDown);
-    this.trackNode?.removeEventListener('keydown', this.handleKeyDown);
-    this.decreaseNode?.removeEventListener('pointerdown', this.handleDecreasePointerDown);
-    this.increaseNode?.removeEventListener('pointerdown', this.handleIncreasePointerDown);
-    this.decreaseNode?.removeEventListener('pointerup', this.handleNudgePointerUp);
-    this.increaseNode?.removeEventListener('pointerup', this.handleNudgePointerUp);
-    this.decreaseNode?.removeEventListener('pointercancel', this.handleNudgePointerUp);
-    this.increaseNode?.removeEventListener('pointercancel', this.handleNudgePointerUp);
-    this.decreaseNode?.removeEventListener('click', this.preventClick);
-    this.increaseNode?.removeEventListener('click', this.preventClick);
+    this.bindControls(false);
     this.clearNudgeTimers();
     this.nudgePointerId = null;
     this.clearDrag();
+  }
+
+  private bindControls(connect: boolean) {
+    const listen = <K extends keyof HTMLElementEventMap>(element: HTMLElement | null, type: K, listener: (event: HTMLElementEventMap[K]) => void) => {
+      if (connect) element?.addEventListener(type, listener);
+      else element?.removeEventListener(type, listener);
+    };
+    listen(this.trackNode, 'pointerdown', this.handlePointerDown);
+    listen(this.trackNode, 'keydown', this.handleKeyDown);
+    listen(this.decreaseNode, 'pointerdown', this.handleDecreasePointerDown);
+    listen(this.increaseNode, 'pointerdown', this.handleIncreasePointerDown);
+    for (const button of [this.decreaseNode, this.increaseNode]) {
+      listen(button, 'pointerup', this.handleNudgePointerUp);
+      listen(button, 'pointercancel', this.handleNudgePointerUp);
+      listen(button, 'click', this.preventClick);
+    }
   }
 
   attributeChangedCallback() {
@@ -156,7 +155,7 @@ export class NodelFader extends HTMLElement {
             <div class="nodel-fader-track" tabindex="0">
               <div class="nodel-fader-fill"></div>
               <div class="nodel-fader-thumb"></div>
-              <div class="nodel-fader-readout"></div>
+              <div class="nodel-fader-readout" aria-hidden="true"></div>
             </div>
             <button type="button" class="nodel-fader-nudge nodel-fader-nudge-up" aria-label="Increase" hidden>${renderFontAwesomeIcon(uiIcons.plus)}</button>
           </div>
@@ -201,11 +200,14 @@ export class NodelFader extends HTMLElement {
     const { min, max } = this.range(unit);
     const step = normalizeStep(parseNumber(this.getAttribute('step'), 1));
     const value = this.normalizedValue(min, max, step);
+    this.renderedValue = value;
     const orientation = normalizeOrientation(this.getAttribute('orientation'));
     const compoundAlign = normalizeCompoundAlign(this.getAttribute('compound-align'));
     const variant = normalizeVariant(this.getAttribute('variant'));
     const tone = normalizeTone(this.getAttribute('tone'));
     const readout = normalizeReadout(this.getAttribute('readout'));
+    const mixer = this.getAttribute('visual') === 'mixer';
+    const readoutBelow = mixer || this.getAttribute('readout-position') === 'below';
     const fraction = valueToFraction(value, min, max);
     const disabled = this.hasAttribute('disabled');
     const label = this.getAttribute('label') ?? this.defaultLabel;
@@ -216,14 +218,24 @@ export class NodelFader extends HTMLElement {
     this.dataset.variant = variant;
     this.dataset.tone = tone;
     this.dataset.unit = unit;
+    this.dataset.visual = mixer ? 'mixer' : 'default';
     this.dataset.increment = String(showIncrement);
     this.dataset.disabled = String(disabled);
-    this.dataset.readoutPosition = orientation === 'vertical'
+    this.dataset.readoutPosition = readoutBelow ? 'below' : orientation === 'vertical'
       ? (fraction < 0.5 ? 'top' : 'bottom')
       : (fraction < 0.5 ? 'right' : 'left');
     this.style.setProperty('--nodel-fader-value', String(fraction));
-    this.readoutNode!.hidden = readout === 'hide';
-    this.readoutNode!.textContent = formatValue(value, unit);
+    const readoutNode = this.readoutNode!;
+    const track = this.trackNode!;
+    // A compound rail can contain another fader with independent geometry.
+    track.dataset.visual = this.dataset.visual;
+    track.dataset.orientation = orientation;
+    const destination = readoutBelow ? track.parentElement! : track;
+    if (readoutNode.parentElement !== destination) {
+      destination.appendChild(readoutNode);
+    }
+    readoutNode.hidden = readout === 'hide';
+    readoutNode.textContent = formatValue(value, unit);
     this.railNode!.hidden = !this.railNode!.hasChildNodes();
     this.decreaseNode!.hidden = !showIncrement;
     this.increaseNode!.hidden = !showIncrement;
@@ -435,7 +447,7 @@ export class NodelFader extends HTMLElement {
     this.drag = {
       pointerId: event.pointerId,
       startCoordinate: orientation === 'vertical' ? event.clientY : event.clientX,
-      startValue: parseNumber(this.getAttribute('value'), this.range(normalizeLevelUnit(this.getAttribute('unit'))).min),
+      startValue: this.renderedValue,
       trackLength: length
     };
     this.dataset.dragging = 'true';
@@ -468,7 +480,7 @@ export class NodelFader extends HTMLElement {
 
     this.clearDrag();
     if (this.isConnected) {
-      this.commitValue(parseNumber(this.getAttribute('value'), 0));
+      this.commitValue(this.renderedValue);
     }
   };
 

@@ -28,22 +28,24 @@
       border-color: rgb(var(--nodel-fg) / 0.78) !important;
     }
 
-    .nodel-button:focus-visible,
-    .nodel-field:focus-visible,
-    .nodel-list-item:focus-visible,
-    .nodel-menu-item:focus-visible,
-    .nodel-select-trigger:focus-visible,
-    .nodel-toggle:focus-visible,
-    .nodel-fader-track:focus-visible,
-    .nodel-stepper-button:focus-visible,
-    .nodel-pad-button:focus-visible,
-    .nodel-palette-custom-button:focus-visible,
-    .nodel-palette-custom-input:focus-visible,
-    .nodel-theme-switch:focus-visible,
-    .nodel-collapse-summary:focus-visible,
-    .nodel-catalogue-reference-table-scroll:focus-visible,
-    .nodel-link:focus-visible,
-    .nodel-choice:focus-visible {
+    :is(
+      .nodel-button,
+      .nodel-field,
+      .nodel-list-item,
+      .nodel-menu-item,
+      .nodel-select-trigger,
+      .nodel-toggle,
+      .nodel-fader-track,
+      .nodel-stepper-button,
+      .nodel-pad-button,
+      .nodel-palette-custom-button,
+      .nodel-palette-custom-input,
+      .nodel-theme-switch,
+      .nodel-collapse-summary,
+      .nodel-catalogue-reference-table-scroll,
+      .nodel-link,
+      .nodel-choice
+    ):focus-visible {
       outline: 3px solid rgb(var(--nodel-focus)) !important;
       outline-offset: 2px !important;
     }
@@ -59,12 +61,8 @@
       stroke-width: 12 !important;
     }
 
-    nodel-fader[data-visual='mixer'] .nodel-fader-track {
-      border: 0 !important;
-    }
-
-    nodel-fader[data-visual='mixer'] .nodel-fader-track::before,
-    nodel-fader[data-visual='mixer'] .nodel-fader-thumb {
+    .nodel-fader-track[data-visual='mixer']::before,
+    .nodel-fader-track[data-visual='mixer'] > .nodel-fader-thumb {
       border-color: rgb(var(--nodel-fg)) !important;
     }
 
@@ -95,7 +93,9 @@
     .nodel-toggle-track,
     .nodel-stepper-button,
     .nodel-pad-button,
-    .nodel-fader-track,
+    .nodel-fader-track[data-visual='default'],
+    .nodel-fader-track[data-visual='mixer']::before,
+    .nodel-fader-track[data-visual='mixer'] > .nodel-fader-thumb,
     .nodel-fader-nudge,
     .nodel-meter-track,
     .nodel-readout-visual,
@@ -150,6 +150,15 @@
       stroke-width: 10 !important;
       forced-color-adjust: none;
     }
+
+    .nodel-fader-track[data-visual='mixer'] {
+      forced-color-adjust: none;
+    }
+
+    .nodel-fader-track[data-visual='mixer'] > .nodel-fader-fill,
+    .nodel-fader-track[data-visual='mixer'] > .nodel-fader-thumb::after {
+      background: CanvasText;
+    }
   }
 
   @media (prefers-contrast: more), (forced-colors: active) {
@@ -160,21 +169,23 @@
   }
 
   /* Keep a single keyboard ring, even where hover or press sets a shadow. */
-  .nodel-button:focus-visible,
-  .nodel-button-touch:focus-visible,
-  .nodel-pad-button:focus-visible,
-  .nodel-stepper-button:focus-visible,
-  .nodel-select-trigger:focus-visible,
-  .nodel-toggle:focus-visible,
-  .nodel-fader-nudge:focus-visible,
-  .nodel-fader-track:focus-visible,
-  .nodel-palette-custom-button:focus-visible,
-  .nodel-palette-custom-input:focus-visible,
-  .nodel-toast-close:focus-visible,
-  .nodel-description-toggle:focus-visible,
-  .nodel-menu-item:focus-visible,
-  .nodel-list-item:focus-visible,
-  .nodel-field:focus-visible,
+  :is(
+    .nodel-button,
+    .nodel-button-touch,
+    .nodel-pad-button,
+    .nodel-stepper-button,
+    .nodel-select-trigger,
+    .nodel-toggle,
+    .nodel-fader-nudge,
+    .nodel-fader-track,
+    .nodel-palette-custom-button,
+    .nodel-palette-custom-input,
+    .nodel-toast-close,
+    .nodel-description-toggle,
+    .nodel-menu-item,
+    .nodel-list-item,
+    .nodel-field
+  ):focus-visible,
   nodel-segmented > nodel-button:is([active], [data-active='true']) .nodel-button-touch:focus-visible,
   :is(.nodel-button, .nodel-pad-button, .nodel-fader-nudge):focus-visible:active:not(:disabled):not(.is-disabled),
   :is(.nodel-stepper-button, .nodel-palette-custom-button, .nodel-toggle):focus-visible:active:not(:disabled),
