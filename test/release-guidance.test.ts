@@ -1,6 +1,56 @@
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+
+interface WorkflowStep {
+  name?: string;
+  id?: string;
+  if?: string;
+  run?: string;
+  uses?: string;
+  'continue-on-error'?: boolean | string;
+  with?: Record<string, unknown>;
+}
+
+interface WorkflowJob {
+  if?: string;
+  'continue-on-error'?: boolean | string;
+  steps?: WorkflowStep[];
+}
+
+interface Workflow {
+  jobs: Record<string, WorkflowJob | undefined>;
+}
+
+const yaml = createRequire(import.meta.url)('js-yaml') as { load: (source: string) => unknown };
+
+async function loadWorkflow(path: string): Promise<Workflow> {
+  return yaml.load(await readFile(path, 'utf8')) as Workflow;
+}
+
+function requiredJob(workflow: Workflow, name: string): WorkflowJob {
+  const job = workflow.jobs[name];
+  if (!job) throw new Error(`${name} job is missing`);
+  return job;
+}
+
+function requiredStep(job: WorkflowJob, name: string): WorkflowStep {
+  const step = job.steps?.find((candidate) => candidate.name === name);
+  if (!step) throw new Error(`${name} step is missing`);
+  return step;
+}
+
+function expectStepOrder(steps: WorkflowStep[], ...ordered: WorkflowStep[]) {
+  let previous = -1;
+  for (const step of ordered) {
+    const index = steps.indexOf(step);
+    expect(index, `${step.name} is in the required step order`).toBeGreaterThan(previous);
+    previous = index;
+  }
+}
+
+const rebuildOrRewriteInventory = /npm run build(?:[:\s]|$)|vite build\b|npm run verify:dist\b[^\n]*--write\b/;
 
 interface CiActionManifestEntry {
   name: string;
@@ -266,11 +316,15 @@ describe('V1 migration and release guidance', () => {
     expect(releaseWorkflow).toContain('npm run build:preview');
     expect(releaseWorkflow).toContain('npm run verify:dependencies');
     expect(releaseWorkflow).toContain('npm run verify:dist -- --check --json');
-    const releaseBrowserJob = releaseWorkflow.slice(releaseWorkflow.indexOf('Download exact tested dist and inventory'));
-    expect(releaseBrowserJob).toContain('npm run generate:icons:free');
-    expect(releaseBrowserJob.indexOf('npm run generate:icons:free')).toBeLessThan(releaseBrowserJob.indexOf('npm run test:browser:dist'));
-    const browserToPrepare = releaseWorkflow.slice(releaseWorkflow.indexOf('npm run test:browser:dist'), releaseWorkflow.indexOf('npm run release:prepare --'));
-    expect(browserToPrepare).not.toContain('npm run build:preview');
+    const browserJob = requiredJob(await loadWorkflow('.github/workflows/release.yml'), 'browser-tests');
+    const preflight = requiredStep(browserJob, 'Verify pinned browser and font environment');
+    const icons = requiredStep(browserJob, 'Generate Free icon assets for Vite preview');
+    const runner = requiredStep(browserJob, 'Run assigned browser projects against exact dist');
+    expect(preflight.run).toContain('npm run test:browser:preflight');
+    expect(icons.run).toContain('npm run generate:icons:free');
+    expect(runner.run).toContain('npm run test:browser:dist --');
+    expectStepOrder(browserJob.steps ?? [], preflight, icons, runner);
+    expect(browserJob.steps?.map(({ run }) => run).join('\n')).not.toMatch(rebuildOrRewriteInventory);
     expect(releaseWorkflow).toContain('Download exact tested dist and inventory');
     expect(releaseWorkflow).toContain('Download exact dependency evidence');
     expect(releaseWorkflow).toContain('--notes-file RELEASE_NOTES.md');
@@ -307,10 +361,77 @@ describe('V1 migration and release guidance', () => {
     expect(releaseWorkflow).toContain('name: dependency-evidence');
     expect(releaseWorkflow).toContain('build/dependency-evidence');
     expect(releaseWorkflow).toContain('Download exact dependency evidence');
-    const releaseJob = releaseWorkflow.slice(releaseWorkflow.indexOf('\n  release:'));
-    expect(releaseJob).not.toContain('npm run build:preview');
-    expect(releaseJob).not.toContain('npm run verify:dependencies');
-    expect(releaseJob).not.toContain('npm run verify:dist -- --write');
+  });
+
+  it('publishes only after verifying the original artifacts and attesting the archive', async () => {
+    const release = requiredJob(await loadWorkflow('.github/workflows/release.yml'), 'release');
+    const steps = release.steps ?? [];
+    expect(release.if).toBeUndefined();
+    expect(release['continue-on-error']).toBeUndefined();
+    for (const step of steps) {
+      expect(step.if, `${step.name} uses the default success condition`).toBeUndefined();
+      expect(step['continue-on-error'], `${step.name} fails on error`).toBeUndefined();
+    }
+
+    const releaseGate = requiredStep(release, 'Verify release gate against downloaded dist');
+    const prepare = requiredStep(release, 'Prepare release content from tested artifacts');
+    const downloads = [
+      ['Download exact tested dist and inventory', 'tested-dist', '.', releaseGate],
+      ['Download tested bundle graph for browser assertions', 'review-impact', 'build', releaseGate],
+      ['Download exact dependency evidence', 'dependency-evidence', 'build/dependency-evidence', prepare],
+      ['Download Java dev handoff report', 'java-handoff-dev', 'build/java-handoff', prepare],
+      ['Download Java master handoff report', 'java-handoff-master', 'build/java-handoff', prepare]
+    ] as const;
+    expect(steps.filter(({ uses }) => uses?.startsWith('actions/download-artifact@'))).toHaveLength(downloads.length);
+    for (const [stepName, artifactName, path, consumer] of downloads) {
+      const download = requiredStep(release, stepName);
+      expect(download.uses).toMatch(/^actions\/download-artifact@/);
+      expect(download.with).toEqual({ name: artifactName, path });
+      expectStepOrder(steps, download, consumer);
+    }
+
+    const version = requiredStep(release, 'Validate release version');
+    const ancestry = requiredStep(release, 'Verify tag commit is reachable from origin/main');
+    const inventory = requiredStep(release, 'Verify downloaded dist inventory');
+    const inventoryBefore = requiredStep(release, 'Verify exact dist continuity before packaging');
+    const inventoryAfter = requiredStep(release, 'Verify exact dist continuity after packaging');
+    const archive = requiredStep(release, 'Create release archive');
+    const attest = requiredStep(release, 'Attest release bundle');
+    const publish = requiredStep(release, 'Publish GitHub release');
+    expectStepOrder(steps, version, releaseGate);
+    expectStepOrder(steps, ancestry, releaseGate, inventory, inventoryBefore, prepare, inventoryAfter, archive, attest, publish);
+
+    expect(version.id).toBe('version');
+    expect(version.run).toContain('version="${GITHUB_REF_NAME#v}"');
+    expect(version.run).toContain("require('./package.json').version");
+    expect(version.run).toContain('if [[ "$version" != "$package_version" ]]; then');
+    expect(ancestry.run?.trim()).toBe('git fetch --no-tags origin main\ngit merge-base --is-ancestor "$GITHUB_SHA" origin/main');
+    expect(releaseGate.run).toBe('node scripts/verify-release-gate.mjs --icon-profile free');
+    for (const check of [inventory, inventoryBefore, inventoryAfter]) {
+      expect(check.run, check.name).toBe('npm run verify:dist -- --check --json --icon-profile free');
+    }
+    expect(prepare.run).toContain('npm run release:prepare -- --version "${{ steps.version.outputs.version }}"');
+    for (const input of ['--dist-inventory build/dist-inventory.json', '--java-dev-report build/java-handoff/dev.json', '--java-master-report build/java-handoff/master.json']) {
+      expect(prepare.run).toContain(input);
+    }
+
+    const archiveRun = archive.run ?? '';
+    const publishRun = publish.run ?? '';
+    const verifyArchive = 'node scripts/verify-release-archive.mjs --target "build/${archive}" --json';
+    const checksum = 'sha256sum "${archive}" > "${archive}.sha256"';
+    expect(archive.id).toBe('archive');
+    expect(archiveRun).toContain(verifyArchive);
+    expect(archiveRun.indexOf(verifyArchive)).toBeLessThan(archiveRun.indexOf(checksum));
+    expect(attest.uses).toMatch(/^actions\/attest-build-provenance@/);
+    expect(attest.with).toEqual({ 'subject-path': '${{ steps.archive.outputs.archive }}' });
+    expect(publishRun).toContain('git ls-remote origin');
+    expect(publishRun.indexOf('git ls-remote origin')).toBeLessThan(publishRun.indexOf('gh release create'));
+    expect(publishRun).toContain('"${{ steps.archive.outputs.archive }}#Deployable Nodel Web UI bundle"');
+    expect(publishRun).toContain('"${{ steps.archive.outputs.checksum }}#SHA-256 checksum"');
+
+    const releaseCommands = steps.map(({ run }) => run).join('\n');
+    expect(releaseCommands).not.toMatch(rebuildOrRewriteInventory);
+    expect(releaseCommands).not.toMatch(/npm run (?:verify:dependencies|test:browser|test:deployment:smoke|generate:icons:free)\b|playwright\s+test\b/);
   });
 
   it('pins one browser and font environment across local and CI execution', async () => {
@@ -448,7 +569,7 @@ describe('V1 migration and release guidance', () => {
     expect(packageLock.packages['node_modules/@types/node'].version).toBe('24.19.4');
     expect(npmrc).toBe('engine-strict=true');
 
-    for (const [workflow, expectedNpmCiSteps] of [[buildWorkflow, 3], [releaseWorkflow, 2]] as const) {
+    for (const [workflow, expectedNpmCiSteps] of [[buildWorkflow, 3], [releaseWorkflow, 4]] as const) {
       expect(workflow).not.toContain('node-version: 20.12.0');
       expect(workflow.match(/node-version-file: \.nvmrc/g)?.length ?? 0).toBeGreaterThan(0);
       const npmCiSteps = workflow.match(/- name: Pin and verify Node\.js\/npm, then install dependencies[\s\S]*?\n {10}npm ci/g) ?? [];

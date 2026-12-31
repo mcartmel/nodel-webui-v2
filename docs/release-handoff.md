@@ -61,6 +61,20 @@ does not assert a GitHub Actions run or protected approval environment. Tagged
 CI runs the same evidence flow and additionally records the CI run URL and
 `production-release` environment provenance required for publishing.
 
+The tag workflow uses the same three browser groups as normal CI, but builds its
+own files: all release browser groups and the single deployment smoke check use
+the exact verified files produced by that tag run's `quality` job, not files
+from a separate CI run. Actions logs are available for every run; group
+reports, traces, and hidden Playwright evidence are uploaded only on failure,
+not for groups that pass after retries. For a browser failure, use the
+corresponding failing group's trace/report artifact. Smoke runs after all
+browser groups and upstream checks pass, before production approval; for a
+smoke failure, use its failure evidence artifact.
+Publication independently rechecks its inputs and depends on every quality,
+Java handoff, browser, and smoke result; there is no manual bypass. Keep
+existing tags immutable: do not move an old tag to retry or recover publication.
+A future release uses a separately approved new tag.
+
 The public build always generates and verifies a Free icon profile before this
 flow. The inventory includes `v2/nodel-icons.json`, its content-hashed catalogue,
 and all declared `v2/icons/` shards. Install the complete `v2/` directory from
