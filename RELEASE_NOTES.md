@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.3.1
+
+### Topology and Mixer Fader
+
+- Includes the read-only Topology tab and mixer visual/fixed readout for
+  `nodel-fader`, introduced in the unpublished 0.3.0 release.
+
+### Release Process
+
+- Splits release browser tests and runs deployment smoke checks before release
+  approval.
+- The 0.3.0 release was not published because its release workflow timed out.
+
 ## 0.3.0
 
 ### Topology
