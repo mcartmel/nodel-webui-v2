@@ -1,7 +1,7 @@
 {
   "baseline": "production-refinement-stage0-component-contract.json",
   "golden": "production-refinement-stage1-component-contract.json",
-  "serializedSha256": "820085ba3b738904c8c9a8062e6392addbba59ff24301d5298a2287b6325a9d7",
+  "serializedSha256": "f277828f3e049f0399b1024fbd10d0f510ce01f79ca73a17062a2c9ebe16e83c",
   "reviewedDiff": {
     "breaking": [
       "elements.nodel-add-node.attributes.duplicate.defaultValue: changed",
