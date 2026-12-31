@@ -61,19 +61,65 @@ does not assert a GitHub Actions run or protected approval environment. Tagged
 CI runs the same evidence flow and additionally records the CI run URL and
 `production-release` environment provenance required for publishing.
 
-The tag workflow uses the same three browser groups as normal CI, but builds its
-own files: all release browser groups and the single deployment smoke check use
-the exact verified files produced by that tag run's `quality` job, not files
-from a separate CI run. Actions logs are available for every run; group
-reports, traces, and hidden Playwright evidence are uploaded only on failure,
-not for groups that pass after retries. For a browser failure, use the
-corresponding failing group's trace/report artifact. Smoke runs after all
-browser groups and upstream checks pass, before production approval; for a
-smoke failure, use its failure evidence artifact.
+The tag workflow builds its own files: full-mode browser groups and the single
+deployment smoke check use the exact verified files produced by that tag run's
+`quality` job, not files from a separate CI run. Smoke follows successful
+upstream checks and the selected browser-tests matrix (all groups in full mode,
+or the successful reused entry), before production approval. Actions logs are
+available for every run; group reports/traces and hidden Playwright evidence
+are uploaded only on failure. Use the failing group's trace/report for browser
+failures and the existing failure evidence artifact for smoke failures.
 Publication independently rechecks its inputs and depends on every quality,
 Java handoff, browser, and smoke result; there is no manual bypass. Keep
 existing tags immutable: do not move an old tag to retry or recover publication.
 A future release uses a separately approved new tag.
+
+### Browser evidence reuse: decision, troubleshooting, and rollback
+
+Reuse is not assumed enabled. PRs always run the full three-group matrix.
+The planner also selects `full` on reruns or if `GITHUB_RUN_ATTEMPT` is missing
+or invalid. On the first attempt of a `main` or tag push, it looks up candidates
+directly, without waiting: a same-repository `main` push run for the commit and, when
+exactly one merged same-repository PR is associated, its PR-head run. The
+candidate tree must match the current checkout (the PR head must include its
+base). A candidate must show an actual successful full browser attempt, smoke,
+and final inventory verification. At the reuse decision, the earliest of all
+three browser-group completion times must be no more than 24 hours in the past;
+future completion times are rejected. This window is not measured from the
+final inventory check. A candidate must also have exactly one unexpired
+`browser-tested-<inventory sha256>` artifact matching the fresh inventory digest.
+Identity is bound to repository,
+workflow, event, commit/tree, run and attempt, and to the merged PR when
+applicable. The marker is metadata only: no artifact files are downloaded or
+executed. Reused runs cannot chain. A failed or cancelled newest candidate
+vetoes reuse, including for tags; a tag cannot fall back to a green PR run if
+the `main` candidate failed. An active candidate rerun also vetoes reuse because
+it can hide a failed attempt. An active first attempt does not block a tag from
+using verified PR evidence. Ambiguous, missing, stale, mismatched, failed,
+cancelled, or unavailable evidence selects the full matrix.
+
+The `browser-plan` job has only `contents: read`, `actions: read`, and
+`pull-requests: read`; it makes bounded read-only GitHub API lookups. No lookup
+result supplies build files or bypasses the independent publisher checks.
+
+Read the `browser-plan` summary: it reports the evidence-based **would-be**
+decision separately from the effective matrix decision. Only the exact
+repository variable value `CI_BROWSER_REUSE=on` permits a would-be reuse;
+unset or any other value means effective `full`. A reused matrix entry reports
+the source Actions run URL and does not run browser steps. For `full`, inspect
+the planner reason and verify candidate tree/inventory, newest run and attempt,
+successful browser/smoke/inventory steps, timestamps, and artifact uniqueness
+and expiry. A missing lookup or green older run is not permission to skip.
+
+Rollout requires separate operator approval. First deploy with the variable
+unset; confirm a qualifying `main` run reports would-be `reuse` but runs all
+groups. Only after review, set `CI_BROWSER_REUSE=on` and verify a qualifying
+merge still runs smoke and all other gates. Observe the tag path at the next
+separately authorised release; do not create a trial tag. Roll back by
+unsetting the variable, which restores full testing. Build concurrency may
+cancel stale runs of the same PR only, never `main` or release runs. Quality,
+Java, smoke, inventory, diagnostics, approval, and success-only publication
+remain required.
 
 The public build always generates and verifies a Free icon profile before this
 flow. The inventory includes `v2/nodel-icons.json`, its content-hashed catalogue,

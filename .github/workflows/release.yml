@@ -67,6 +67,9 @@ jobs:
   quality:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      tree: ${{ steps.checkout-tree.outputs.tree }}
+      inventory_sha256: ${{ steps.inventory.outputs.sha256 }}
 
     steps:
       - name: Checkout
@@ -74,6 +77,14 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Capture checked-out source tree
+        id: checkout-tree
+        shell: bash
+        run: |
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          [[ "$tree" =~ ^[0-9a-f]{40}$ ]]
+          printf 'tree=%s\n' "$tree" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -158,7 +169,12 @@ jobs:
           if-no-files-found: warn
 
       - name: Capture tested dist inventory
-        run: npm run verify:dist -- --write --json --icon-profile free
+        id: inventory
+        shell: bash
+        run: |
+          npm run verify:dist -- --write --json --icon-profile free
+          digest="$(jq -ser 'select(length == 1) | .[0].inventory.sha256 | strings | select(length == 64 and test("^[0-9a-f]{64}$"))' build/dist-inventory.json)"
+          printf 'sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
 
       - name: Upload exact tested dist and inventory
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -169,30 +185,107 @@ jobs:
             build/dist-inventory.json
           if-no-files-found: error
 
-  browser-tests:
+  browser-plan:
     needs: [quality, java-handoff]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      decision: ${{ steps.select-mode.outputs.decision }}
+      reason: ${{ steps.select-mode.outputs.reason || steps.lookup.outputs.reason }}
+      source_url: ${{ steps.select-mode.outputs.decision == 'reuse' && steps.lookup.outputs.source_url || '' }}
+    steps:
+      - name: Checkout source for browser reuse decision
+        id: checkout
+        if: github.event_name == 'push'
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+
+      - name: Evaluate browser reuse
+        id: lookup
+        if: github.event_name == 'push' && steps.checkout.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+          INVENTORY_SHA256: ${{ needs.quality.outputs.inventory_sha256 }}
+          CI_BROWSER_REUSE: ${{ vars.CI_BROWSER_REUSE }}
+        run: node scripts/browser-reuse.mjs
+
+      - name: Select browser matrix mode
+        id: select-mode
+        shell: bash
+        env:
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          LOOKUP_OUTCOME: ${{ steps.lookup.outcome }}
+          LOOKUP_DECISION: ${{ steps.lookup.outputs.decision }}
+          SOURCE_URL: ${{ steps.lookup.outputs.source_url }}
+        run: |
+          # Actions string comparisons ignore case; accept only the CLI's exact output.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$CHECKOUT_OUTCOME" == success && "$LOOKUP_OUTCOME" == success &&
+                "$LOOKUP_DECISION" == reuse && -n "$SOURCE_URL" ]]; then
+            printf 'decision=reuse\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'decision=full\n' >> "$GITHUB_OUTPUT"
+            if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+              printf 'reason=pull-request\n' >> "$GITHUB_OUTPUT"
+              printf 'Browser matrix: **full** (pull-request; no lookup).\n' >> "$GITHUB_STEP_SUMMARY"
+            elif [[ "$CHECKOUT_OUTCOME" != success ]]; then
+              printf 'reason=planner-checkout-unsuccessful\n' >> "$GITHUB_OUTPUT"
+              printf 'Browser matrix: **full** (planner checkout did not succeed: %s).\n' "${CHECKOUT_OUTCOME:-unknown}" >> "$GITHUB_STEP_SUMMARY"
+            elif [[ "$LOOKUP_OUTCOME" != success ]]; then
+              printf 'reason=planner-lookup-unsuccessful\n' >> "$GITHUB_OUTPUT"
+              printf 'Browser matrix: **full** (planner lookup did not succeed: %s).\n' "${LOOKUP_OUTCOME:-unknown}" >> "$GITHUB_STEP_SUMMARY"
+            elif [[ "$LOOKUP_DECISION" != full ]]; then
+              printf 'reason=invalid-decision\n' >> "$GITHUB_OUTPUT"
+              printf 'Browser matrix: **full** (invalid or missing lookup output).\n' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+  browser-tests:
+    needs: [quality, java-handoff, browser-plan]
     name: Browser tests (${{ matrix.group }})
     runs-on: ubuntu-latest
     timeout-minutes: 95
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - group: chromium-desktop
-            projectFlags: '--project=chromium-light-desktop --project=chromium-dark-desktop'
-          - group: chromium-mobile-accessibility
-            projectFlags: '--project=chromium-light-mobile --project=chromium-dark-mobile --project=chromium-forced-colors'
-          - group: firefox-webkit
-            projectFlags: '--project=firefox-light-desktop --project=webkit-light-desktop'
+        include: >-
+          ${{ fromJSON(github.event_name == 'push' && needs.browser-plan.outputs.decision == 'reuse'
+          && '[{"group":"reused"}]'
+          || '[
+          {"group":"chromium-desktop","projectFlags":"--project=chromium-light-desktop --project=chromium-dark-desktop"},
+          {"group":"chromium-mobile-accessibility","projectFlags":"--project=chromium-light-mobile --project=chromium-dark-mobile --project=chromium-forced-colors"},
+          {"group":"firefox-webkit","projectFlags":"--project=firefox-light-desktop --project=webkit-light-desktop"}
+          ]') }}
 
     steps:
+      - name: Report reused browser evidence
+        if: matrix.group == 'reused'
+        shell: bash
+        env:
+          DECISION: ${{ needs.browser-plan.outputs.decision }}
+          SOURCE_URL: ${{ needs.browser-plan.outputs.source_url }}
+        run: |
+          run_id="${SOURCE_URL#"https://github.com/${GITHUB_REPOSITORY}/actions/runs/"}"
+          [[ "$DECISION" == reuse && "$run_id" != "$SOURCE_URL" && "$run_id" =~ ^[1-9][0-9]*$ ]]
+          printf 'Reused browser results from %s\n' "$SOURCE_URL" | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Checkout source for test scripts
+        if: matrix.group != 'reused'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 3
         with:
           persist-credentials: false
 
       - name: Setup Node.js
+        if: matrix.group != 'reused'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         timeout-minutes: 3
         with:
@@ -200,6 +293,7 @@ jobs:
           cache: npm
 
       - name: Pin and verify Node.js/npm, then install dependencies
+        if: matrix.group != 'reused'
         shell: bash
         timeout-minutes: 8
         working-directory: ${{ runner.temp }}
@@ -221,6 +315,7 @@ jobs:
           npm ci
 
       - name: Download exact tested dist and inventory
+        if: matrix.group != 'reused'
         id: tested-dist
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 3
@@ -229,6 +324,7 @@ jobs:
           path: .
 
       - name: Download tested bundle graph for browser assertions
+        if: matrix.group != 'reused'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 3
         with:
@@ -236,22 +332,27 @@ jobs:
           path: build
 
       - name: Verify release gate against downloaded dist
+        if: matrix.group != 'reused'
         run: node scripts/verify-release-gate.mjs --icon-profile free
         timeout-minutes: 2
 
       - name: Verify downloaded dist inventory
+        if: matrix.group != 'reused'
         run: npm run verify:dist -- --check --json --icon-profile free
         timeout-minutes: 2
 
       - name: Verify pinned browser and font environment
+        if: matrix.group != 'reused'
         run: npm run test:browser:preflight
         timeout-minutes: 5
 
       - name: Generate Free icon assets for Vite preview
+        if: matrix.group != 'reused'
         run: npm run generate:icons:free
         timeout-minutes: 2
 
       - name: Run assigned browser projects against exact dist
+        if: matrix.group != 'reused'
         shell: bash
         timeout-minutes: 45
         run: |
@@ -265,12 +366,12 @@ jobs:
           ${{ matrix.projectFlags }} 2>&1 | tee "build/playwright/${{ matrix.group }}/browser-run.log"
 
       - name: Verify tested dist inventory after browser run
-        if: ${{ always() && steps.tested-dist.outcome == 'success' }}
+        if: ${{ matrix.group != 'reused' && always() && steps.tested-dist.outcome == 'success' }}
         run: npm run verify:dist -- --check --json --icon-profile free
         timeout-minutes: 3
 
       - name: Upload group-specific Playwright reports and traces
-        if: ${{ failure() }}
+        if: ${{ matrix.group != 'reused' && failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 10
         with:
@@ -284,7 +385,7 @@ jobs:
           if-no-files-found: ignore
 
   browser-deployment:
-    needs: [quality, java-handoff, browser-tests]
+    needs: [quality, java-handoff, browser-plan, browser-tests]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 65
@@ -294,10 +395,11 @@ jobs:
         env:
           QUALITY_RESULT: ${{ needs.quality.result }}
           JAVA_HANDOFF_RESULT: ${{ needs.java-handoff.result }}
+          BROWSER_PLAN_RESULT: ${{ needs.browser-plan.result }}
           BROWSER_TESTS_RESULT: ${{ needs.browser-tests.result }}
         run: |
-          if [[ "$QUALITY_RESULT" != success || "$JAVA_HANDOFF_RESULT" != success || "$BROWSER_TESTS_RESULT" != success ]]; then
-            printf 'Refusing deployment smoke: quality=%s java-handoff=%s browser-tests=%s\n' "$QUALITY_RESULT" "$JAVA_HANDOFF_RESULT" "$BROWSER_TESTS_RESULT"
+          if [[ "$QUALITY_RESULT" != success || "$JAVA_HANDOFF_RESULT" != success || "$BROWSER_PLAN_RESULT" != success || "$BROWSER_TESTS_RESULT" != success ]]; then
+            printf 'Refusing deployment smoke: quality=%s java-handoff=%s browser-plan=%s browser-tests=%s\n' "$QUALITY_RESULT" "$JAVA_HANDOFF_RESULT" "$BROWSER_PLAN_RESULT" "$BROWSER_TESTS_RESULT"
             exit 1
           fi
 
@@ -381,7 +483,12 @@ jobs:
           if-no-files-found: ignore
 
       - name: Verify exact dist continuity after smoke
-        run: npm run verify:dist -- --check --json --icon-profile free
+        shell: bash
+        env:
+          INVENTORY_SHA256: ${{ needs.quality.outputs.inventory_sha256 }}
+        run: |
+          npm run verify:dist -- --check --json --icon-profile free
+          jq -e --arg expected "$INVENTORY_SHA256" '.inventory.sha256 | ($expected != "" and . == $expected)' build/dist-inventory.json > /dev/null
         timeout-minutes: 3
 
   release:
