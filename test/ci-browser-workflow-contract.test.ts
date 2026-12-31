@@ -1,7 +1,10 @@
 // @vitest-environment node
 
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 interface WorkflowStep {
   name?: string;
@@ -17,7 +20,7 @@ interface WorkflowStep {
 
 interface BrowserGroup {
   group: string;
-  projectFlags: string;
+  projectFlags?: string;
 }
 
 interface WorkflowJob {
@@ -29,17 +32,18 @@ interface WorkflowJob {
   'continue-on-error'?: boolean | string;
   strategy?: {
     'fail-fast'?: boolean;
-    matrix?: { include?: BrowserGroup[] };
+    matrix?: { include?: BrowserGroup[] | string };
   };
   steps?: WorkflowStep[];
 }
 
 interface Workflow {
   permissions?: Record<string, string>;
+  concurrency?: { group?: string; 'cancel-in-progress'?: boolean | string };
   jobs: Record<string, WorkflowJob | undefined>;
 }
 
-const workflowPaths = ['.github/workflows/build.yml', '.github/workflows/release.yml'];
+const workflowPaths = ['.github/workflows/build.yml', '.github/workflows/release.yml'] as const;
 const yaml = createRequire(import.meta.url)('js-yaml') as { load: (source: string) => unknown };
 
 async function loadWorkflow(path: string): Promise<Workflow> {
@@ -126,10 +130,18 @@ describe('CI browser matrix workflow contract', () => {
     const config = await readFile('playwright.config.ts', 'utf8');
     const configuredProjects = [...config.matchAll(/name:\s*'([^']+)'/g)].map((match) => match[1]!);
     const browserJob = requiredJob(workflow, 'browser-tests');
-    const groups = browserJob.strategy?.matrix?.include ?? [];
+    const matrixExpression = browserJob.strategy?.matrix?.include;
+    expect(typeof matrixExpression).toBe('string');
+    const matrixDefinitions = [...(matrixExpression as string).matchAll(/'(\[[\s\S]*?\])'/g)]
+      .map((match) => JSON.parse(match[1]!) as BrowserGroup[]);
+    expect(matrixDefinitions).toHaveLength(2);
+    expect(matrixDefinitions[0]).toEqual([{ group: 'reused' }]);
+    const groups = matrixDefinitions[1]!;
+    expect(groups).toHaveLength(3);
     const groupedProjects = groups.flatMap((group) => {
-      const flags = group.projectFlags.match(/--project=[\w-]+/g) ?? [];
-      expect(group.projectFlags.replace(/--project=[\w-]+/g, '').trim(), `${group.group} has only project flags`).toBe('');
+      const projectFlags = group.projectFlags ?? '';
+      const flags = projectFlags.match(/--project=[\w-]+/g) ?? [];
+      expect(projectFlags.replace(/--project=[\w-]+/g, '').trim(), `${group.group} has only project flags`).toBe('');
       return flags.map((flag) => flag.slice('--project='.length));
     });
 
@@ -138,7 +150,7 @@ describe('CI browser matrix workflow contract', () => {
       'chromium-mobile-accessibility',
       'firefox-webkit'
     ]);
-    expect(groups.map(({ group, projectFlags }) => [group, projectFlags.match(/--project=[\w-]+/g)?.map((flag) => flag.slice('--project='.length))])).toEqual([
+    expect(groups.map(({ group, projectFlags }) => [group, projectFlags?.match(/--project=[\w-]+/g)?.map((flag) => flag.slice('--project='.length))])).toEqual([
       ['chromium-desktop', ['chromium-light-desktop', 'chromium-dark-desktop']],
       ['chromium-mobile-accessibility', ['chromium-light-mobile', 'chromium-dark-mobile', 'chromium-forced-colors']],
       ['firefox-webkit', ['firefox-light-desktop', 'webkit-light-desktop']]
@@ -147,11 +159,17 @@ describe('CI browser matrix workflow contract', () => {
     expect(new Set(configuredProjects).size).toBe(7);
     expect([...groupedProjects].sort()).toEqual([...configuredProjects].sort());
     expect(new Set(groupedProjects).size).toBe(7);
-    expect(browserJob.needs).toEqual(['quality', 'java-handoff']);
+    expect(browserJob.needs).toEqual(['quality', 'java-handoff', 'browser-plan']);
     expect(browserJob.if).toBeUndefined();
     expect(browserJob['continue-on-error']).toBeUndefined();
     expect(browserJob.strategy?.['fail-fast']).toBe(false);
     expect(browserJob['timeout-minutes']).toBe(95);
+
+    const reused = matrixExpression as string;
+    expect(reused).toContain("&& '[{\"group\":\"reused\"}]'");
+    expect(reused).toContain('chromium-desktop');
+    expect(reused).toContain('chromium-mobile-accessibility');
+    expect(reused).toContain('firefox-webkit');
 
     const steps = browserJob.steps ?? [];
     const testedDist = requiredStep(browserJob, 'Download exact tested dist and inventory');
@@ -170,15 +188,15 @@ describe('CI browser matrix workflow contract', () => {
     expect(steps.indexOf(inventoryBefore)).toBeLessThan(steps.indexOf(runner));
     expect(steps.indexOf(runner)).toBeLessThan(steps.indexOf(inventoryAfter));
     expect(releaseGate.run).toContain('node scripts/verify-release-gate.mjs --icon-profile free');
-    expect(releaseGate.if).toBeUndefined();
+    expect(releaseGate.if).toBe("matrix.group != 'reused'");
     expect(releaseGate['continue-on-error']).toBeUndefined();
     expect(releaseGate.run).not.toContain('--skip-graph');
     expect(inventoryBefore.run).toContain('npm run verify:dist -- --check --json --icon-profile free');
-    expect(inventoryBefore.if).toBeUndefined();
+    expect(inventoryBefore.if).toBe("matrix.group != 'reused'");
     expect(inventoryBefore['continue-on-error']).toBeUndefined();
     expect(inventoryAfter.run).toContain('npm run verify:dist -- --check --json --icon-profile free');
     expect(inventoryAfter['continue-on-error']).toBeUndefined();
-    expect(inventoryAfter.if).toBe("${{ always() && steps.tested-dist.outcome == 'success' }}");
+    expect(inventoryAfter.if).toBe("${{ matrix.group != 'reused' && always() && steps.tested-dist.outcome == 'success' }}");
 
     expect(runner.run).toContain('npm run test:browser:dist --');
     expect(runner.run).toContain('tee "build/playwright/${{ matrix.group }}/browser-run.log"');
@@ -188,7 +206,7 @@ describe('CI browser matrix workflow contract', () => {
     expect(runner.run).toContain('--output=build/playwright/${{ matrix.group }}/test-results');
     expect(runner.run).toContain('${{ matrix.projectFlags }}');
     expect(runner.run).toContain('set -o pipefail');
-    expect(runner.if).toBeUndefined();
+    expect(runner.if).toBe("matrix.group != 'reused'");
     expect(runner['continue-on-error']).toBeUndefined();
     expect(runner['timeout-minutes']).toBe(45);
     expect(findInvocations(workflow, browserCommands)).toEqual([{ jobName: 'browser-tests', step: runner }]);
@@ -201,19 +219,26 @@ describe('CI browser matrix workflow contract', () => {
     expect(2_100_000).toBeLessThan(45 * 60_000);
 
     const upload = requiredStep(browserJob, 'Upload group-specific Playwright reports and traces');
-    expect(upload.if).toBe('${{ failure() }}');
+    expect(upload.if).toBe("${{ matrix.group != 'reused' && failure() }}");
     expect(upload.with?.name).toBe('playwright-${{ matrix.group }}');
     expect(upload.with?.path).toContain('playwright-report/');
     expect(upload.with?.path).toContain('build/playwright/${{ matrix.group }}/');
     expect(upload.with?.path).toContain('**/.playwright-artifacts*/**');
     expect(upload.with?.['include-hidden-files']).toBe(true);
+
+    for (const step of steps) {
+      if (step.name === 'Report reused browser evidence') continue;
+      expect(step.if, `${step.name} is skipped for reused results`).toContain("matrix.group != 'reused'");
+    }
+    expect(steps.filter(({ if: condition }) => condition === "matrix.group == 'reused'").map(({ name }) => name))
+      .toEqual(['Report reused browser evidence']);
   });
 
   it.each(workflowPaths)('%s runs one guarded deployment smoke and protects publication', async (path) => {
     const workflow = await loadWorkflow(path);
     const deployment = requiredJob(workflow, 'browser-deployment');
     const deploymentSteps = deployment.steps ?? [];
-    expect(deployment.needs).toEqual(['quality', 'java-handoff', 'browser-tests']);
+    expect(deployment.needs).toEqual(['quality', 'java-handoff', 'browser-plan', 'browser-tests']);
     expect(deployment.if).toBe('${{ always() }}');
     expect(deployment['continue-on-error']).toBeUndefined();
 
@@ -225,6 +250,7 @@ describe('CI browser matrix workflow contract', () => {
     expect(prerequisiteGate.env).toEqual({
       QUALITY_RESULT: '${{ needs.quality.result }}',
       JAVA_HANDOFF_RESULT: '${{ needs.java-handoff.result }}',
+      BROWSER_PLAN_RESULT: '${{ needs.browser-plan.result }}',
       BROWSER_TESTS_RESULT: '${{ needs.browser-tests.result }}'
     });
     expect(prerequisiteGate.run).toContain('"$QUALITY_RESULT" != success');
@@ -289,13 +315,7 @@ describe('CI browser matrix workflow contract', () => {
       expect(release.if).toBeUndefined();
       expect(release.environment).toBe('production-release');
       expect(release['timeout-minutes']).toBe(40);
-      expect(release.permissions).toEqual({ contents: 'write', 'id-token': 'write', attestations: 'write' });
-      expect(workflow.permissions).toEqual({ contents: 'read' });
-      for (const [jobName, job] of Object.entries(workflow.jobs)) {
-        if (jobName === 'release') continue;
-        expect(job?.permissions, `${jobName} inherits read-only workflow permissions`).toBeUndefined();
-        expect(job?.environment, `${jobName} has no approval environment`).toBeUndefined();
-      }
+      expect(release.permissions).toStrictEqual({ contents: 'write', 'id-token': 'write', attestations: 'write' });
     }
   });
 
@@ -305,6 +325,91 @@ describe('CI browser matrix workflow contract', () => {
       loadWorkflow('.github/workflows/release.yml')
     ]);
     expect(requiredJob(release, 'browser-tests')).toEqual(requiredJob(build, 'browser-tests'));
-    expect(requiredJob(release, 'browser-deployment')).toEqual(requiredJob(build, 'browser-deployment'));
+    const releaseDeployment = requiredJob(release, 'browser-deployment');
+    const buildDeployment = requiredJob(build, 'browser-deployment');
+    expect({ ...buildDeployment, steps: buildDeployment.steps?.filter(({ name }) => !name?.startsWith('Record browser evidence')) })
+      .toEqual(releaseDeployment);
+    expect(releaseDeployment.steps?.some(({ name }) => name?.startsWith('Record browser evidence'))).toBe(false);
+  });
+
+  it('limits browser lookup permissions to browser-plan and validates the selector shell logic', async () => {
+    const [build, release] = await Promise.all([
+      loadWorkflow(workflowPaths[0]),
+      loadWorkflow(workflowPaths[1])
+    ]);
+    expect(requiredJob(build, 'dependency-review').permissions, 'build/dependency-review permissions')
+      .toStrictEqual({ contents: 'read', 'pull-requests': 'read' });
+    for (const [workflowName, workflow] of [['build', build], ['release', release]] as const) {
+      expect(workflow.permissions, `${workflowName} defaults`).toStrictEqual({ contents: 'read' });
+      const browserPlan = requiredJob(workflow, 'browser-plan');
+      expect(browserPlan.permissions, `${workflowName}/browser-plan permissions`)
+        .toStrictEqual({ contents: 'read', actions: 'read', 'pull-requests': 'read' });
+      for (const [name, job] of Object.entries(workflow.jobs)) {
+        if (workflowName === 'release' && name === 'release') continue;
+        expect(job?.environment, `${workflowName}/${name} has no approval environment`).toBeUndefined();
+        if (name === 'browser-plan' || (workflowName === 'build' && name === 'dependency-review')) continue;
+        expect(job?.permissions, `${workflowName}/${name} inherits workflow permissions`).toBeUndefined();
+      }
+    }
+
+    const selector = requiredStep(requiredJob(build, 'browser-plan'), 'Select browser matrix mode');
+    expect(requiredStep(requiredJob(release, 'browser-plan'), 'Select browser matrix mode').run).toBe(selector.run);
+    const script = selector.run ?? '';
+    for (const [eventName, checkout, lookup, decision, sourceUrl, expected] of [
+      ['push', 'success', 'success', 'reuse', 'https://github.com/museumsvictoria/nodel-webui-v2/actions/runs/123', 'reuse'],
+      ['push', 'success', 'failure', 'reuse', 'https://example.test/run/123', 'full'],
+      ['push', 'success', 'success', 'unknown', 'https://example.test/run/123', 'full'],
+      ['pull_request', '', '', '', '', 'full']
+    ]) {
+      const directory = await mkdtemp(join(tmpdir(), 'browser-selector-'));
+      const output = join(directory, 'output');
+      const summary = join(directory, 'summary');
+      try {
+        const result = spawnSync('bash', ['-euo', 'pipefail', '-c', script], {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            GITHUB_EVENT_NAME: eventName,
+            CHECKOUT_OUTCOME: checkout,
+            LOOKUP_OUTCOME: lookup,
+            LOOKUP_DECISION: decision,
+            SOURCE_URL: sourceUrl,
+            GITHUB_OUTPUT: output,
+            GITHUB_STEP_SUMMARY: summary
+          }
+        });
+        expect(result.status, result.stderr).toBe(0);
+        expect(await readFile(output, 'utf8')).toContain(`decision=${expected}`);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('keeps smoke gated on every prerequisite and records only successful full-matrix inventory', async () => {
+    const build = await loadWorkflow('.github/workflows/build.yml');
+    const deployment = requiredJob(build, 'browser-deployment');
+    const gate = requiredStep(deployment, 'Require successful prerequisites');
+    for (const key of ['QUALITY_RESULT', 'JAVA_HANDOFF_RESULT', 'BROWSER_PLAN_RESULT', 'BROWSER_TESTS_RESULT']) {
+      expect(gate.env?.[key]).toContain('needs.');
+      expect(gate.run).toContain(`"$${key}" != success`);
+    }
+    const marker = requiredStep(deployment, 'Record browser evidence (${{ needs.quality.outputs.tree }}, ${{ github.event.pull_request.number || \'main\' }})');
+    expect(deployment.steps?.indexOf(marker)).toBe(deployment.steps!.length - 1);
+    expect(marker.if).toBe("${{ success() && needs.browser-plan.outputs.decision == 'full' }}");
+    expect(marker.uses).toContain('actions/upload-artifact@');
+    expect(marker.with).toEqual({
+      name: 'browser-tested-${{ needs.quality.outputs.inventory_sha256 }}',
+      path: 'build/dist-inventory.json',
+      'if-no-files-found': 'error',
+      overwrite: true
+    });
+    expect(marker.with?.path).not.toContain('playwright');
+
+    expect(build.concurrency?.['cancel-in-progress']).toBe('${{ github.event_name == \'pull_request\' }}');
+    expect(build.concurrency?.group).toContain("github.event_name == 'pull_request'");
+    expect(build.concurrency?.group).toContain('github.run_id');
+    const release = await loadWorkflow('.github/workflows/release.yml');
+    expect(release.concurrency).toEqual({ group: 'release-${{ github.ref }}', 'cancel-in-progress': false });
   });
 });

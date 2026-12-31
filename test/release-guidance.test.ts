@@ -9,6 +9,7 @@ interface WorkflowStep {
   if?: string;
   run?: string;
   uses?: string;
+  env?: Record<string, string>;
   'continue-on-error'?: boolean | string;
   with?: Record<string, unknown>;
 }
@@ -16,6 +17,7 @@ interface WorkflowStep {
 interface WorkflowJob {
   if?: string;
   'continue-on-error'?: boolean | string;
+  needs?: string[];
   steps?: WorkflowStep[];
 }
 
@@ -364,14 +366,27 @@ describe('V1 migration and release guidance', () => {
   });
 
   it('publishes only after verifying the original artifacts and attesting the archive', async () => {
-    const release = requiredJob(await loadWorkflow('.github/workflows/release.yml'), 'release');
+    const workflow = await loadWorkflow('.github/workflows/release.yml');
+    const release = requiredJob(workflow, 'release');
+    const quality = requiredJob(workflow, 'quality');
+    const deployment = requiredJob(workflow, 'browser-deployment');
     const steps = release.steps ?? [];
     expect(release.if).toBeUndefined();
     expect(release['continue-on-error']).toBeUndefined();
+    expect(release.needs).toContain('browser-deployment');
+    expect(JSON.stringify(release)).not.toMatch(/source_url|SOURCE_URL|browser-plan/);
     for (const step of steps) {
       expect(step.if, `${step.name} uses the default success condition`).toBeUndefined();
       expect(step['continue-on-error'], `${step.name} fails on error`).toBeUndefined();
     }
+
+    const captureInventory = requiredStep(quality, 'Capture tested dist inventory');
+    const uploadInventory = requiredStep(quality, 'Upload exact tested dist and inventory');
+    expectStepOrder(quality.steps ?? [], captureInventory, uploadInventory);
+    expect(uploadInventory.with).toEqual({ name: 'tested-dist', path: expect.stringContaining('build/dist-inventory.json'), 'if-no-files-found': 'error' });
+    const smoke = requiredStep(deployment, 'Smoke deployed layouts');
+    const continuity = requiredStep(deployment, 'Verify exact dist continuity after smoke');
+    expectStepOrder(deployment.steps ?? [], smoke, continuity);
 
     const releaseGate = requiredStep(release, 'Verify release gate against downloaded dist');
     const prepare = requiredStep(release, 'Prepare release content from tested artifacts');
@@ -398,6 +413,8 @@ describe('V1 migration and release guidance', () => {
     const archive = requiredStep(release, 'Create release archive');
     const attest = requiredStep(release, 'Attest release bundle');
     const publish = requiredStep(release, 'Publish GitHub release');
+    expect(publish.env?.GH_TOKEN).toBe('${{ github.token }}');
+    expect(steps.filter((step) => step.env?.GH_TOKEN)).toEqual([publish]);
     expectStepOrder(steps, version, releaseGate);
     expectStepOrder(steps, ancestry, releaseGate, inventory, inventoryBefore, prepare, inventoryAfter, archive, attest, publish);
 
