@@ -1,11 +1,9 @@
-declare module 'xxhashjs' {
+declare module 'xxhashjs/lib/xxhash64.js' {
   interface XXH64Result {
     toString(radix?: number): string;
   }
 
-  const XXH: {
-    h64(value: string, seed: number): XXH64Result;
-  };
+  function h64(value: string, seed: number): XXH64Result;
 
-  export default XXH;
+  export default h64;
 }

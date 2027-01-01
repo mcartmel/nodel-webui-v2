@@ -134,7 +134,9 @@ describe('Stage 1 reviewed component API baseline', () => {
         'elements.nodel-topology: added'
       ],
       informational: [
+        'elements.nodel-button.attributes.confirm-code-signal.description: changed',
         'elements.nodel-fader.attributes.compound-align.description: changed',
+        'elements.nodel-fader.attributes.confirm-code-signal.description: changed',
         'elements.nodel-fader.attributes.live-interval.description: changed',
         'elements.nodel-fader.attributes.step.description: changed',
         'elements.nodel-icon.attributes.family.description: changed',
@@ -143,7 +145,14 @@ describe('Stage 1 reviewed component API baseline', () => {
         'elements.nodel-icon.attributes.name.syntax: changed',
         'elements.nodel-icon.attributes.style.description: changed',
         'elements.nodel-icon.attributes.style.syntax: changed',
-        'elements.nodel-icon.snippet: changed'
+        'elements.nodel-icon.snippet: changed',
+        'elements.nodel-pad.attributes.confirm-code-signal.description: changed',
+        'elements.nodel-palette.attributes.confirm-code-signal.description: changed',
+        'elements.nodel-segmented.attributes.confirm-code-signal.description: changed',
+        'elements.nodel-select.attributes.confirm-code-signal.description: changed',
+        'elements.nodel-shortcut.attributes.confirm-code-signal.description: changed',
+        'elements.nodel-stepper.attributes.confirm-code-signal.description: changed',
+        'elements.nodel-toggle.attributes.confirm-code-signal.description: changed'
       ],
       operational: []
     });

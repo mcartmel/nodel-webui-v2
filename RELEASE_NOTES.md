@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Local signal aliases now use Java `SimpleName` identity, so bindings authored
+  with an equivalent alias spelling can receive local event updates instead of
+  remaining dormant. Property paths and action names are unchanged.
+
 ## 0.3.1
 
 ### Topology and Mixer Fader

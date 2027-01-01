@@ -104,6 +104,38 @@ describe('nodel-markdown', () => {
     expect(component.querySelector('[role="alert"]')?.textContent).toBe('Content unavailable.');
   });
 
+  it('preserves source state on equivalent bindings but resets it on changes and removal', () => {
+    document.body.innerHTML = '<nodel-markdown signal="PanelContent" value="**Fallback**"></nodel-markdown>';
+    const component = document.querySelector('nodel-markdown')!;
+    const region = component.querySelector('.nodel-markdown-region')!;
+
+    component.setAttribute('signal', 'Panel Content');
+    expect(region.getAttribute('aria-busy')).toBe('true');
+    expect(component.querySelector('[role="status"]')?.textContent).toBe('Loading content...');
+
+    listener?.({ loading: false, connected: true, error: '', entries: [] });
+    component.removeAttribute('value');
+    component.setAttribute('signal', 'PanelContent');
+    expect(region.getAttribute('aria-busy')).toBe('false');
+    expect(component.querySelector('[role="status"]')?.textContent).toBe('No content available.');
+
+    component.setAttribute('value', '**Fallback**');
+    listener?.({ loading: false, connected: false, error: 'offline', entries: [] });
+    component.setAttribute('signal', 'Panel Content');
+    expect(component.querySelector('[role="alert"]')?.textContent).toBe('Content unavailable.');
+    expect(dispose).not.toHaveBeenCalled();
+
+    component.setAttribute('signal', 'Other Content');
+    expect(region.getAttribute('aria-busy')).toBe('true');
+    expect(component.querySelector('[role="alert"]')).toBeNull();
+    expect(dispose).toHaveBeenCalledOnce();
+
+    component.removeAttribute('signal');
+    expect(region.getAttribute('aria-busy')).toBe('false');
+    expect(component.querySelector('strong')?.textContent).toBe('Fallback');
+    expect(dispose).toHaveBeenCalledTimes(2);
+  });
+
   it('subscribes to signal names with U+FEFF exactly', async () => {
     document.body.innerHTML = '<nodel-markdown signal=" \u00a0Status\uFEFF\u00a0 "></nodel-markdown>';
     await flush();
@@ -118,8 +150,9 @@ describe('nodel-markdown', () => {
     expect(component.querySelector('strong')?.textContent).toBe('Exact');
   });
 
-  it('renders a value delivered synchronously during subscription', async () => {
+  it('renders a value delivered synchronously on initial subscription and on rebind', async () => {
     restoreRuntime?.();
+    let replayAlias = 'PanelContent';
     restoreRuntime = installControlRuntime({
       callAction: vi.fn(),
       subscribeSignals: (_element, nextListener) => {
@@ -127,7 +160,7 @@ describe('nodel-markdown', () => {
           loading: false,
           connected: true,
           error: '',
-          entries: [{ seq: 1, timestamp: '', source: 'local', type: 'event', alias: 'PanelContent', arg: '## Ready now' }]
+          entries: [{ seq: 1, timestamp: '', source: 'local', type: 'event', alias: replayAlias, arg: `## ${replayAlias} ready` }]
         });
         return { dispose() {} };
       }
@@ -135,18 +168,31 @@ describe('nodel-markdown', () => {
     document.body.innerHTML = '<nodel-markdown signal="PanelContent"></nodel-markdown>';
     await flush();
 
-    expect(document.querySelector('nodel-markdown h2')?.textContent).toBe('Ready now');
+    const component = document.querySelector('nodel-markdown')!;
+    expect(component.querySelector('h2')?.textContent).toBe('PanelContent ready');
     expect(document.querySelector('.nodel-markdown-region')?.getAttribute('aria-busy')).toBe('false');
 
-    (document.querySelector('nodel-markdown') as unknown as { connectedCallback(): void }).connectedCallback();
-    expect(document.querySelector('nodel-markdown h2')?.textContent).toBe('Ready now');
+    replayAlias = 'OtherContent';
+    component.removeAttribute('value');
+    component.setAttribute('signal', 'Other Content');
+    expect(component.querySelector('h2')?.textContent).toBe('OtherContent ready');
+    expect(document.querySelector('.nodel-markdown-region')?.getAttribute('aria-busy')).toBe('false');
+
+    (component as unknown as { connectedCallback(): void }).connectedCallback();
+    expect(component.querySelector('h2')?.textContent).toBe('OtherContent ready');
     expect(document.querySelector('.nodel-markdown-region')?.getAttribute('aria-busy')).toBe('false');
   });
 
-  it('disposes its signal subscription on disconnect', async () => {
+  it('disposes its signal subscription and clears source state when reconnecting without bindings', async () => {
     document.body.innerHTML = '<nodel-markdown signal="PanelContent"></nodel-markdown>';
     await flush();
-    document.querySelector('nodel-markdown')?.remove();
+    const component = document.querySelector('nodel-markdown')!;
+    listener?.({ loading: false, connected: false, error: 'offline', entries: [] });
+    component.remove();
     expect(dispose).toHaveBeenCalledOnce();
+
+    component.removeAttribute('signal');
+    document.body.append(component);
+    expect(component.querySelector('[role="status"]')?.textContent).toBe('No content available.');
   });
 });

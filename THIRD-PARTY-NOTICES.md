@@ -87,7 +87,7 @@ The project source license is provided separately in `LICENSE`.
 
 ## Topology SimpleName matching data
 
-Topology bundles include the local Java-compatible SimpleName comparator and its editable transliteration data. The provenance and applicable terms for the adapted data and comparator are provided in the offline `v2/licenses/topology-simple-name-NOTICE.txt`, alongside the CC BY-SA 3.0 terms, CodeIgniter MIT notice, and MPL-2.0 license. The editable source data is `v2/licenses/topology-simple-name-transliterations.json`.
+The core UI bundle and Topology bundles include the local Java-compatible SimpleName comparator and its editable transliteration data. The provenance and applicable terms for the adapted data and comparator are provided in the offline `v2/licenses/topology-simple-name-NOTICE.txt`, alongside the CC BY-SA 3.0 terms, CodeIgniter MIT notice, and MPL-2.0 license. The editable source data is `v2/licenses/topology-simple-name-transliterations.json`.
 
 ## Konva
 

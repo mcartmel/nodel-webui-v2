@@ -1,6 +1,5 @@
 import { createSignalBindingController } from '../data/signal-bindings';
 import { renderMarkdown } from '../utils/markdown';
-import { trimPointReference } from '../utils/edge-whitespace';
 
 type MarkdownMaxHeight = 'none' | 'sm' | 'md' | 'lg' | 'screen';
 
@@ -26,15 +25,18 @@ export class NodelMarkdown extends HTMLElement {
 
   disconnectedCallback() {
     this.signalBindings.dispose();
+    this.sourceLoading = false;
+    this.sourceError = '';
   }
 
   attributeChangedCallback(name: string) {
     if (!this.isConnected) {
       return;
     }
-    this.render();
     if (name === 'signal' || name === 'signals') {
       this.syncSignalSubscription();
+    } else {
+      this.render();
     }
   }
 
@@ -80,10 +82,6 @@ export class NodelMarkdown extends HTMLElement {
   }
 
   private syncSignalSubscription() {
-    const hasBindings = Boolean(trimPointReference(this.getAttribute('signal') ?? '') || trimPointReference(this.getAttribute('signals') ?? ''));
-    this.sourceLoading = hasBindings && !this.hasAttribute('value');
-    this.sourceError = '';
-    this.render();
     this.signalBindings.sync(this.getAttribute('signal'), this.getAttribute('signals'), 'value', {
       value: (value) => {
         this.setAttribute('value', value);
@@ -92,6 +90,11 @@ export class NodelMarkdown extends HTMLElement {
         this.render();
       }
     }, {
+      beforeRebind: (hasBindings) => {
+        this.sourceLoading = hasBindings && !this.hasAttribute('value');
+        this.sourceError = '';
+        this.render();
+      },
       onSourceState: (state) => {
         this.sourceLoading = state.loading;
         this.sourceError = state.error;

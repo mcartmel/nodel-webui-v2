@@ -1,9 +1,11 @@
 const activityMock = vi.hoisted(() => ({
-  listeners: [] as Array<(state: any) => void>
+  listeners: [] as Array<(state: any) => void>,
+  subscribeCount: 0
 }));
 
 vi.mock('../src/data/node-activity-source', () => ({
   subscribeNodeActivity: vi.fn((_element: HTMLElement, listener: (state: any) => void) => {
+    activityMock.subscribeCount += 1;
     activityMock.listeners.push(listener);
     return {
       dispose: () => {
@@ -16,7 +18,7 @@ vi.mock('../src/data/node-activity-source', () => ({
   })
 }));
 
-import { bootstrapSignalVisibilityBindings, normalizeSignalName, parseSignalBindings, subscribeSignalBindings } from '../src/data/signal-bindings';
+import { bootstrapSignalVisibilityBindings, normalizeSignalName, parseSignalBindings, signalBindingKey, subscribeSignalBindings } from '../src/data/signal-bindings';
 import { installControlRuntime } from '../src/data/control-runtime';
 import type { NodelActivityLogEntry } from '../src/api/nodel-types';
 import '../src/components/nodel-shortcut';
@@ -58,6 +60,7 @@ describe('signal bindings', () => {
 
   beforeEach(() => {
     activityMock.listeners = [];
+    activityMock.subscribeCount = 0;
     document.body.innerHTML = '';
   });
 
@@ -112,6 +115,51 @@ describe('signal bindings', () => {
     expect(values).toEqual(['1', 'Lamp warning', 'second']);
   });
 
+  it('matches wire spellings in stream order and preserves exact property paths', () => {
+    const values: string[] = [];
+    subscribeSignalBindings(document.createElement('div'), parseSignalBindings(null, 'Device Temp:value; Device Status.RoomTemp:value'), {
+      value: (value) => values.push(value)
+    });
+
+    emitSignalBatch([{ alias: 'DeviceTemp', arg: 'history' }, { alias: 'Device_Temp', arg: 'live' }]);
+    emitSignal('DeviceStatus', { roomtemp: 'wrong' });
+    expect(values).toEqual(['history', 'live', '']);
+    emitSignal('DeviceStatus', { RoomTemp: 'exact', roomtemp: 'wrong' });
+
+    expect(values).toEqual(['history', 'live', '', 'exact']);
+  });
+
+  it('deduplicates equivalent aliases into one any and all slot via the parser', () => {
+    const evaluations = { any: 0, all: 0 };
+    const values: string[] = [];
+    const bindings = parseSignalBindings(null, 'Device Temp:active(any); DeviceTemp:active(any); Device Temp:ready(all); DeviceTemp:ready(all)');
+    expect(bindings).toHaveLength(2);
+    subscribeSignalBindings(document.createElement('div'), bindings, {
+      active: (value) => values.push(`any:${value}`),
+      ready: (value) => values.push(`all:${value}`)
+    }, {
+      active: { evaluate: (value) => { evaluations.any += 1; return value === 'true'; } },
+      ready: { evaluate: (value) => { evaluations.all += 1; return value === 'true'; } }
+    });
+
+    emitSignal('Device_Temp', true);
+
+    expect(evaluations).toEqual({ any: 1, all: 1 });
+    expect(values).toEqual(['any:true', 'all:true']);
+  });
+
+  it('uses exact matching for aliases with empty Java keys', () => {
+    const values: string[] = [];
+    subscribeSignalBindings(document.createElement('div'), parseSignalBindings('Ь', null, 'value'), {
+      value: (value) => values.push(value)
+    });
+
+    emitSignal('---', 'wrong');
+    emitSignal('Ь', 'right');
+
+    expect(values).toEqual(['right']);
+  });
+
   it('passes raw extracted values to target handlers without changing formatted values', () => {
     const values: string[] = [];
     const rawValues: unknown[] = [];
@@ -133,6 +181,19 @@ describe('signal bindings', () => {
       { signal: 'Available', path: ['items'], target: 'options', mode: 'last' },
       { signal: 'Other', target: 'options', mode: 'any' }
     ]);
+  });
+
+  it.each([
+    ['Device Status.z:options', 'DeviceStatus.a:options'],
+    ['Device Status:active(any)', 'DeviceStatus:active(last)'],
+    ['Device Status:active(all)', 'DeviceStatus:active(any)']
+  ])('ignores only cross-point order in keys for %s and %s', (first, second) => {
+    const bindings = parseSignalBindings(null, `${first}; Other:options; ${second}`);
+    const authored = [...bindings];
+    const key = signalBindingKey(bindings);
+    expect(bindings).toEqual(authored);
+    expect(key).toBe(signalBindingKey(parseSignalBindings(null, `Other:options; ${first}; ${second}`)));
+    expect(key).not.toBe(signalBindingKey(parseSignalBindings(null, `${second}; Other:options; ${first}`)));
   });
 
   it('reports activity source state to subscribers', () => {
@@ -195,8 +256,10 @@ describe('signal bindings', () => {
     expect(values).toEqual(['true', 'true', 'false']);
   });
 
-  it('binds visibility signal targets generically', () => {
+  it('binds visibility signal targets generically', async () => {
     document.body.innerHTML = `
+      <div id="ordinary" visibility="Panel Visible"></div>
+      <div id="combined" visibility="Panel Visible" signals="PanelVisible:visibility" visible-value="visible"></div>
       <nodel-row visibility="PanelVisible"></nodel-row>
       <nodel-column signals="PanelVisible:visibility"></nodel-column>
       <nodel-text signal="Status">Status</nodel-text>
@@ -205,19 +268,31 @@ describe('signal bindings', () => {
     bindingHost = bootstrapSignalVisibilityBindings();
 
     const row = document.querySelector('nodel-row') as HTMLElement;
+    const ordinary = document.querySelector('#ordinary') as HTMLElement;
+    const combined = document.querySelector('#combined') as HTMLElement;
     const column = document.querySelector('nodel-column') as HTMLElement;
     const text = document.querySelector('nodel-text') as HTMLElement;
 
-    expect(activityMock.listeners).toHaveLength(2);
+    expect(activityMock.listeners).toHaveLength(4);
 
     emitSignal('PanelVisible', 'hidden');
+    expect(ordinary.hidden).toBe(true);
+    expect(combined.hidden).toBe(true);
     expect(row.hidden).toBe(true);
     expect(column.hidden).toBe(true);
     expect(text.hidden).toBe(false);
 
     emitSignal('PanelVisible', 'visible');
+    expect(ordinary.hidden).toBe(false);
+    expect(combined.hidden).toBe(false);
     expect(row.hidden).toBe(false);
     expect(column.hidden).toBe(false);
+
+    const subscriptionsBeforeRemoval = activityMock.subscribeCount;
+    combined.removeAttribute('signals');
+    await flush();
+    expect(activityMock.subscribeCount).toBe(subscriptionsBeforeRemoval);
+    expect(combined.hidden).toBe(false);
 
     emitSignal('PanelVisible', false);
     expect(row.hidden).toBe(true);

@@ -309,6 +309,32 @@ describe('nodel-confirm-host', () => {
     expect(JSON.stringify([...consoleLog.mock.calls, ...consoleWarn.mock.calls, ...consoleError.mock.calls])).not.toContain('9072');
   });
 
+  it('accepts live confirmation alias spellings and rejects the prior code', () => {
+    const runtime = createRuntime(connectedState([signalEntry('ConfirmCode', '12')]));
+    restoreRuntime = installControlRuntime(runtime.runtime);
+    const host = document.querySelector('nodel-confirm-host') as NodelConfirmHostElement;
+    const resolved = vi.fn();
+    host.confirm({ mode: 'code', resolve: resolved });
+    clickDigit(host, '1');
+    clickDigit(host, '2');
+    expect(host.querySelector<HTMLButtonElement>('[data-confirm-action="confirm"]')?.disabled).toBe(false);
+
+    runtime.emit(connectedState([signalEntry('ConfirmCodeOld', '99', 2)]));
+    expect(host.querySelector('.nodel-confirm-code-entry')?.getAttribute('aria-label')).toBe('2 digits entered');
+    runtime.emit(connectedState([signalEntry('Confirm_Code', '34', 3)]));
+
+    expect(host.querySelector('.nodel-confirm-code-entry')?.getAttribute('aria-label')).toBe('0 digits entered');
+    expect(host.querySelector<HTMLButtonElement>('[data-confirm-action="confirm"]')?.disabled).toBe(true);
+    clickDigit(host, '1');
+    clickDigit(host, '2');
+    expect(host.querySelector<HTMLButtonElement>('[data-confirm-action="confirm"]')?.disabled).toBe(true);
+    expect(resolved).not.toHaveBeenCalled();
+    host.querySelector<HTMLButtonElement>('[data-confirm-action="clear"]')?.click();
+    clickDigit(host, '3');
+    clickDigit(host, '4');
+    expect(host.querySelector<HTMLButtonElement>('[data-confirm-action="confirm"]')?.disabled).toBe(false);
+  });
+
   it('subscribes only for open code dialogs and disposes on cancellation', () => {
     const runtime = createRuntime();
     restoreRuntime = installControlRuntime(runtime.runtime);

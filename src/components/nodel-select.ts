@@ -326,7 +326,7 @@ export class NodelSelect extends HTMLElement {
   }
 
   private optionsBindingIdentity() {
-    return signalBindingKey(parseSignalBindings(null, this.getAttribute('signals'), undefined, null, this.getAttribute('options-signal')).filter((binding) => binding.target === 'options' && binding.mode === 'last'));
+    return signalBindingKey(parseSignalBindings(this.getAttribute('signal'), this.getAttribute('signals'), 'value', this.getAttribute('join'), this.getAttribute('options-signal')).filter((binding) => binding.target === 'options' && binding.mode === 'last'));
   }
 
   private setOptionsState(state: DynamicOptionsState) {

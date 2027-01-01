@@ -5,6 +5,7 @@ import { normalizeToastTone, type NodelToastTone } from './nodel-toast-host';
 import { ModalFocusController } from '../utils/modal-focus-controller';
 import { escapeHtml } from '../utils/html';
 import { trimPointReference } from '../utils/edge-whitespace';
+import { signalAliasKey } from '../data/signal-alias';
 
 type CodeStatus = 'loading' | 'ready' | 'unavailable';
 
@@ -209,10 +210,12 @@ export class NodelConfirmHost extends HTMLElement {
         return;
       }
 
+      const codeSignalKey = signalAliasKey(current.codeSignal);
       const entry = [...sourceState.entries].reverse().find((candidate) => (
         candidate.source === 'local'
         && candidate.type === 'event'
-        && String(candidate.alias ?? '') === current.codeSignal
+        && typeof candidate.alias === 'string'
+        && signalAliasKey(candidate.alias) === codeSignalKey
       ));
       if (entry) {
         this.setExpectedCode(entry.arg);

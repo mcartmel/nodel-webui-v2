@@ -1,5 +1,5 @@
 import { configDefaults, defineConfig } from 'vitest/config';
-import type { Plugin, UserConfig } from 'vite';
+import type { ConfigEnv, Plugin, UserConfig } from 'vite';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { existsSync, readFileSync } from 'node:fs';
@@ -113,7 +113,7 @@ function cssBeforeEntryScriptPlugin(): Plugin {
   };
 }
 
-export function createViteConfig(mode = 'public'): UserConfig {
+export function createViteConfig(mode = 'public', command: ConfigEnv['command'] = 'build'): UserConfig {
   // Environment variables are intentionally not a profile selector: inherited credentials
   // must never turn a public command into a Pro build.
   const proLocalBuild = mode === 'pro-local';
@@ -124,6 +124,13 @@ export function createViteConfig(mode = 'public'): UserConfig {
   return {
     base: './',
     plugins: [iconAssetsPlugin({ iconProfile, iconAssetRoot, proLocalBuild }), componentContractPlugin(), topologyLicenseAssetsPlugin(projectRoot), cssBeforeEntryScriptPlugin(), bundleGraphPlugin(projectRoot, resolve(projectRoot, outputRoot), bundleGraphPath)],
+    resolve: command === 'build' ? {
+      // Both subpaths export the same functions we use, without the unused renderers or sanitizer.
+      alias: [
+        { find: /^qrcode$/, replacement: 'qrcode/lib/core/qrcode.js' },
+        { find: /^pagedown$/, replacement: 'pagedown/Markdown.Converter.js' }
+      ]
+    } : {},
     server: {
       host: '0.0.0.0'
     },
@@ -131,6 +138,11 @@ export function createViteConfig(mode = 'public'): UserConfig {
       outDir: outputRoot,
       emptyOutDir: true,
       cssCodeSplit: false,
+      commonjsOptions: {
+        // The pinned QR core has only unconditional, acyclic requires. Keep the
+        // default wrapping everywhere else, including its external dependencies.
+        strictRequires: [/^(?!.*\/node_modules\/qrcode\/lib\/core\/[^/]+\.js$)/]
+      },
       rollupOptions: {
         preserveEntrySignatures: 'exports-only',
         input: {
@@ -206,4 +218,4 @@ export function createViteConfig(mode = 'public'): UserConfig {
   };
 }
 
-export default defineConfig(({ mode }) => createViteConfig(mode));
+export default defineConfig(({ mode, command }) => createViteConfig(mode, command));

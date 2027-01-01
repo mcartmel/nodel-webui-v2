@@ -246,6 +246,55 @@ test.describe('no-build authored-page contract', () => {
     await expect(page.locator('html')).toHaveAttribute('data-theme', /^(light|dark)$/);
   });
 
+  test('matches spaced and compact authored text signals across history and live activity', async ({ page }, testInfo) => {
+    skipOutsideReleaseMatrix(testInfo);
+    const fixture = `<!doctype html>
+      <html lang="en">
+        <head>
+          <meta charset="UTF-8" />
+          <link rel="stylesheet" href="./v2/nodel-webui.css" />
+          <script type="module" src="./v2/nodel-webui.js"></script>
+        </head>
+        <body>
+          <nodel-app>
+            <nodel-text id="spaced-signal" signal="Device Temp">Waiting</nodel-text>
+            <nodel-text id="compact-signal" signal="DeviceTemp">Waiting</nodel-text>
+          </nodel-app>
+        </body>
+      </html>`;
+    const authoredPath = '/nodes/Demo/authored-signal-compatibility.html';
+    await serveNodeAssets(page);
+    await serveAuthoredFixture(page, authoredPath, fixture);
+    let activitySocket: WebSocketRoute | undefined;
+    await page.routeWebSocket('**/nodes/Demo/', (socket) => {
+      activitySocket = socket;
+    });
+    const traffic = observePage(page);
+
+    await page.goto(authoredPath, { waitUntil: 'domcontentloaded' });
+    await expectStableAssets(page, traffic.responseStatuses, authoredPath);
+    const spaced = page.locator('#spaced-signal');
+    const compact = page.locator('#compact-signal');
+    await expect(spaced).toHaveText('Waiting');
+    await expect(compact).toHaveText('Waiting');
+    await expect.poll(() => activitySocket !== undefined).toBe(true);
+
+    activitySocket!.send(JSON.stringify({
+      activityHistory: [{ seq: 1, alias: 'DeviceTemp', source: 'local', type: 'event', arg: 20.5 }]
+    }));
+    await expect(spaced).toHaveText('20.5');
+    await expect(compact).toHaveText('20.5');
+
+    activitySocket!.send(JSON.stringify({
+      activity: { seq: 2, alias: 'Device_Temp', source: 'local', type: 'event', arg: 21 }
+    }));
+    await expect(spaced).toHaveText('21');
+    await expect(compact).toHaveText('21');
+    await expect(spaced).toHaveAttribute('signal', 'Device Temp');
+    await expect(compact).toHaveAttribute('signal', 'DeviceTemp');
+    expect(traffic.requests.filter((url) => /\/REST\/actions(?:\/|$)/.test(requestPath(url)))).toEqual([]);
+  });
+
   test('automatically loads initial parsed lazy core markup', async ({ page }, testInfo) => {
     skipOutsideReleaseMatrix(testInfo);
     const fixture = await readFile(resolve(process.cwd(), 'e2e/fixtures/no-build-initial-lazy-authored-page.html'), 'utf8');

@@ -87,4 +87,52 @@ describe('nodel-text', () => {
 
     expect(document.querySelector('nodel-text')?.textContent).toBe('Online');
   });
+
+  it('matches spaced authored aliases like the compact control alias', async () => {
+    document.body.innerHTML = '<nodel-text signal="Device Temp">Waiting</nodel-text><nodel-text signal="DeviceTemp">Waiting</nodel-text><nodel-text signal="device temp">Waiting</nodel-text><nodel-text>unbound</nodel-text>';
+    await customElements.whenDefined('nodel-text');
+    await flush();
+
+    activityMock.listeners.forEach((listener) => listener({
+      loading: false,
+      connected: true,
+      error: '',
+      batch: {
+        items: [{
+          entry: {
+            seq: 1,
+            timestamp: '2026-05-30T00:00:00Z',
+            source: 'local',
+            type: 'event',
+            alias: 'DeviceTemp',
+            arg: 20.5
+          },
+          changed: true,
+          live: false
+        }],
+        replace: false,
+        transport: 'history',
+        nextSeq: 2
+      }
+    }));
+
+    activityMock.listeners.forEach((listener) => listener({
+      loading: false,
+      connected: true,
+      error: '',
+      batch: {
+        items: [
+          { entry: { seq: 2, timestamp: '2026-05-30T00:00:00Z', source: 'local', type: 'event', alias: 'DeviceTemperature', arg: 'wrong' }, changed: true, live: true },
+          { entry: { seq: 3, timestamp: '2026-05-30T00:00:00Z', source: 'remote', type: 'event', alias: 'DeviceTemp', arg: 'wrong' }, changed: true, live: true },
+          { entry: { seq: 4, timestamp: '2026-05-30T00:00:00Z', source: 'local', type: 'action', alias: 'DeviceTemp', arg: 'wrong' }, changed: true, live: true }
+        ],
+        replace: false,
+        transport: 'websocket',
+        nextSeq: 5
+      }
+    }));
+
+    expect(Array.from(document.querySelectorAll('nodel-text'), (text) => text.textContent)).toEqual(['20.5', '20.5', '20.5', 'unbound']);
+    expect(activityMock.listeners).toHaveLength(3);
+  });
 });

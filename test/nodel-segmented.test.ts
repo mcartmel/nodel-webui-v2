@@ -697,6 +697,37 @@ describe('nodel-segmented', () => {
     expect(host.querySelectorAll('nodel-button')).toHaveLength(0);
   });
 
+  it.each([
+    ['signal', 'AvailableSources:options'],
+    ['signals', 'Other:options; AvailableSources:options']
+  ])('keeps %s options when a redundant options-signal is removed, then resets on real changes', (attribute, bindings) => {
+    document.body.innerHTML = `
+      <nodel-segmented ${attribute}="${bindings}" options-signal="Available Sources">
+        <nodel-button value="Fallback">Fallback</nodel-button>
+      </nodel-segmented>
+    `;
+    const host = document.querySelector<HTMLElement>('nodel-segmented')!;
+    emitSignal('AvailableSources', ['A']);
+    const option = host.querySelector('nodel-button');
+    expect(option?.textContent).toBe('A');
+
+    host.removeAttribute('options-signal');
+    expect(host.dataset.optionsState).toBe('ready');
+    expect(host.querySelector('nodel-button')).toBe(option);
+    expect(activityMock.listeners).toHaveLength(1);
+
+    host.setAttribute(attribute, 'Other Sources:options');
+    expect(host.dataset.optionsState).toBe('loading');
+    expect(host.querySelector('nodel-button')?.textContent).toBe('Fallback');
+    emitSignal('OtherSources', ['B']);
+    expect(host.dataset.optionsState).toBe('ready');
+    expect(host.querySelector('nodel-button')?.textContent).toBe('B');
+
+    host.removeAttribute(attribute);
+    expect(host.dataset.optionsState).toBe('static');
+    expect(host.querySelector('nodel-button')?.textContent).toBe('Fallback');
+  });
+
   it('restores authored segmented fallback semantics when the options binding is removed', async () => {
     document.body.innerHTML = `
       <nodel-segmented options-signal="Modes" value="Fallback">

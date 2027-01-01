@@ -283,7 +283,7 @@ Use `tone="success"` for completed saves, `tone="info"` for progress, `tone="war
 
 Touch controls that support confirmation expose `confirm`, `confirm-title`, `confirm-text`, `confirm-label`, `cancel-label`, `confirm-tone`, `confirm-mode`, and `confirm-code-signal`. The action is called only after confirmation.
 
-`confirm-mode="standard"` is the default. `confirm-mode="code"` displays a numeric keypad and compares the entered digits with the latest local signal selected by `confirm-code-signal`, which defaults to `ConfirmCode`. Code mode remains disabled while activity is loading or disconnected, when the signal is missing, or when its value is not a digit string or non-negative integer. String values preserve leading zeroes. If the expected value changes while the dialog is open, the entered digits are cleared. The expected code is never rendered by the confirmation host.
+`confirm-mode="standard"` is the default. `confirm-mode="code"` displays a numeric keypad and compares the entered digits with the latest local signal selected by `confirm-code-signal`, which defaults to `ConfirmCode`. The attribute takes a local signal alias only (no property path). Local aliases use Java `SimpleName` identity: aliases match when their nonempty Java matching keys are equal, including case and supported separator/diacritic normalization. If a name reduces to an empty key, only the exact same alias string matches. Code mode remains disabled while activity is loading or disconnected, when the signal is missing, or when its value is not a digit string or non-negative integer. String values preserve leading zeroes. If the expected value changes while the dialog is open, the entered digits are cleared. The expected code is never rendered by the confirmation host.
 
 ```html
 <nodel-button
@@ -1067,6 +1067,8 @@ Signal targets:
 - `disabled` toggles disabled state from truthy/falsey text.
 
 `signal` and `signals` use the same parser. Either may contain one binding or a `;`/`,` separated list. Bindings are `SignalName:target`, and can extract nested event argument properties before formatting with `SignalName.path:target`. Shorthand `signal="SignalName.path"` sends the extracted value to the component's default target. Missing paths resolve to an empty value. Escape literal dots in event names or property keys with `\.`, such as `signal="Device\.Status.message"`. Repeated boolean targets default to last-event-wins for v1 compatibility. Use `target(any)` for OR aggregation or `target(all)` for AND aggregation, such as `signals="ShowRunning:active(any); Override:active(any)"`.
+
+For local events, point aliases match when their Java `SimpleName` matching keys are the same and nonempty; otherwise only the exact alias string matches. For example, `Device Status.RoomTemp:value` matches alias `DeviceStatus` while the property key `RoomTemp` remains exact and case-sensitive. Compact and spaced aliases such as `DeviceTemp` and `Device Temp` match by the same rule. This alias matching does not apply to remote events or local actions, and does not change payloads or action names. Previously dormant bindings with a Java-equivalent authored alias can now receive local event updates.
 
 ### Conditional Visibility
 
