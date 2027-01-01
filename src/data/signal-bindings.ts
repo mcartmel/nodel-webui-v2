@@ -1,8 +1,8 @@
-import type { NodelActivityLogEntry } from '../api/nodel-types';
 import { getControlRuntime } from './control-runtime';
 import { asciiToken } from '../utils/text-normalization';
 import { trimPointReference } from '../utils/edge-whitespace';
 import { hasOwn, isRecord } from '../utils/records';
+import { signalAliasKey } from './signal-alias';
 
 export interface SignalBinding {
   signal: string;
@@ -33,8 +33,16 @@ export interface SignalTargetAggregator {
 
 export type SignalTargetAggregators = Record<string, SignalTargetAggregator>;
 
+interface SignalBindingOptions {
+  join?: string | null;
+  optionsSignal?: string | null;
+  aggregators?: SignalTargetAggregators;
+  onSourceState?: (state: SignalBindingSourceState) => void;
+  beforeRebind?: ((hasBindings: boolean) => void) | undefined;
+}
+
 export interface SignalBindingController {
-  sync(signal: string | null, signals: string | null, defaultTarget: string | undefined, handlers: SignalTargetHandlers, options?: { join?: string | null; optionsSignal?: string | null; aggregators?: SignalTargetAggregators; onSourceState?: (state: SignalBindingSourceState) => void }): void;
+  sync(signal: string | null, signals: string | null, defaultTarget: string | undefined, handlers: SignalTargetHandlers, options?: SignalBindingOptions): void;
   dispose(): void;
 }
 
@@ -52,10 +60,6 @@ function formatSignalValue(value: unknown) {
   }
 
   return JSON.stringify(value, null, 2) ?? '';
-}
-
-function isMatchingSignal(entry: NodelActivityLogEntry, signal: string) {
-  return entry.source === 'local' && entry.type === 'event' && String(entry.alias ?? '') === signal;
 }
 
 function unescapeSignalSegment(value: string) {
@@ -122,7 +126,7 @@ function parseSignalExpression(value: string): Pick<SignalBinding, 'signal' | 'p
 }
 
 function signalBindingIdentity(binding: SignalBinding) {
-  return JSON.stringify([binding.signal, binding.path ?? [], binding.target, binding.mode]);
+  return JSON.stringify([signalAliasKey(binding.signal), binding.path ?? [], binding.target, binding.mode]);
 }
 
 function extractSignalValue(value: unknown, path?: string[]) {
@@ -226,32 +230,49 @@ export function parseSignalBindings(signal: string | null, signals?: string | nu
 }
 
 export function signalBindingKey(bindings: SignalBinding[]) {
-  return bindings.map((binding) => signalBindingIdentity(binding)).join(';');
+  // Only bindings for the same point compete on an entry. Stable-sort a copy for the key only.
+  const ordered = [...bindings].sort((a, b) => {
+    const left = signalAliasKey(a.signal);
+    const right = signalAliasKey(b.signal);
+    return left < right ? -1 : left > right ? 1 : 0;
+  });
+  return [...new Set(ordered.map(signalBindingIdentity))].join(';');
 }
 
-export function subscribeSignalBindings(element: HTMLElement, bindings: SignalBinding[], handlers: SignalTargetHandlers, aggregators: SignalTargetAggregators = {}, onSourceState?: (state: SignalBindingSourceState) => void) {
-  const aggregateGroups = new Map<string, { binding: SignalBinding; bindings: string[]; values: Map<string, boolean>; mode: SignalBindingMode; target: string }>();
+export function subscribeSignalBindings(element: HTMLElement, bindings: SignalBinding[], handlers: SignalTargetHandlers, aggregators: SignalTargetAggregators = {}, onSourceState?: (state: SignalBindingSourceState) => void, isCurrent = () => true) {
+  const preparedByIdentity = new Map<string, { binding: SignalBinding; aliasKey: string; identity: string }>();
   for (const binding of bindings) {
+    const identity = signalBindingIdentity(binding);
+    if (!preparedByIdentity.has(identity)) {
+      preparedByIdentity.set(identity, { binding, aliasKey: signalAliasKey(binding.signal), identity });
+    }
+  }
+  const preparedBindings = [...preparedByIdentity.values()];
+  const aggregateGroups = new Map<string, { binding: SignalBinding; bindings: string[]; values: Map<string, boolean>; mode: SignalBindingMode; target: string }>();
+  for (const { binding, identity } of preparedBindings) {
     if (binding.mode === 'last' || !aggregators[binding.target]) {
       continue;
     }
     const key = `${binding.target}:${binding.mode}`;
     const group = aggregateGroups.get(key) ?? { binding, bindings: [], values: new Map<string, boolean>(), mode: binding.mode, target: binding.target };
-    const identity = signalBindingIdentity(binding);
-    if (!group.bindings.includes(identity)) {
-      group.bindings.push(identity);
-    }
+    group.bindings.push(identity);
     aggregateGroups.set(key, group);
   }
 
   return getControlRuntime().subscribeSignals(element, (state) => {
+    if (!isCurrent()) return;
     onSourceState?.({ loading: state.loading, connected: state.connected, error: state.error });
     const entries = state.entries;
 
     for (const entry of entries) {
+      if (entry.source !== 'local' || entry.type !== 'event' || typeof entry.alias !== 'string') {
+        continue;
+      }
       const updatedAggregateGroups = new Set<string>();
-      for (const binding of bindings) {
-        if (isMatchingSignal(entry, binding.signal)) {
+      const entryAliasKey = signalAliasKey(entry.alias);
+      for (const { binding, aliasKey, identity } of preparedBindings) {
+        if (entryAliasKey === aliasKey) {
+          if (!isCurrent()) return;
           const rawValue = extractSignalValue(entry.arg, binding.path);
           const value = formatSignalValue(rawValue);
           const aggregator = aggregators[binding.target];
@@ -264,12 +285,13 @@ export function subscribeSignalBindings(element: HTMLElement, bindings: SignalBi
           if (!group) {
             continue;
           }
-          group.values.set(signalBindingIdentity(binding), aggregator.evaluate(value, rawValue));
+          group.values.set(identity, aggregator.evaluate(value, rawValue));
           updatedAggregateGroups.add(`${binding.target}:${binding.mode}`);
         }
       }
 
       for (const groupKey of updatedAggregateGroups) {
+        if (!isCurrent()) return;
         const group = aggregateGroups.get(groupKey);
         const aggregator = group ? aggregators[group.target] : null;
         if (!group || !aggregator) {
@@ -288,9 +310,10 @@ export function subscribeSignalBindings(element: HTMLElement, bindings: SignalBi
 export function createSignalBindingController(element: HTMLElement): SignalBindingController {
   let bindingsKey = '';
   let subscription: { dispose(): void } | null = null;
+  let revision = 0;
 
   return {
-    sync(signal: string | null, signals: string | null, defaultTarget: string | undefined, handlers: SignalTargetHandlers, options: { join?: string | null; optionsSignal?: string | null; aggregators?: SignalTargetAggregators; onSourceState?: (state: SignalBindingSourceState) => void } = {}) {
+    sync(signal, signals, defaultTarget, handlers, options = {}) {
       const supportedTargets = new Set(Object.keys(handlers));
       const bindings = parseSignalBindings(signal, signals, defaultTarget, options.join, options.optionsSignal).filter((binding) => supportedTargets.has(binding.target) && !(binding.target === 'options' && binding.mode !== 'last'));
       const nextKey = signalBindingKey(bindings);
@@ -302,12 +325,20 @@ export function createSignalBindingController(element: HTMLElement): SignalBindi
       subscription?.dispose();
       subscription = null;
       bindingsKey = nextKey;
+      const current = ++revision;
+      const isCurrent = () => current === revision;
+      const hasBindings = bindings.length > 0;
+      options.beforeRebind?.(hasBindings);
 
-      if (bindings.length > 0) {
-        subscription = subscribeSignalBindings(element, bindings, handlers, options.aggregators, options.onSourceState);
+      // Reset hooks and synchronous replay can rebind or disconnect the control.
+      if (hasBindings && isCurrent()) {
+        const next = subscribeSignalBindings(element, bindings, handlers, options.aggregators, options.onSourceState, isCurrent);
+        if (isCurrent()) subscription = next;
+        else next.dispose();
       }
     },
     dispose() {
+      revision += 1;
       subscription?.dispose();
       subscription = null;
       bindingsKey = '';

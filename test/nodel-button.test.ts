@@ -205,6 +205,19 @@ describe('nodel-button', () => {
     expect(host.hasAttribute('active')).toBe(true);
   });
 
+  it('matches spaced join feedback while preserving the authored action name', async () => {
+    document.body.innerHTML = '<nodel-button join="Power Level">Power</nodel-button>';
+    await customElements.whenDefined('nodel-button');
+    await flush();
+    const host = document.querySelector('nodel-button') as HTMLElement;
+
+    emitSignal('PowerLevel', 'on');
+    expect(host.hasAttribute('active')).toBe(true);
+    host.querySelector('button')?.click();
+    await flush();
+    expect(actionMock.callNodeAction).toHaveBeenCalledWith('Power Level', {});
+  });
+
   it('calls multiple click actions in declaration order', async () => {
     document.body.innerHTML = '<nodel-button actions="Prepare; Start" arg="true" arg-type="boolean">Start</nodel-button>';
     await customElements.whenDefined('nodel-button');

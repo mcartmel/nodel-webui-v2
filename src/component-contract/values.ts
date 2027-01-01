@@ -12,7 +12,7 @@ export const preferredToggleIconNames = [
 export const confirmationAttributes: NodelAttributeDefinition[] = [
   { name: 'confirm', description: 'Enable confirmation when present, or provide confirmation body text as its value.', valueType: 'presence-or-text', syntax: 'confirm | confirm="Confirmation text"', defaultValue: 'false' },
   { name: 'confirm-mode', description: 'Confirmation mode. Code mode requires the configured local signal value.', values: ['standard', 'code'], defaultValue: 'standard' },
-  { name: 'confirm-code-signal', description: 'Exact local signal alias containing the expected operator code.', syntax: 'LocalSignalAlias', defaultDescription: 'Derived: ConfirmCode in code mode; unused in standard mode.' },
+  { name: 'confirm-code-signal', description: 'Local signal alias containing the expected operator code; aliases compare by Java SimpleName identity for nonempty matching keys and exact string equality when the key is empty.', syntax: 'LocalSignalAlias', defaultDescription: 'Derived: ConfirmCode in code mode; unused in standard mode.' },
   { name: 'confirm-title', description: 'Confirmation dialog title.' },
   { name: 'confirm-text', description: 'Confirmation dialog body text.' },
   { name: 'confirm-label', description: 'Confirmation button label.', defaultValue: 'Confirm' },

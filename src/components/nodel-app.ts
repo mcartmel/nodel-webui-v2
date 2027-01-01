@@ -246,10 +246,7 @@ export class NodelApp extends HTMLElement implements NodelNavigationHost {
     } else if (name === 'title') {
       this.syncTitle();
     } else if (name === 'signal' || name === 'signals') {
-      this.signalTitle = null;
-      this.syncTitle();
-      this.dispatchSignalTitleChange();
-      this.syncSignalSubscription();
+      this.syncSignalSubscription(() => this.setSignalTitle(null));
     } else if (name === 'offline-mode') {
       this.syncConnectivityPresentation();
     } else if ((BACKGROUND_ATTRIBUTE_NAMES as readonly string[]).includes(name)) {
@@ -718,14 +715,16 @@ export class NodelApp extends HTMLElement implements NodelNavigationHost {
     }
   }
 
-  private syncSignalSubscription() {
+  private syncSignalSubscription(beforeRebind?: () => void) {
     this.signalBindings.sync(this.getAttribute('signal'), this.getAttribute('signals'), 'title', {
-      title: (value) => {
-        this.signalTitle = value;
-        this.syncTitle();
-        this.dispatchSignalTitleChange();
-      }
-    });
+      title: (value) => this.setSignalTitle(value)
+    }, { beforeRebind });
+  }
+
+  private setSignalTitle(value: string | null) {
+    this.signalTitle = value;
+    this.syncTitle();
+    this.dispatchSignalTitleChange();
   }
 
   private dispatchSignalTitleChange() {

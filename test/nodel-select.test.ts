@@ -1,3 +1,4 @@
+import { installControlRuntime } from '../src/data/control-runtime';
 import { flush } from './helpers';
 
 function required<T>(value: T | undefined): T {
@@ -294,6 +295,78 @@ describe('nodel-select', () => {
 
     expect(actionMock.callNodeAction).toHaveBeenCalledWith('SetSource', { arg: 'hdmi2' });
     expect(select.getAttribute('value')).toBe('hdmi2');
+  });
+
+  it('applies spaced options-signal bindings to compact wire aliases', async () => {
+    document.body.innerHTML = '<nodel-select options-signal="Available Sources"></nodel-select>';
+    await customElements.whenDefined('nodel-select');
+    await flush();
+    const select = document.querySelector('nodel-select') as HTMLElement;
+    const updated = vi.fn();
+    select.addEventListener('nodel-options-updated', updated);
+
+    emitSignal('AvailableSources', [{ value: 'A', label: 'Alpha' }]);
+    await flush();
+
+    expect(select.dataset.optionsState).toBe('ready');
+    expect(Array.from(select.querySelectorAll('nodel-button'), (option) => option.textContent)).toEqual(['Alpha']);
+    expect(updated).toHaveBeenCalledOnce();
+  });
+
+  it.for([
+    'Sources.items:options; Sources.name:label',
+    'Sources.lock:disabled(any); Sources.items:options'
+  ])('stops replay after an options listener disconnects: %s', (bindings, { onTestFinished }) => {
+    const dispose = vi.fn();
+    onTestFinished(installControlRuntime({
+      callAction: vi.fn(),
+      subscribeSignals: (_element, listener) => {
+        listener({ loading: false, connected: true, error: '', entries: [
+          { seq: 1, timestamp: '', source: 'local', type: 'event', alias: 'Sources', arg: { lock: true, items: ['A'], name: 'Stale' } }
+        ] });
+        return { dispose };
+      }
+    }));
+    const select = document.createElement('nodel-select');
+    document.body.append(select);
+    select.addEventListener('nodel-options-updated', () => select.remove());
+    select.setAttribute('signals', bindings);
+
+    expect(select.isConnected).toBe(false);
+    expect(select.hasAttribute('label')).toBe(false);
+    expect(select.hasAttribute('disabled')).toBe(false);
+    expect(dispose).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['signal', 'AvailableSources:options'],
+    ['signals', 'Other:options; AvailableSources:options']
+  ])('keeps %s options when a redundant options-signal is removed, then resets on real changes', (attribute, bindings) => {
+    document.body.innerHTML = `
+      <nodel-select ${attribute}="${bindings}" options-signal="Available Sources">
+        <nodel-button value="Fallback">Fallback</nodel-button>
+      </nodel-select>
+    `;
+    const select = document.querySelector<HTMLElement>('nodel-select')!;
+    emitSignal('AvailableSources', ['A']);
+    const option = select.querySelector('nodel-button');
+    expect(option?.textContent).toBe('A');
+
+    select.removeAttribute('options-signal');
+    expect(select.dataset.optionsState).toBe('ready');
+    expect(select.querySelector('nodel-button')).toBe(option);
+    expect(activityMock.listeners).toHaveLength(1);
+
+    select.setAttribute(attribute, 'Other Sources:options');
+    expect(select.dataset.optionsState).toBe('loading');
+    expect(select.querySelector('nodel-button')?.textContent).toBe('Fallback');
+    emitSignal('OtherSources', ['B']);
+    expect(select.dataset.optionsState).toBe('ready');
+    expect(select.querySelector('nodel-button')?.textContent).toBe('B');
+
+    select.removeAttribute(attribute);
+    expect(select.dataset.optionsState).toBe('static');
+    expect(select.querySelector('nodel-button')?.textContent).toBe('Fallback');
   });
 
   it('keeps the last valid dynamic select options on malformed payloads', async () => {

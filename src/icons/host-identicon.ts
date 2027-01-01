@@ -1,5 +1,5 @@
 import Identicon from 'identicon.js';
-import XXH from 'xxhashjs';
+import h64 from 'xxhashjs/lib/xxhash64.js';
 
 export const HOST_ICON_CACHE_LIMIT = 256;
 
@@ -15,7 +15,7 @@ function cachedHostIcon(host: string): string {
     return cached;
   }
 
-  const hash = XXH.h64(host, 0x4e6f64656c).toString(16).padStart(16, '0');
+  const hash = h64(host, 0x4e6f64656c).toString(16).padStart(16, '0');
   const svg = new Identicon(hash, {
     background: [255, 255, 255, 0],
     margin: 0.1,
