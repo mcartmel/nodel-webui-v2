@@ -255,7 +255,7 @@ describe('nodel document definition', () => {
     expect(byName('nodel-palette').attributes.find((attribute) => attribute.name === 'actions')?.description).toContain('select, live, commit');
     expect(byName('nodel-button').attributes.find((attribute) => attribute.name === 'actions')?.syntax).toContain('ActionName[:phase]');
     expect(byName('nodel-pad').attributes.find((attribute) => attribute.name === 'up-actions')?.syntax).toContain('ActionName[:phase]');
-    expect(byName('nodel-select').attributes.find((attribute) => attribute.name === 'options-signal')?.syntax).toBe('SignalName[.path]');
+    expect(byName('nodel-select').attributes.find((attribute) => attribute.name === 'options-signal')?.syntax).toBe('SignalName[.path][:target][; or , ...]');
     expect(byName('nodel-button').attributes.find((attribute) => attribute.name === 'confirm')?.valueType).toBe('presence-or-text');
     expect(byName('nodel-button').attributes.find((attribute) => attribute.name === 'confirm-code-signal')?.syntax).toBe('LocalSignalAlias');
     expect(byName('nodel-button').attributes.find((attribute) => attribute.name === 'signals')?.syntax).toContain('[:target]');
@@ -301,12 +301,12 @@ describe('nodel document definition', () => {
       byName('nodel-icon')
         .signalBindings.find((binding) => binding.attribute === 'signal')
         ?.targets.map((target) => target.name)
-    ).toEqual(['name']);
+    ).toEqual(['name', 'family', 'style', 'alt', 'label', 'tone']);
     expect(
       byName('nodel-icon')
         .signalBindings.find((binding) => binding.attribute === 'signals')
         ?.targets.map((target) => target.name)
-    ).toEqual(expect.arrayContaining(['name', 'family', 'style']));
+    ).toEqual(['name', 'family', 'style', 'alt', 'label', 'tone', 'visibility']);
     expect(byName('nodel-toggle').attributes.find((attribute) => attribute.name === 'on-icon')?.valueType).toBe('enum');
     expect(byName('nodel-status').attributes.find((attribute) => attribute.name === 'state')?.valueType).toBe('enum-or-string');
     expect(byName('nodel-status').attributes.find((attribute) => attribute.name === 'level')?.syntax).toBe('integer-prefixed text');

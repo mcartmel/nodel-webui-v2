@@ -27,16 +27,16 @@ describe('component contract', () => {
     expect(page.attributes.find((attribute) => attribute.name === 'title')).toMatchObject({ consumption: 'parent', lifecycle: 'initialization', consumer: 'nodel-app' });
     expect(page.attributes.find((attribute) => attribute.name === 'min-height')).toMatchObject({ values: ['auto', 'viewport'], defaultValue: 'auto', consumption: 'observed', lifecycle: 'dynamic' });
     expect((NodelPage as typeof NodelPage & { observedAttributes?: string[] }).observedAttributes ?? []).toEqual(['action', 'actions', 'arg', 'arg-type', 'min-height', 'bleed']);
-    expect(page.actionBindings).toEqual(expect.arrayContaining([{ attribute: 'action', phases: ['activate'], defaultPhase: 'activate' }, { attribute: 'actions', phases: ['activate'], defaultPhase: 'activate' }]));
-    expect(button.actionBindings).toEqual(expect.arrayContaining([
+    expect(page.actionBindings).toMatchObject([{ attribute: 'action', phases: ['activate'], defaultPhase: 'activate' }, { attribute: 'actions', phases: ['activate'], defaultPhase: 'activate' }]);
+    expect(button.actionBindings).toMatchObject([
       { attribute: 'action', phases: ['click', 'press', 'release'], defaultPhase: 'click' },
       { attribute: 'actions', phases: ['click', 'press', 'release'], defaultPhase: 'click' },
       { attribute: 'join', phases: ['click'], defaultPhase: 'click' },
       { attribute: 'action-on', phases: ['press'], defaultPhase: 'press' },
       { attribute: 'action-off', phases: ['release'], defaultPhase: 'release' }
-    ]));
-    expect(button.signalBindings.find((binding) => binding.attribute === 'signals')).toMatchObject({ defaultTarget: 'active', targets: expect.arrayContaining([{ name: 'active', aggregations: ['any', 'all'] }, { name: 'disabled', aggregations: ['any', 'all'] }]) });
-    expect(button.signalBindings.find((binding) => binding.attribute === 'join')).toEqual({ attribute: 'join', defaultTarget: 'active', targets: [{ name: 'active', aggregations: [] }] });
+    ]);
+    expect(button.signalBindings.find((binding) => binding.attribute === 'signals')).toMatchObject({ defaultTarget: 'active', targets: expect.arrayContaining([expect.objectContaining({ name: 'active', aggregations: ['any', 'all'] }), expect.objectContaining({ name: 'disabled', aggregations: ['any', 'all'] })]) });
+    expect(button.signalBindings.find((binding) => binding.attribute === 'join')).toMatchObject({ attribute: 'join', defaultTarget: 'active', targets: [{ name: 'active', aggregations: ['any', 'all'] }, { name: 'label', aggregations: [] }, { name: 'disabled', aggregations: ['any', 'all'] }] });
     expect(pad.actionBindings.find((binding) => binding.attribute === 'up-action')?.phases).toEqual(['click', 'press', 'release']);
     expect(componentContracts.find((element) => element.name === 'nodel-editor')?.attributes.find((attribute) => attribute.name === 'default-file')?.lifecycle).toBe('initialization');
     expect(button.attributes.find((attribute) => attribute.name === 'value')).toMatchObject({ consumption: 'contextual-child' });
@@ -52,10 +52,9 @@ describe('component contract', () => {
       'confirm', 'confirm-mode', 'confirm-code-signal', 'confirm-title', 'confirm-text', 'confirm-label', 'cancel-label', 'confirm-tone'
     ]);
     expect(shortcut).toMatchObject({ catalogue: true, audience: 'custom', registration: 'eager', composition: { requiredParent: 'nodel-app' }, signalBindings: [] });
-    expect(shortcut.actionBindings).toEqual([
-      { attribute: 'action', phases: ['trigger'], defaultPhase: 'trigger' },
-      { attribute: 'actions', phases: ['trigger'], defaultPhase: 'trigger' }
-    ]);
+    expect(shortcut.actionBindings).toEqual(['action', 'actions'].map((attribute) => ({
+      attribute, phases: ['trigger'], defaultPhase: 'trigger', payloads: { trigger: { kind: 'argument', attribute: 'arg', argTypeAttribute: 'arg-type' } }
+    })));
     for (const name of ['ctrl', 'alt', 'shift', 'meta']) expect(shortcut.attributes.find((attribute) => attribute.name === name)).toMatchObject({ valueType: 'boolean', defaultValue: 'false' });
     expect(shortcut.attributes.find((attribute) => attribute.name === 'disabled')).toMatchObject({ valueType: 'boolean', defaultValue: 'false' });
     expect(shortcut.attributes.find((attribute) => attribute.name === 'arg-type')).toMatchObject({ values: ['string', 'number', 'boolean', 'json'], defaultValue: 'string' });
@@ -66,6 +65,35 @@ describe('component contract', () => {
       expect.objectContaining({ name: 'nodel-shortcut-error', detailFields: expect.arrayContaining(['key', 'ctrl', 'alt', 'shift', 'meta']) }),
       expect.objectContaining({ name: 'nodel-shortcut-conflict', detailFields: ['key', 'ctrl', 'alt', 'shift', 'meta', 'count', 'ids'] })
     ]);
+  });
+
+  it('publishes signal-only default feedback rules without changing toggle actions', () => {
+    const toggle = required(componentContracts.find((element) => element.name === 'nodel-toggle'), 'toggle contract');
+    expect(toggle.signalBindings.find((binding) => binding.attribute === 'signal')?.targets.find((target) => target.name === 'state')?.payload).toEqual({
+      kind: 'default',
+      rule: { kind: 'argument', attribute: 'on-arg', argTypeAttribute: 'arg-type', defaultValue: 'true', alternatives: [{ attribute: 'off-arg', defaultValue: 'false' }] },
+      unlessPresent: ['on-value', 'off-value', 'partial-on-value', 'partial-off-value']
+    });
+    expect(toggle.actionBindings.find((binding) => binding.attribute === 'action')?.payloads).toEqual({
+      toggle: { kind: 'argument', attribute: 'on-arg', argTypeAttribute: 'arg-type', defaultValue: 'true', alternatives: [{ attribute: 'off-arg', defaultValue: 'false' }] },
+      on: { kind: 'argument', attribute: 'on-arg', argTypeAttribute: 'arg-type', defaultValue: 'true' },
+      off: { kind: 'argument', attribute: 'off-arg', argTypeAttribute: 'arg-type', defaultValue: 'false' }
+    });
+    for (const name of ['nodel-segmented', 'nodel-select', 'nodel-palette']) {
+      const element = required(componentContracts.find((item) => item.name === name), `${name} contract`);
+      const target = required(element.signalBindings.find((binding) => binding.attribute === 'signal')?.targets.find((item) => item.name === 'value'), `${name} value target`);
+      expect(target.payload).toMatchObject({ kind: 'default', rule: { kind: 'choice' } });
+    }
+  });
+
+  it('classifies changes to signal default rules as breaking binding metadata', () => {
+    const before = componentContractDocument('1.2.3');
+    const after = structuredClone(before);
+    const toggle = required(after.elements.find((element) => element.name === 'nodel-toggle'), 'toggle contract');
+    const state = required(toggle.signalBindings.find((binding) => binding.attribute === 'signal')?.targets.find((target) => target.name === 'state'), 'toggle state target');
+    if (state.payload?.kind !== 'default') throw new Error('Expected default signal payload');
+    state.payload.unlessPresent = ['on-value', 'off-value'];
+    expect(diffComponentContracts(before, after).breaking).toContain('elements.nodel-toggle.signalBindings.signal.targets.state.payload: changed');
   });
 
   it('documents MDI as additive nodel-icon name syntax without changing its attribute contract', () => {
@@ -299,11 +327,11 @@ describe('component contract', () => {
     expect(diffComponentContracts(after, aliasesRemoved).breaking).toContain('elements.nodel-icon.attributes.name.values: removed image');
   });
 
-  it('keeps icon signal shorthand narrow while exposing family and style through signals', () => {
+  it('defaults the icon signal to name and exposes secondary targets in either binding list', () => {
     const icon = required(componentContracts.find((element) => element.name === 'nodel-icon'), 'icon contract');
-    expect(icon.signalBindings.find((binding) => binding.attribute === 'signal')).toEqual({
-      attribute: 'signal', defaultTarget: 'name', targets: [{ name: 'name', aggregations: [] }]
-    });
+    const signal = icon.signalBindings.find(({ attribute }) => attribute === 'signal');
+    expect(signal?.defaultTarget).toBe('name');
+    expect(signal?.targets.map(({ name }) => name)).toEqual(['name', 'family', 'style', 'alt', 'label', 'tone']);
     expect(icon.signalBindings.find((binding) => binding.attribute === 'signals')?.targets.map((target) => target.name)).toEqual(['name', 'family', 'style', 'alt', 'label', 'tone', 'visibility']);
   });
 });

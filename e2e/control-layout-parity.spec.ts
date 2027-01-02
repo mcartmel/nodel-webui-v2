@@ -140,6 +140,42 @@ async function expectFocusIsNotClipped(control: Locator) {
 }
 
 test.describe('retained control and layout parity', () => {
+  test('hides disabled custom palette fields while keeping the native picker usable', async ({ page }) => {
+    await openCatalogue(page, 'Palette');
+    await page.evaluate(() => {
+      const fixture = document.createElement('div');
+      fixture.dataset.paletteHiddenRegression = '';
+      fixture.innerHTML = '<nodel-palette label="Colour"></nodel-palette>';
+      document.body.append(fixture);
+    });
+
+    const palette = page.locator('[data-palette-hidden-regression] nodel-palette');
+    const custom = palette.locator('.nodel-palette-custom');
+    const colorInput = palette.locator('.nodel-palette-custom-input');
+    const valueLabel = palette.locator('.nodel-palette-value-label');
+    const valueError = palette.locator('.nodel-palette-value-error');
+
+    await expect(palette).toHaveAttribute('data-picker', 'off');
+    await expect(custom).toBeHidden();
+    await expect(custom).toHaveCSS('display', 'none');
+    await expect(colorInput).toBeHidden();
+    await expect(palette.locator('.nodel-palette-custom-button')).toBeHidden();
+    await expect(valueLabel).toBeHidden();
+    await expect(valueError).toBeHidden();
+
+    await palette.evaluate((element) => element.setAttribute('picker', 'native'));
+    await expect(custom).toBeVisible();
+    await expect(colorInput).toBeVisible();
+    await colorInput.fill('#123456');
+    await palette.locator('.nodel-palette-custom-button').click();
+    await expect(palette).toHaveAttribute('value', '#123456');
+
+    await palette.evaluate((element) => element.setAttribute('value-field', 'hidden'));
+    await expect(valueLabel).toBeHidden();
+    await expect(valueLabel).toHaveCSS('display', 'none');
+    await expect(palette.locator('.nodel-palette-value-input')).toBeHidden();
+  });
+
   test('formats live palette values and renders partial compact states', async ({ page }, testInfo) => {
     const screenshotOptions = { maxDiffPixels: testInfo.project.name === 'chromium-forced-colors' ? 1500 : 150 };
     const requests: string[] = [];

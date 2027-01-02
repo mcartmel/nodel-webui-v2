@@ -10,6 +10,24 @@ function compareSet(label: string, before: readonly string[], after: readonly st
 function infoIfChanged(label: string, before: unknown, after: unknown, diff: ComponentContractDiff) { if (JSON.stringify(before) !== JSON.stringify(after)) diff.informational.push(`${label}: changed`); }
 function signalMap(bindings: ComponentSignalBindingContract[]) { return new Map(bindings.map((binding) => [binding.attribute, binding])); }
 
+function stableMetadata(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableMetadata).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).sort(compareCodeUnits).map((key) => `${JSON.stringify(key)}:${stableMetadata((value as Record<string, unknown>)[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function compareBindingMetadata(label: string, before: object | undefined, after: object | undefined, diff: ComponentContractDiff) {
+  if (!before) {
+    if (after) diff.additive.push(`${label}: added`);
+  } else if (!after) {
+    diff.breaking.push(`${label}: removed`);
+  } else {
+    if (stableMetadata(before) !== stableMetadata(after)) diff.breaking.push(`${label}: changed`);
+  }
+}
+
 const completionRank = { hidden: 0, advanced: 1, recommended: 2 } as const;
 
 function numericNarrowed(before: ComponentAttributeContract['numeric'], after: ComponentAttributeContract['numeric']): boolean {
@@ -46,6 +64,7 @@ function compareAttributes(label: string, before: ComponentAttributeContract[], 
     if (attribute.lifecycle !== next.lifecycle) diff.breaking.push(`${prefix}.lifecycle: changed`);
     infoIfChanged(`${prefix}.description`, attribute.description, next.description, diff);
     infoIfChanged(`${prefix}.syntax`, attribute.syntax, next.syntax, diff);
+    compareBindingMetadata(`${prefix}.signalReference`, attribute.signalReference, next.signalReference, diff);
     if (attribute.defaultDescription !== next.defaultDescription) diff.breaking.push(`${prefix}.defaultDescription: changed`);
     infoIfChanged(`${prefix}.legacy`, attribute.legacy, next.legacy, diff);
   }
@@ -65,17 +84,31 @@ function compareElement(before: ComponentContract, after: ComponentContract, dif
     if (before.registration === 'lazy' || after.registration === 'auto-host') diff.breaking.push(`${prefix}.registration: lazy availability lost`);
   }
   const oldActions = new Map(before.actionBindings.map((binding) => [binding.attribute, binding])); const newActions = new Map(after.actionBindings.map((binding) => [binding.attribute, binding]));
-  for (const [name, binding] of oldActions) { const next = newActions.get(name); if (!next) diff.breaking.push(`${prefix}.actionBindings.${name}: removed`); else { compareSet(`${prefix}.actionBindings.${name}.phases`, binding.phases, next.phases, diff); if (binding.defaultPhase !== next.defaultPhase) diff.breaking.push(`${prefix}.actionBindings.${name}.defaultPhase: changed`); } }
+  for (const [name, binding] of oldActions) {
+    const next = newActions.get(name);
+    if (!next) diff.breaking.push(`${prefix}.actionBindings.${name}: removed`);
+    else {
+      compareSet(`${prefix}.actionBindings.${name}.phases`, binding.phases, next.phases, diff);
+      if (binding.defaultPhase !== next.defaultPhase) diff.breaking.push(`${prefix}.actionBindings.${name}.defaultPhase: changed`);
+      for (const phase of new Set([...Object.keys(binding.payloads ?? {}), ...Object.keys(next.payloads ?? {})])) {
+        compareBindingMetadata(`${prefix}.actionBindings.${name}.payloads.${phase}`, binding.payloads?.[phase], next.payloads?.[phase], diff);
+      }
+    }
+  }
   for (const name of newActions.keys()) if (!oldActions.has(name)) diff.additive.push(`${prefix}.actionBindings.${name}: added`);
   const oldSignals = signalMap(before.signalBindings); const newSignals = signalMap(after.signalBindings);
   for (const [name, binding] of oldSignals) {
     const next = newSignals.get(name); if (!next) { diff.breaking.push(`${prefix}.signalBindings.${name}: removed`); continue; }
-    if (binding.defaultTarget !== next.defaultTarget) diff.breaking.push(`${prefix}.signalBindings.${name}.defaultTarget: changed`);
+    if (binding.defaultTarget !== next.defaultTarget) (binding.defaultTarget === undefined ? diff.additive : diff.breaking).push(`${prefix}.signalBindings.${name}.defaultTarget: ${binding.defaultTarget === undefined ? 'added' : 'changed'}`);
     const oldTargets = new Map(binding.targets.map((target) => [target.name, target])); const newTargets = new Map(next.targets.map((target) => [target.name, target]));
     for (const [target, definition] of oldTargets) { const following = newTargets.get(target); if (!following) diff.breaking.push(`${prefix}.signalBindings.${name}.targets.${target}: removed`); else compareSet(`${prefix}.signalBindings.${name}.targets.${target}.aggregations`, definition.aggregations, following.aggregations, diff); }
-    for (const target of newTargets.keys()) if (!oldTargets.has(target)) diff.additive.push(`${prefix}.signalBindings.${name}.targets.${target}: added`);
+    for (const [target, definition] of newTargets) {
+      if (!oldTargets.has(target)) diff.additive.push(`${prefix}.signalBindings.${name}.targets.${target}: added`);
+      else compareBindingMetadata(`${prefix}.signalBindings.${name}.targets.${target}.payload`, oldTargets.get(target)?.payload, definition.payload, diff);
+    }
   }
   for (const name of newSignals.keys()) if (!oldSignals.has(name)) diff.additive.push(`${prefix}.signalBindings.${name}: added`);
+  for (const name of ['ownedChildActions', 'directionalActions', 'actionContexts', 'actionGuards'] as const) compareBindingMetadata(`${prefix}.${name}`, before[name], after[name], diff);
   const oldEvents = new Map(before.events.map((event) => [event.name, event])); const newEvents = new Map(after.events.map((event) => [event.name, event]));
   for (const [name, event] of oldEvents) { const next = newEvents.get(name); if (!next) diff.breaking.push(`${prefix}.events.${name}: removed`); else { compareSet(`${prefix}.events.${name}.detailFields`, event.detailFields, next.detailFields, diff); if (event.bubbles !== next.bubbles || event.composed !== next.composed) diff.breaking.push(`${prefix}.events.${name}: propagation changed`); infoIfChanged(`${prefix}.events.${name}.description`, event.description, next.description, diff); } }
   for (const name of newEvents.keys()) if (!oldEvents.has(name)) diff.additive.push(`${prefix}.events.${name}: added`);
