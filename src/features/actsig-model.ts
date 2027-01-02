@@ -95,7 +95,7 @@ function orderFor(definition: { order?: number } | undefined) {
 function canonicalSchema(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalSchema);
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.keys(value as Record<string, unknown>).sort().map((key) => [key, canonicalSchema((value as Record<string, unknown>)[key])]));
+    return Object.fromEntries(Object.keys(value).sort().map((key) => [key, canonicalSchema((value as Record<string, unknown>)[key])]));
   }
   return value;
 }
