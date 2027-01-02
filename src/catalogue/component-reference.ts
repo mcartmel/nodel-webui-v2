@@ -1,10 +1,9 @@
 import {
   componentContractCommonAttributes,
   componentContracts,
-  findComponentContract,
-  type ComponentAttributeContract,
-  type ComponentContract
-} from '../component-contract';
+  findComponentContract
+} from '../component-contract/browser';
+import type { ComponentAttributeContract, ComponentContract } from '../component-contract/types';
 import '../components/nodel-collapse';
 
 export interface CatalogueReferenceOptions {

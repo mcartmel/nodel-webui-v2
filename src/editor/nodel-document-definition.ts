@@ -5,16 +5,16 @@ import type { SyntaxNode } from '@lezer/common';
 import {
   componentContractCommonAttributes as commonNodelAttributes,
   componentContracts as nodelDocumentElements,
-  componentContractStyles,
   findComponentContract as findNodelElement
-} from '../component-contract';
+} from '../component-contract/browser';
+import { componentContractStyles } from '../component-contract/styles';
 import { slugPageTitle } from '../navigation/navigation';
 import type { IconIndex } from '../icons/catalogue-loader';
 import { formatIconReference, parseIconReference } from '../icons/icon-reference';
 import { authoredPageDocumentSnippet, authoredPageHead, authoredPageScaffold, authoredPageScaffoldSnippet } from './authored-page-scaffold';
 
 export { authoredPageDocumentSnippet, authoredPageHead, authoredPageScaffold, authoredPageScaffoldSnippet, commonNodelAttributes, findNodelElement, nodelDocumentElements };
-export type { ComponentAttributeContract as NodelAttributeDefinition, ComponentContract as NodelElementDefinition } from '../component-contract';
+export type { ComponentAttributeContract as NodelAttributeDefinition, ComponentContract as NodelElementDefinition } from '../component-contract/types';
 
 const section = {
   recommended: { name: 'Recommended Nodel elements', rank: 0 },

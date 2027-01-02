@@ -1,0 +1,218 @@
+[
+  {
+    "html": "<nodel-page action=\"OpenPage:activate\"></nodel-page><nodel-button actions=\"Run:press;Audit:release\" action-on=\"Hold\" action-off=\"Release\"></nodel-button><nodel-button join=\"Fallback\"></nodel-button>",
+    "actions": ["OpenPage", "Run", "Audit", "Hold", "Release", "Fallback"],
+    "signals": ["Fallback"],
+    "expectedSchemas": {
+      "actions": { "OpenPage": null, "Run": null, "Audit": null, "Hold": null, "Release": null, "Fallback": null },
+      "signals": { "Fallback": null }
+    },
+    "absenceReasons": {
+      "actions": { "OpenPage": "page activation has no authored argument", "Run": "button action has no authored argument", "Audit": "button action has no authored argument", "Hold": "legacy press alias has no authored argument", "Release": "legacy release alias has no authored argument", "Fallback": "join action has no authored argument" },
+      "signals": { "Fallback": "active is a display state, not a schema declaration" }
+    }
+  },
+  {
+    "html": "<nodel-pad press-mode=\"momentary\" up-action=\"MoveUp:press\" down-actions=\"MoveDown:press;Stop:release\" center-action=\"Center\"></nodel-pad><nodel-stepper action=\"SetTemp:commit\" actions=\"Log:live\" signal=\"Device.Temp:value\"></nodel-stepper><nodel-button action=\"Facility:Zone:SetTarget:click\" signal=\"Bad:value\"></nodel-button>",
+    "actions": ["MoveUp", "MoveDown", "Stop", "Center", "SetTemp", "Log", "Facility:Zone:SetTarget"],
+    "signals": ["Device"],
+    "expectedSchemas": {
+      "actions": { "MoveUp": { "type": "string" }, "MoveDown": { "type": "string" }, "Stop": { "type": "string" }, "Center": { "type": "string" }, "SetTemp": { "type": "number", "min": 0, "max": 100, "step": 1 }, "Log": { "type": "number", "min": 0, "max": 100, "step": 1 }, "Facility:Zone:SetTarget": null },
+      "signals": { "Device": null }
+    },
+    "absenceReasons": {
+      "actions": { "Facility:Zone:SetTarget": "button dispatch has no authored argument" },
+      "signals": { "Device": "reading a nested path gives no schema for the whole point" }
+    },
+    "uses": [
+      { "action": "MoveUp", "phase": "press" },
+      { "action": "MoveDown", "phase": "press" },
+      { "action": "Stop", "phase": "release" },
+      { "action": "Center", "phase": "press" },
+      { "action": "Center", "phase": "release" },
+      { "action": "SetTemp", "phase": "commit" },
+      { "action": "Log", "phase": "live" },
+      { "action": "Facility:Zone:SetTarget", "phase": "click" },
+      { "signal": "Device", "target": "value", "path": ["Temp"], "mode": "last" }
+    ]
+  },
+  {
+    "html": "<nodel-pad action=\"Navigate\" center-actions=\"Select;Ignored:press\"></nodel-pad><nodel-pad press-mode=\"momentary\" actions=\"Move;Ignored:click\" left-action=\"Left:press\"></nodel-pad>",
+    "actions": ["Navigate", "Select", "Move", "Left"],
+    "signals": [],
+    "uses": [
+      { "action": "Navigate", "phase": "click" },
+      { "action": "Select", "phase": "click" },
+      { "action": "Move", "phase": "press" },
+      { "action": "Move", "phase": "release" },
+      { "action": "Left", "phase": "press" }
+    ]
+  },
+  {
+    "html": "<nodel-pad action=\"Shadowed\" up-action=\"Up\" down-action=\"Down\" left-actions=\"Left\" right-action=\"Right\" center-action=\"Other:release\"></nodel-pad>",
+    "actions": ["Up", "Down", "Left", "Right"],
+    "signals": []
+  },
+  {
+    "html": "<nodel-pad center=\"hide\" action=\"Shadowed\" up-action=\"Up\" down-action=\"Down\" left-actions=\"Left\" right-action=\"Right\"></nodel-pad><nodel-pad center=\"hide\" action=\"Fallback\" center-actions=\"Hidden\"></nodel-pad>",
+    "actions": ["Up", "Down", "Left", "Right", "Fallback"],
+    "signals": [],
+    "uses": [
+      { "action": "Up", "phase": "click" },
+      { "action": "Down", "phase": "click" },
+      { "action": "Left", "phase": "click" },
+      { "action": "Right", "phase": "click" },
+      { "action": "Fallback", "phase": "click" }
+    ]
+  },
+  {
+    "html": "<nodel-readout signal=\"Device Status.RoomTemp:value\"></nodel-readout><nodel-button signals=\"Panel:active(any),Panel:disabled(all)\" visibility=\"Door.State\" confirm confirm-mode=\"code\"></nodel-button><nodel-select options-signal=\"AvailableSources\" join=\"DefaultActive\"></nodel-select><nodel-button visibility=\"Device\\.Name.State\"></nodel-button>",
+    "actions": ["DefaultActive"],
+    "signals": ["Device Status", "Panel", "Door", "ConfirmCode", "AvailableSources", "DefaultActive", "Device.Name"]
+  },
+  {
+    "html": "<nodel-button action=\"ButtonAction\" join=\"IgnoredJoin\" signal=\"Door:visibility\"></nodel-button><nodel-button visibility=\"Door\" confirm confirm-code-signal=\"Pin\"></nodel-button><nodel-button confirm confirm-mode=\"code\"></nodel-button><nodel-button confirm confirm-mode=\"code\" confirm-code-signal=\"Device.Pin\"></nodel-button>",
+    "actions": ["ButtonAction"],
+    "signals": ["Door", "IgnoredJoin", "ConfirmCode", "Device.Pin"]
+  },
+  {
+    "html": "<nodel-stepper action=\"SetTarget:commit\" signal=\"Device.Temp:value\" signals=\"Interlock:disabled(any)\"></nodel-stepper>",
+    "actions": ["SetTarget"],
+    "signals": ["Device", "Interlock"],
+    "uses": [
+      { "action": "SetTarget", "phase": "commit" },
+      { "signal": "Device", "target": "value", "path": ["Temp"], "mode": "last" },
+      { "signal": "Interlock", "target": "disabled", "path": [], "mode": "any" }
+    ]
+  },
+  {
+    "html": "<nodel-button action=\"NotDispatched:commit\" join=\"Suppressed\"></nodel-button>",
+    "actions": [],
+    "signals": ["Suppressed"],
+    "uses": [{ "signal": "Suppressed", "target": "active", "path": [], "mode": "last" }]
+  },
+  {
+    "html": "<div confirm-mode=\"code\" signals=\"Door:visibility\"></div><div signal=\"Gate.Open:visibility;NotVisibility:active\"></div><div visibility=\"Window.State\"></div>",
+    "actions": [],
+    "signals": ["Door", "Gate", "Window"],
+    "uses": [
+      { "signal": "Door", "target": "visibility", "path": [], "mode": "last" },
+      { "signal": "Gate", "target": "visibility", "path": ["Open"], "mode": "last" },
+      { "signal": "Window", "target": "visibility", "path": ["State"], "mode": "last" }
+    ]
+  },
+  {
+    "html": "<textarea><nodel-button action=\"NotAnAction\" signal=\"NotASignal\"></nodel-button></textarea><nodel-button action=\"AfterTextarea\"></nodel-button>",
+    "actions": ["AfterTextarea"],
+    "signals": []
+  },
+  {
+    "html": "<nodel-button action='Power &#x2192; On'></nodel-button>",
+    "actions": ["Power → On"],
+    "signals": [],
+    "uses": [{ "action": "Power → On", "phase": "click" }]
+  },
+  {
+    "html": "<nodel-app><nodel-shortcut key=\"F2\" action=\"Shortcut\"></nodel-shortcut><nodel-page title=\"Home\"><nodel-row><nodel-column><nodel-group><nodel-button action=\"Button\" signal=\"ButtonState:active\"></nodel-button><nodel-toggle action=\"Toggle\" signal=\"Switch:state\"></nodel-toggle><nodel-segmented action=\"Segment\" signal=\"Source:value\"><nodel-button value=\"HDMI\">HDMI</nodel-button></nodel-segmented><nodel-select action=\"Select\" options-signal=\"Options\"><nodel-button value=\"Fallback\"></nodel-button></nodel-select><nodel-fader unit=\"db\" action=\"Fader\" signal=\"Level:value\"></nodel-fader><nodel-stepper min=\"16\" max=\"28\" step=\"0.5\" action=\"Stepper\" signal=\"Temp:value\"></nodel-stepper><nodel-text signal=\"Temp\"></nodel-text><nodel-pad action=\"Pad\"></nodel-pad><nodel-palette action=\"Palette\" signal=\"Colour:value\"><nodel-button color=\"#abc\"></nodel-button></nodel-palette><nodel-meter unit=\"db\" signal=\"Meter:value\"></nodel-meter><nodel-readout signal=\"Readout:value\"></nodel-readout><nodel-status signal=\"Status:value\"></nodel-status><nodel-text signal=\"Text:value\"></nodel-text></nodel-group></nodel-column></nodel-row></nodel-page></nodel-app>",
+    "actions": ["Button", "Toggle", "Segment", "Select", "Fader", "Stepper", "Pad", "Palette", "Shortcut"],
+    "signals": ["ButtonState", "Switch", "Source", "Options", "Level", "Temp", "Colour", "Meter", "Readout", "Status", "Text"],
+    "uses": [
+      { "action": "Button", "phase": "click" }, { "action": "Toggle", "phase": "toggle" }, { "action": "Segment", "phase": "select" }, { "action": "Select", "phase": "select" }, { "action": "Fader", "phase": "commit" }, { "action": "Stepper", "phase": "commit" }, { "action": "Pad", "phase": "click" }, { "action": "Palette", "phase": "select" }, { "action": "Shortcut", "phase": "trigger" },
+      { "signal": "ButtonState", "target": "active", "path": [], "mode": "last" }, { "signal": "Switch", "target": "state", "path": [], "mode": "last" }, { "signal": "Source", "target": "value", "path": [], "mode": "last" }, { "signal": "Options", "target": "options", "path": [], "mode": "last" }, { "signal": "Level", "target": "value", "path": [], "mode": "last" }, { "signal": "Temp", "target": "value", "path": [], "mode": "last" }, { "signal": "Temp", "target": "value", "path": [], "mode": "last" }, { "signal": "Colour", "target": "value", "path": [], "mode": "last" }, { "signal": "Meter", "target": "value", "path": [], "mode": "last" }, { "signal": "Readout", "target": "value", "path": [], "mode": "last" }, { "signal": "Status", "target": "value", "path": [], "mode": "last" }, { "signal": "Text", "target": "value", "path": [], "mode": "last" }
+    ],
+    "expectedSchemas": {
+      "actions": { "Button": null, "Toggle": { "type": "boolean" }, "Segment": { "type": "string", "enum": ["HDMI"] }, "Select": null, "Fader": { "type": "number", "min": -60, "max": 10, "step": 1 }, "Stepper": { "type": "number", "min": 16, "max": 28, "step": 0.5 }, "Pad": { "type": "string" }, "Palette": { "type": "string", "enum": ["#aabbcc"] }, "Shortcut": null },
+      "signals": { "ButtonState": null, "Switch": { "type": "boolean" }, "Source": { "type": "string" }, "Options": null, "Level": { "type": "number", "min": -60, "max": 10, "step": 1 }, "Temp": { "type": "number", "min": 16, "max": 28, "step": 0.5 }, "Colour": { "type": "string" }, "Meter": { "type": "number", "min": -60, "max": 10 }, "Readout": null, "Status": null, "Text": null }
+    },
+    "absenceReasons": {
+      "actions": { "Button": "no authored argument", "Select": "dynamic options are not constrained to the static fallback", "Shortcut": "no authored argument" },
+      "signals": { "ButtonState": "state values are authored and component-defined", "Options": "runtime array supports multiple item shapes", "Readout": "default text readout is a passive consumer", "Status": "raw status supports both structured and scalar payloads", "Text": "passive text formatting accepts JSON and scalar values" }
+    }
+  },
+  {
+    "html": "<nodel-stepper min=\"16\" max=\"28\" step=\".5\" nudge=\"2\" actions=\"Live:live;Up:increase;Down:decrease\" arg-type=\"json\"></nodel-stepper><nodel-fader action=\"AsText\" arg-type=\"string\"></nodel-fader><nodel-fader action=\"BadGrid\" min=\"5\" max=\"3\"></nodel-fader><nodel-meter signals=\"Peak:peak\" unit=\"db\"></nodel-meter><nodel-readout type=\"number\" visual=\"ring\" signal=\"Ring\"></nodel-readout><nodel-readout type=\"text\" visual=\"bar\" signal=\"Caption\"></nodel-readout>",
+    "actions": ["Live", "Up", "Down", "AsText", "BadGrid"],
+    "signals": ["Peak", "Ring", "Caption"],
+    "expectedSchemas": {
+      "actions": { "Live": { "type": "number", "min": 16, "max": 28, "step": 0.5 }, "Up": { "type": "number", "min": 16, "max": 28, "step": 0.5 }, "Down": { "type": "number", "min": 16, "max": 28, "step": 0.5 }, "AsText": { "type": "string" }, "BadGrid": null },
+      "signals": { "Peak": { "type": "number", "min": -60, "max": 10 }, "Ring": { "type": "number" }, "Caption": null }
+    },
+    "absenceReasons": { "actions": { "BadGrid": "the authored numeric range is reversed" }, "signals": { "Caption": "bar styling does not constrain a text readout" } }
+  },
+  {
+    "html": "<nodel-app><nodel-shortcut key=\"F2\" action=\"False\" arg-type=\"boolean\" arg=\"false\"></nodel-shortcut><nodel-page action=\"Null\" arg-type=\"json\" arg=\"null\"></nodel-page><nodel-button actions=\"Array:press;Array:release\" arg-type=\"json\" arg=\"[0,1]\"></nodel-button><nodel-button action=\"Empty\" arg=\"\"></nodel-button><nodel-button action=\"Missing\"></nodel-button><nodel-toggle actions=\"Mixed:toggle;On:on;Off:off\" arg-type=\"json\" on-arg=\"0\" off-arg=\"false\" signal=\"Partial\"></nodel-toggle></nodel-app>",
+    "actions": ["False", "Null", "Array", "Empty", "Missing", "Mixed", "On", "Off"],
+    "signals": ["Partial"],
+    "expectedSchemas": {
+      "actions": { "False": { "type": "boolean" }, "Null": { "type": "null" }, "Array": { "type": "array", "items": { "type": "number" } }, "Empty": { "type": "string" }, "Missing": null, "Mixed": null, "On": { "type": "number" }, "Off": { "type": "boolean" } },
+      "signals": { "Partial": null }
+    },
+    "absenceReasons": { "actions": { "Missing": "no authored argument", "Mixed": "on and off dispatch incompatible types" }, "signals": { "Partial": "toggle feedback recognizes several partial and custom scalar states" } }
+  },
+  {
+    "html": "<nodel-select action=\"Static\" allow-deselect><nodel-button value=\"x\" arg=\"never\" actions=\"Owned:click;KeepPress:press;KeepRelease:release\" signal=\"ChildState\">ignored</nodel-button><nodel-button arg=\"b\">ignored</nodel-button><nodel-button>c</nodel-button></nodel-select><nodel-segmented action=\"Invalid\"><nodel-button value=\"duplicate\"></nodel-button><nodel-button value=\"duplicate\"></nodel-button></nodel-segmented><nodel-palette picker=\"native\" live format=\"rgb\" actions=\"Swatch:select;CustomLive:live;CustomCommit:commit\"><nodel-button color=\"#f00\"></nodel-button></nodel-palette>",
+    "actions": ["Static", "KeepPress", "KeepRelease", "Invalid", "Swatch", "CustomLive", "CustomCommit"],
+    "signals": ["ChildState"],
+    "expectedSchemas": {
+      "actions": { "Static": { "type": "string", "enum": ["", "b", "c", "x"] }, "KeepPress": { "type": "string" }, "KeepRelease": { "type": "string" }, "Invalid": null, "Swatch": { "type": "string", "enum": ["rgb(255, 0, 0)"] }, "CustomLive": { "type": "string" }, "CustomCommit": { "type": "string" } },
+      "signals": { "ChildState": null }
+    },
+    "absenceReasons": { "actions": { "Invalid": "duplicate option values do not make a valid closed enum" }, "signals": { "ChildState": "the independent button active signal accepts truthy or match values" } }
+  },
+  {
+    "html": "<nodel-app signal=\"Header\"><nodel-page><nodel-title signal=\"Title\"></nodel-title><nodel-image signals=\"Image:src,Alt:alt\"></nodel-image><nodel-icon signal=\"Family:family\" signals=\"Glyph:name,Tone:tone\"></nodel-icon><nodel-host-icon signals=\"Host:host,IconHost:icon-host,HostLink:href,HostTitle:title\"></nodel-host-icon><nodel-qrcode signals=\"Code:value,Help:help\"></nodel-qrcode><nodel-markdown signal=\"Notes\"></nodel-markdown><nodel-clock signal=\"Clock\"></nodel-clock><nodel-status signals=\"Status:value,Severity:level,StatusState:state,StatusMessage:message\"></nodel-status><nodel-status-indicator signal=\"Indicator\"></nodel-status-indicator></nodel-page></nodel-app>",
+    "actions": [],
+    "signals": ["Header", "Title", "Image", "Alt", "Family", "Glyph", "Tone", "Host", "IconHost", "HostLink", "HostTitle", "Code", "Help", "Notes", "Clock", "Status", "Severity", "StatusState", "StatusMessage", "Indicator"],
+    "expectedSchemas": {
+      "actions": {},
+      "signals": { "Header": null, "Title": null, "Image": null, "Alt": null, "Family": { "type": "string" }, "Glyph": { "type": "string" }, "Tone": { "type": "string" }, "Host": { "type": "string" }, "IconHost": { "type": "string" }, "HostLink": { "type": "string" }, "HostTitle": null, "Code": null, "Help": null, "Notes": null, "Clock": null, "Status": null, "Severity": { "type": "number" }, "StatusState": null, "StatusMessage": null, "Indicator": null }
+    },
+    "absenceReasons": { "actions": {}, "signals": { "Header": "passive application heading", "Title": "passive heading", "Image": "an image source can be normalized from a numeric relative path", "Alt": "passive accessibility label", "HostTitle": "passive link heading", "Code": "QR renders normalized signal text even for non-string inputs", "Help": "passive help label", "Notes": "passive markdown source display", "Clock": "date input may be numeric or textual", "Status": "status can consume a scalar or structured value", "StatusState": "direct status state accepts textual, numeric, and boolean aliases", "StatusMessage": "passive status message", "Indicator": "supports configured and built-in status aliases" } }
+  },
+  {
+    "html": "<nodel-button join=\"Lock:disabled(any)\"></nodel-button><nodel-select options-signal=\"Caption:label\" action=\"Pick\"><nodel-button value=\"static\">Static</nodel-button></nodel-select>",
+    "actions": ["Lock:disabled(any)", "Pick"],
+    "signals": ["Lock", "Caption"],
+    "uses": [
+      { "action": "Lock:disabled(any)", "phase": "click" }, { "action": "Pick", "phase": "select" },
+      { "signal": "Lock", "target": "disabled", "path": [], "mode": "any" }, { "signal": "Caption", "target": "label", "path": [], "mode": "last" }
+    ],
+    "expectedSchemas": { "actions": { "Lock:disabled(any)": null, "Pick": { "type": "string", "enum": ["static"] } }, "signals": { "Lock": null, "Caption": null } },
+    "absenceReasons": { "actions": { "Lock:disabled(any)": "whole join action has no authored argument" }, "signals": { "Lock": "disabled aggregation does not require boolean input", "Caption": "passive control label" } }
+  },
+  {
+    "html": "<nodel-app><nodel-shortcut action=\"MissingKey\"></nodel-shortcut><nodel-shortcut key=\"F3\" action=\"WrongArgType\" arg-type=\"NUMBER\" arg=\"1\"></nodel-shortcut><nodel-shortcut key=\"F4\" actions=\"BadList:trigger;\"></nodel-shortcut><nodel-shortcut key=\" \" action=\"SpaceKey\" arg=\"valid\"></nodel-shortcut><nodel-fader increment confirm-title=\"Check\" actions=\"FaderLive:live;FaderCommit:commit\"></nodel-fader><nodel-stepper confirm actions=\"StepperLive:live;StepperCommit:commit\"></nodel-stepper><nodel-stepper repeat=\"off\" actions=\"OffLive:live;OffCommit:commit\"></nodel-stepper></nodel-app>",
+    "actions": ["SpaceKey", "FaderCommit", "StepperCommit", "OffCommit"],
+    "signals": [],
+    "uses": [ { "action": "SpaceKey", "phase": "trigger" }, { "action": "FaderCommit", "phase": "commit" }, { "action": "StepperCommit", "phase": "commit" }, { "action": "OffCommit", "phase": "commit" } ],
+    "expectedSchemas": { "actions": { "SpaceKey": { "type": "string" }, "FaderCommit": { "type": "number", "min": 0, "max": 100, "step": 1 }, "StepperCommit": { "type": "number", "min": 0, "max": 100, "step": 1 }, "OffCommit": { "type": "number", "min": 0, "max": 100, "step": 1 } }, "signals": {} },
+    "absenceReasons": { "actions": {}, "signals": {} }
+  },
+  {
+    "html": "<nodel-segmented action=\"FromLiveLabel\"><nodel-button signal=\"ButtonCaption:label\">Fallback</nodel-button></nodel-segmented><nodel-segmented action=\"FromDescendant\"><nodel-button><nodel-text signal=\"Descendant\">Fallback</nodel-text></nodel-button></nodel-segmented><nodel-segmented action=\"ExplicitIgnoresLabel\"><nodel-button signal=\"ExplicitCaption:label\" value=\"fixed\">Fallback</nodel-button></nodel-segmented>",
+    "actions": ["FromLiveLabel", "FromDescendant", "ExplicitIgnoresLabel"],
+    "signals": ["ButtonCaption", "Descendant", "ExplicitCaption"],
+    "expectedSchemas": { "actions": { "FromLiveLabel": null, "FromDescendant": null, "ExplicitIgnoresLabel": { "type": "string", "enum": ["fixed"] } }, "signals": { "ButtonCaption": null, "Descendant": null, "ExplicitCaption": null } },
+    "absenceReasons": { "actions": { "FromLiveLabel": "a label signal can change fallback option text", "FromDescendant": "a descendant signal can change fallback option text" }, "signals": { "ButtonCaption": "passive button label", "Descendant": "passive text", "ExplicitCaption": "passive button label" } }
+  },
+  {
+    "html": "<nodel-button action=\"Zone &num;1\" actions=\"Set &Afr;:press\" signal=\"Meter &Afr;&period;Level&colon;active\"></nodel-button>",
+    "actions": ["Zone #1", "Set 𝔄"],
+    "signals": ["Meter 𝔄"],
+    "uses": [
+      { "action": "Zone #1", "phase": "click" },
+      { "action": "Set 𝔄", "phase": "press" },
+      { "signal": "Meter 𝔄", "target": "active", "path": ["Level"], "mode": "last" }
+    ]
+  },
+  {
+    "html": "<nodel-toggle action=\"PlainToggle\" signal=\"PlainState\"></nodel-toggle><nodel-toggle action=\"NamedToggle\" on-arg=\"On\" off-arg=\"Off\" signal=\"NamedState\"></nodel-toggle><nodel-toggle action=\"TypedToggle\" on-arg=\"1\" off-arg=\"0\" arg-type=\"number\" signal=\"TypedState\"></nodel-toggle><nodel-toggle action=\"MappedToggle\" on-value=\"On\" off-value=\"Off\" partial-on-value=\"Warming\" partial-off-value=\"Cooling\" signal=\"MappedState\"></nodel-toggle>",
+    "actions": ["PlainToggle", "NamedToggle", "TypedToggle", "MappedToggle"],
+    "signals": ["PlainState", "NamedState", "TypedState", "MappedState"],
+    "expectedSchemas": {
+      "actions": { "PlainToggle": { "type": "boolean" }, "NamedToggle": { "type": "boolean" }, "TypedToggle": { "type": "number" }, "MappedToggle": { "type": "boolean" } },
+      "signals": { "PlainState": { "type": "boolean" }, "NamedState": { "type": "string" }, "TypedState": { "type": "number" }, "MappedState": null }
+    },
+    "absenceReasons": { "actions": {}, "signals": { "MappedState": "custom four-state mapping attributes make feedback values unconstrained" } }
+  }
+]

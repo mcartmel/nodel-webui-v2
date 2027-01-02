@@ -21,7 +21,7 @@ describe('canonical component contract report', () => {
     variant.values = variant.values!.slice(0, 1);
     variant.defaultValue = 'changed';
     button.actionBindings[0]!.phases = button.actionBindings[0]!.phases.slice(0, 1);
-    const signals = button.signalBindings.find((binding) => binding.targets.length > 1)!;
+    const signals = button.signalBindings.find(({ attribute }) => attribute === 'signal')!;
     signals.targets = signals.targets.slice(0, 1);
     button.description = `${button.description} changed`;
     button.registration = button.registration === 'eager' ? 'lazy' : 'eager';

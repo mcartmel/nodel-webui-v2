@@ -3,7 +3,7 @@ import { forceLinting, linter, type Diagnostic, type LintSource } from '@codemir
 import { ViewPlugin, type EditorView } from '@codemirror/view';
 import type { EditorState, Extension } from '@codemirror/state';
 import type { SyntaxNode } from '@lezer/common';
-import { componentContractCommonAttributes, findComponentContract } from '../component-contract';
+import { componentContractCommonAttributes, findComponentContract } from '../component-contract/browser';
 import type { IconCatalogue, IconIndex } from '../icons/catalogue-loader';
 import { formatIconReference, parseIconReference } from '../icons/icon-reference';
 import { parseSignalBindings } from '../data/signal-bindings';

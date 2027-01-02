@@ -27,7 +27,39 @@ export interface NodelAttributeDefinition {
   common?: boolean;
   legacy?: string;
   completable?: boolean;
+  signalReference?: ComponentSignalReferenceContract;
 }
+
+export type ComponentArgumentType = 'string' | 'number' | 'boolean' | 'json';
+export interface ComponentAttributeMatch {
+  attribute: string;
+  values: string[];
+  normalize?: 'trim-lowercase';
+}
+export interface ComponentArgumentRule {
+  kind: 'argument';
+  attribute: string;
+  argTypeAttribute?: string;
+  defaultValue?: string;
+  alternatives?: Array<{ attribute: string; defaultValue?: string }>;
+}
+interface ComponentRange { min: number; max: number; }
+
+export type ComponentPayloadRule =
+  | { kind: 'number'; min: string; max: string; step?: string; argType?: string; argTypes?: ComponentArgumentType[]; rangeDefaults?: { attribute: string; values: Record<string, ComponentRange>; fallback: ComponentRange } }
+  | { kind: 'boolean' }
+  | { kind: 'scalar'; valueType: ComponentArgumentType }
+  | ComponentArgumentRule
+  | { kind: 'choice'; source: 'options' | 'children'; open: boolean; childTag?: string; valueAttribute?: string; fallbackAttributes?: string[]; textFallback?: 'static-unless-bound'; argTypeAttribute?: string; optionsAttribute?: string; dynamicTarget?: string; deselectAttribute?: string; formatAttribute?: string; picker?: { attribute: string; value: string; excludesAny?: string[] } }
+  | { kind: 'structured'; valueType: 'object' | 'array' }
+  | { kind: 'default'; rule: ComponentArgumentRule | Extract<ComponentPayloadRule, { kind: 'choice' }>; unlessPresent?: string[] }
+  | { kind: 'conditional'; when: ComponentAttributeMatch; then: ComponentPayloadRule; otherwise: ComponentPayloadRule }
+  | { kind: 'none'; reason: string }
+  | { kind: 'ambiguous'; reason: string };
+
+export type ComponentSignalReferenceContract =
+  | { kind: 'visibility'; payload?: ComponentPayloadRule; bindingAttributes?: string[] }
+  | { kind: 'confirmation'; defaultAlias: string; payload?: ComponentPayloadRule };
 
 export interface NodelElementDefinition {
   name: string;
@@ -50,11 +82,13 @@ export interface ComponentActionBindingContract {
   attribute: string;
   phases: string[];
   defaultPhase?: string;
+  payloads?: Record<string, ComponentPayloadRule>;
 }
 
 export interface ComponentSignalTargetContract {
   name: string;
   aggregations: Array<'any' | 'all'>;
+  payload?: ComponentPayloadRule;
 }
 
 export interface ComponentSignalBindingContract {
@@ -77,6 +111,45 @@ export interface ComponentCompositionContract {
   advisoryDirectChildren?: string[];
 }
 
+export interface ComponentOwnedChildActions {
+  tag: string;
+  phases: string[];
+  mode?: ComponentAttributeMatch;
+}
+
+export interface ComponentActionContext {
+  defaultPhase: string;
+  phases: string[];
+  when?: ComponentAttributeMatch;
+  alsoWhen?: ComponentAttributeMatch;
+  requiresAny?: string[];
+  excludesAny?: string[];
+}
+
+export interface ComponentActionGuard {
+  phases?: string[];
+  when?: ComponentAttributeMatch;
+  notWhen?: ComponentAttributeMatch;
+  requiresAll?: string[];
+  excludesAny?: string[];
+  nonEmpty?: string[];
+  strictBindings?: boolean;
+}
+
+export interface ComponentDirectionalActions {
+  action: string;
+  actions: string;
+  modeAttribute: string;
+  modes: Record<string, string[]>;
+  defaultMode: string;
+  directions: Array<{
+    action: string;
+    actions: string;
+    argument: ComponentArgumentRule;
+    availability?: { attribute: string; excludedValues: string[]; includedValues: string[]; anyAttributes: string[] };
+  }>;
+}
+
 export interface ComponentContract extends Omit<NodelElementDefinition, 'attributes'> {
   audience: ComponentAudience;
   registration: ComponentRegistration;
@@ -86,6 +159,10 @@ export interface ComponentContract extends Omit<NodelElementDefinition, 'attribu
   signalBindings: ComponentSignalBindingContract[];
   events: ComponentEventContract[];
   composition?: ComponentCompositionContract;
+  ownedChildActions?: ComponentOwnedChildActions[];
+  actionContexts?: ComponentActionContext[];
+  actionGuards?: ComponentActionGuard[];
+  directionalActions?: ComponentDirectionalActions;
 }
 
 export interface ComponentContractDocument {
