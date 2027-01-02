@@ -755,6 +755,12 @@
     @apply flex min-w-0 flex-wrap items-end gap-2;
   }
 
+  .nodel-palette-custom[hidden],
+  .nodel-palette-value-label[hidden],
+  .nodel-palette-value-error[hidden] {
+    display: none;
+  }
+
   .nodel-palette-custom-label {
     @apply flex min-w-0 items-center gap-2 text-xs font-semibold uppercase tracking-wide text-nodel-muted;
   }
