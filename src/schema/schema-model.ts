@@ -597,7 +597,7 @@ function initialValueFor(kind: SchemaFieldKind) {
 function enumOptionsFor(schema: NodelJsonSchema): SchemaEnumOption[] {
   if (!Array.isArray(schema.enum)) return [];
   return schema.enum.map((raw, index) => ({
-    label: raw === null ? 'null' : typeof raw === 'object' ? JSON.stringify(raw) ?? '' : String(raw as string | number | boolean),
+    label: typeof raw === 'string' ? raw : JSON.stringify(raw) ?? '',
     value: `enum-option-${index}`,
     raw
   }));
